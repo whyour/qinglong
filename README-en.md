@@ -109,7 +109,7 @@ The package includes a [remote management skill](cli/skills/qinglong-cli/SKILL.m
 git clone https://github.com/whyour/qinglong.git
 cd qinglong
 cp .env.example .env
-# Recommended use pnpm https://pnpm.io/zh/installation
+# Recommended use pnpm https://pnpm.io/installation
 npm install -g pnpm@8.3.1
 pnpm install
 pnpm start
