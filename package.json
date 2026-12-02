@@ -171,11 +171,11 @@
     "sequelize": "6.37.8",
     "sockjs": "^0.3.24",
     "sqlite3": "npm:@whyour/sqlite3@1.1.5",
-    "tar": "7.5.23",
+    "tar": "8.0.2",
     "toad-scheduler": "^3.0.1",
     "typedi": "^0.10.0",
     "undici": "^7.30.1",
-    "uuid": "^11.1.1",
+    "uuid": "^14.0.0",
     "winston": "^3.17.0",
     "winston-daily-rotate-file": "^5.0.0"
   },
