@@ -115,6 +115,7 @@
     },
     "overrides": {
       "sqlite3": "npm:@whyour/sqlite3@1.1.5",
+      "@codemirror/lint": "6.9.5",
       "@codemirror/state": "6.5.4",
       "@codemirror/view": "6.39.16",
       "axios@0": "0.34.0",
