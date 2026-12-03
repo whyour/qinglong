@@ -1,5 +1,14 @@
 import { t } from './i18n';
 
+// Client connection settings are task data. All other QL names remain reserved
+// so environment API access cannot override task runner controls.
+const allowedQlNames = new Set([
+  'QL_URL',
+  'QL_ACCESS_TOKEN',
+  'QL_CLIENT_ID',
+  'QL_CLIENT_SECRET',
+]);
+
 // These names control the task runner or the interpreters it starts. Values
 // managed through the environment API must remain task data, not executable
 // configuration.
@@ -64,7 +73,7 @@ export function isAllowedTaskEnvName(name: unknown): name is string {
   return (
     !reservedNames.has(upper) &&
     !upper.startsWith('BASH_') &&
-    !upper.startsWith('QL') &&
+    (!upper.startsWith('QL') || allowedQlNames.has(upper)) &&
     !upper.startsWith('FILE_') &&
     !upper.startsWith('DIR_') &&
     !upper.startsWith('LD_') &&
