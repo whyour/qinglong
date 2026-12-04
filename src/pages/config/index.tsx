@@ -1,12 +1,6 @@
 import intl from 'react-intl-universal';
-import React, {
-  PureComponent,
-  Fragment,
-  useState,
-  useEffect,
-  useRef,
-} from 'react';
-import { Button, message, Modal, Space, Switch, TreeSelect } from 'antd';
+import React, { useState, useEffect } from 'react';
+import { Button, message, Space, Switch, TreeSelect } from 'antd';
 import config from '@/utils/config';
 import { PageContainer } from '@ant-design/pro-layout';
 import { request } from '@/utils/http';
@@ -26,7 +20,6 @@ const Config = () => {
   const [title, setTitle] = useState('config.sh');
   const [select, setSelect] = useState('config.sh');
   const [data, setData] = useState<any[]>([]);
-  const editorRef = useRef<any>(null);
   const [confirmLoading, setConfirmLoading] = useState(false);
   const [language, setLanguage] = useState<string>('shell');
   const [wordWrap, setWordWrap] = useState(
@@ -59,9 +52,7 @@ const Config = () => {
 
   const updateConfig = () => {
     setConfirmLoading(true);
-    const content = editorRef.current
-      ? editorRef.current.getValue().replace(/\r\n/g, '\n')
-      : value;
+    const content = value.replace(/\r\n/g, '\n');
 
     request
       .post(`${config.apiPrefix}configs/save`, { content, name: select })
@@ -162,8 +153,8 @@ const Config = () => {
             accessibilitySupport: 'off',
             wordWrap: wordWrap ? 'on' : 'off',
           }}
-          onMount={(editor) => {
-            editorRef.current = editor;
+          onChange={(value) => {
+            setValue(value ?? '');
           }}
         />
       )}
