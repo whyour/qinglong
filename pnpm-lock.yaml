@@ -166,6 +166,9 @@ devDependencies:
   '@ant-design/pro-layout':
     specifier: 6.38.22
     version: 6.38.22(prop-types@15.8.1)(react-dom@18.3.1)(react@18.3.1)
+  '@codemirror/lint':
+    specifier: 6.9.5
+    version: 6.9.5
   '@codemirror/state':
     specifier: 6.5.4
     version: 6.5.4
@@ -2020,7 +2023,7 @@ packages:
     dependencies:
       '@codemirror/state': 6.5.4
       '@codemirror/view': 6.39.16
-      crelt: 1.0.6
+      crelt: 1.0.7
     dev: true
 
   /@codemirror/search@6.7.2:
