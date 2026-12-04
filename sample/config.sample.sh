@@ -286,3 +286,15 @@ export WPUSH_CHANNEL="wechat"
 ## 可选，Topic 广播编码；填写后按 Topic 推送
 export WPUSH_TOPIC_CODE=""
 
+## 24. Opush
+## 官方文档: https://opu.sh/docs
+## OPUSH_KEY (必填) 推送 key 或完整推送地址，在 Opush App 或 https://app.opu.sh 获取，例如 https://opu.sh/XXXXXXXX
+## 团队频道、私有部署的服务器填完整地址
+export OPUSH_KEY=""
+## 推送消息的分组，可选
+export OPUSH_GROUP=""
+## 推送消息的级别：active、timeSensitive、passive、critical，默认 active
+export OPUSH_LEVEL=""
+## 点击通知跳转的 URL，可选
+export OPUSH_URL=""
+

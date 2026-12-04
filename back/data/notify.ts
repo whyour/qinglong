@@ -22,6 +22,7 @@ export enum NotificationMode {
   'wxPusherBot' = 'wxPusherBot',
   'openiLink' = 'openiLink',
   'wpush' = 'wpush',
+  'opush' = 'opush',
 }
 
 abstract class NotificationBaseInfo {
@@ -179,6 +180,13 @@ export class WpushNotification extends NotificationBaseInfo {
   public wpushTopicCode = '';
 }
 
+export class OpushNotification extends NotificationBaseInfo {
+  public opushKey = '';
+  public opushGroup = '';
+  public opushLevel = '';
+  public opushUrl = '';
+}
+
 export interface NotificationInfo
   extends GoCqHttpBotNotification,
     GotifyNotification,
@@ -203,4 +211,5 @@ export interface NotificationInfo
     WxPusherBotNotification,
     WxPusherSptNotification,
     OpeniLinkNotification,
-    WpushNotification {}
+    WpushNotification,
+    OpushNotification {}

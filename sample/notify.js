@@ -167,6 +167,12 @@ const push_config = {
   WPUSH_APIKEY: '', // WPUSH 的 API Key，在 https://wpush.cn/settings 获取
   WPUSH_CHANNEL: 'wechat', // 推送渠道，支持 wechat/app/sms/mail/webhook/dingtalk/feishu/wechat_work/clawbot/qqbot
   WPUSH_TOPIC_CODE: '', // 可选，Topic 广播编码
+
+  // Opush 官方文档: https://opu.sh/docs
+  OPUSH_KEY: '', // Opush 的推送 key 或完整推送地址，例：https://opu.sh/XXXXXXXX
+  OPUSH_GROUP: '', // 推送消息的分组，可选
+  OPUSH_LEVEL: '', // 推送消息的级别：active、timeSensitive、passive、critical
+  OPUSH_URL: '', // 点击通知跳转的 URL，可选
 };
 
 for (const key in push_config) {
@@ -1669,6 +1675,59 @@ function wpushNotify(text, desp) {
   });
 }
 
+function opushNotify(text, desp) {
+  let auditSucceeded = false;
+  let auditFailed = false;
+  return new Promise((resolve) => {
+    let { OPUSH_KEY, OPUSH_GROUP, OPUSH_LEVEL, OPUSH_URL } = push_config;
+    if (OPUSH_KEY) {
+      // 只填推送 key 时补上官方服务器
+      if (!OPUSH_KEY.startsWith('http')) {
+        OPUSH_KEY = `https://opu.sh/${OPUSH_KEY}`;
+      }
+      const body = { title: text, body: desp };
+      if (OPUSH_GROUP) body.group = OPUSH_GROUP;
+      if (OPUSH_LEVEL) body.level = OPUSH_LEVEL;
+      if (OPUSH_URL) body.url = OPUSH_URL;
+      const options = {
+        url: OPUSH_KEY,
+        json: body,
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        timeout,
+      };
+      $.post(options, (err, resp, data) => {
+        try {
+          if (err) {
+            auditFailed = true;
+            console.log('Opush 发送通知调用API失败😞\n', err);
+          } else {
+            if (data.code === 200) {
+              auditSucceeded = true;
+              console.log('Opush 发送通知消息成功🎉\n');
+            } else {
+              auditFailed = true;
+              console.log(
+                `Opush 发送通知消息异常 ${
+                  data.message || JSON.stringify(data)
+                }\n`,
+              );
+            }
+          }
+        } catch (e) {
+          auditFailed = true;
+          $.logErr(e, resp);
+        } finally {
+          resolve(auditSucceeded && !auditFailed);
+        }
+      });
+    } else {
+      resolve();
+    }
+  });
+}
+
 function openiLinkNotify(text, desp) {
   let auditSucceeded = false;
   let auditFailed = false;
@@ -1901,6 +1960,7 @@ async function sendNotify(text, desp, params = {}) {
       openiLinkNotify(text, desp),
     ), // OpeniLink
     auditNotification('wpush', text, desp, () => wpushNotify(text, desp)), // WPUSH
+    auditNotification('opush', text, desp, () => opushNotify(text, desp)), // Opush
   ]);
 }
 
