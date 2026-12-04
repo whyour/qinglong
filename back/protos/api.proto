@@ -153,6 +153,7 @@ enum NotificationMode {
   wxPusherBot = 20;
   wxPusherSpt = 21;
   wpush = 22;
+  opush = 23;
 }
 
 message NotificationInfo {
@@ -252,6 +253,11 @@ message NotificationInfo {
   optional string wpushApiKey = 71;
   optional string wpushChannel = 72;
   optional string wpushTopicCode = 73;
+
+  optional string opushKey = 74;
+  optional string opushGroup = 75;
+  optional string opushLevel = 76;
+  optional string opushUrl = 77;
 }
 
 message SystemNotifyRequest {

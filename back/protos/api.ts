@@ -45,6 +45,7 @@ export enum NotificationMode {
   wxPusherBot = 20,
   wxPusherSpt = 21,
   wpush = 22,
+  opush = 23,
   UNRECOGNIZED = -1,
 }
 
@@ -119,6 +120,9 @@ export function notificationModeFromJSON(object: any): NotificationMode {
     case 22:
     case 'wpush':
       return NotificationMode.wpush;
+    case 23:
+    case 'opush':
+      return NotificationMode.opush;
     case -1:
     case 'UNRECOGNIZED':
     default:
@@ -174,6 +178,8 @@ export function notificationModeToJSON(object: NotificationMode): string {
       return 'wxPusherSpt';
     case NotificationMode.wpush:
       return 'wpush';
+    case NotificationMode.opush:
+      return 'opush';
     case NotificationMode.UNRECOGNIZED:
     default:
       return 'UNRECOGNIZED';
@@ -409,6 +415,10 @@ export interface NotificationInfo {
   wpushApiKey?: string | undefined;
   wpushChannel?: string | undefined;
   wpushTopicCode?: string | undefined;
+  opushKey?: string | undefined;
+  opushGroup?: string | undefined;
+  opushLevel?: string | undefined;
+  opushUrl?: string | undefined;
 }
 
 export interface SystemNotifyRequest {
@@ -3357,6 +3367,10 @@ function createBaseNotificationInfo(): NotificationInfo {
     wpushApiKey: undefined,
     wpushChannel: undefined,
     wpushTopicCode: undefined,
+    opushKey: undefined,
+    opushGroup: undefined,
+    opushLevel: undefined,
+    opushUrl: undefined,
   };
 }
 
@@ -3583,6 +3597,18 @@ export const NotificationInfo: MessageFns<NotificationInfo> = {
     }
     if (message.wpushTopicCode !== undefined) {
       writer.uint32(586).string(message.wpushTopicCode);
+    }
+    if (message.opushKey !== undefined) {
+      writer.uint32(594).string(message.opushKey);
+    }
+    if (message.opushGroup !== undefined) {
+      writer.uint32(602).string(message.opushGroup);
+    }
+    if (message.opushLevel !== undefined) {
+      writer.uint32(610).string(message.opushLevel);
+    }
+    if (message.opushUrl !== undefined) {
+      writer.uint32(618).string(message.opushUrl);
     }
     return writer;
   },
@@ -4179,6 +4205,38 @@ export const NotificationInfo: MessageFns<NotificationInfo> = {
           message.wpushTopicCode = reader.string();
           continue;
         }
+        case 74: {
+          if (tag !== 594) {
+            break;
+          }
+
+          message.opushKey = reader.string();
+          continue;
+        }
+        case 75: {
+          if (tag !== 602) {
+            break;
+          }
+
+          message.opushGroup = reader.string();
+          continue;
+        }
+        case 76: {
+          if (tag !== 610) {
+            break;
+          }
+
+          message.opushLevel = reader.string();
+          continue;
+        }
+        case 77: {
+          if (tag !== 618) {
+            break;
+          }
+
+          message.opushUrl = reader.string();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -4407,6 +4465,18 @@ export const NotificationInfo: MessageFns<NotificationInfo> = {
       wpushTopicCode: isSet(object.wpushTopicCode)
         ? globalThis.String(object.wpushTopicCode)
         : undefined,
+      opushKey: isSet(object.opushKey)
+        ? globalThis.String(object.opushKey)
+        : undefined,
+      opushGroup: isSet(object.opushGroup)
+        ? globalThis.String(object.opushGroup)
+        : undefined,
+      opushLevel: isSet(object.opushLevel)
+        ? globalThis.String(object.opushLevel)
+        : undefined,
+      opushUrl: isSet(object.opushUrl)
+        ? globalThis.String(object.opushUrl)
+        : undefined,
     };
   },
 
@@ -4631,6 +4701,18 @@ export const NotificationInfo: MessageFns<NotificationInfo> = {
     if (message.wpushTopicCode !== undefined) {
       obj.wpushTopicCode = message.wpushTopicCode;
     }
+    if (message.opushKey !== undefined) {
+      obj.opushKey = message.opushKey;
+    }
+    if (message.opushGroup !== undefined) {
+      obj.opushGroup = message.opushGroup;
+    }
+    if (message.opushLevel !== undefined) {
+      obj.opushLevel = message.opushLevel;
+    }
+    if (message.opushUrl !== undefined) {
+      obj.opushUrl = message.opushUrl;
+    }
     return obj;
   },
 
@@ -4716,6 +4798,10 @@ export const NotificationInfo: MessageFns<NotificationInfo> = {
     message.wpushApiKey = object.wpushApiKey ?? undefined;
     message.wpushChannel = object.wpushChannel ?? undefined;
     message.wpushTopicCode = object.wpushTopicCode ?? undefined;
+    message.opushKey = object.opushKey ?? undefined;
+    message.opushGroup = object.opushGroup ?? undefined;
+    message.opushLevel = object.opushLevel ?? undefined;
+    message.opushUrl = object.opushUrl ?? undefined;
     return message;
   },
 };

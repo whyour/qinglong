@@ -921,5 +921,9 @@
   "启动未确认 {count} 次": "Start unconfirmed × {count}",
   "执行 ID（示例）": "Example execution ID",
   "同一计划多出的记录计为重复。只有明确记录的跳过才计入跳过次数。记录写入前中断的派发无法核实。": "Extra records for the same scheduled occurrence count as duplicates. Only recorded skips count. Dispatches interrupted before a record is saved cannot be verified.",
-  "其中 {count} 次执行结果未知": "Unknown outcome for {count} of these runs"
+  "其中 {count} 次执行结果未知": "Unknown outcome for {count} of these runs",
+  "Opush 的推送 key 或完整推送地址，在 Opush App 或 https://app.opu.sh 获取，例如：https://opu.sh/XXXXXXXX": "Opush push key or full push URL from the Opush app or https://app.opu.sh, e.g. https://opu.sh/XXXXXXXX",
+  "Opush 推送消息的分组，可选": "Optional Opush notification group",
+  "Opush 推送消息的级别：active、timeSensitive、passive、critical，默认 active": "Opush interruption level: active, timeSensitive, passive or critical (default active)",
+  "Opush 推送消息的跳转 URL，可选": "Optional URL to open when the Opush notification is tapped"
 }

@@ -921,5 +921,9 @@
   "启动未确认 {count} 次": "启动未确认 {count} 次",
   "执行 ID（示例）": "执行 ID（示例）",
   "同一计划多出的记录计为重复。只有明确记录的跳过才计入跳过次数。记录写入前中断的派发无法核实。": "同一计划多出的记录计为重复。只有明确记录的跳过才计入跳过次数。记录写入前中断的派发无法核实。",
-  "其中 {count} 次执行结果未知": "其中 {count} 次执行结果未知"
+  "其中 {count} 次执行结果未知": "其中 {count} 次执行结果未知",
+  "Opush 的推送 key 或完整推送地址，在 Opush App 或 https://app.opu.sh 获取，例如：https://opu.sh/XXXXXXXX": "Opush 的推送 key 或完整推送地址，在 Opush App 或 https://app.opu.sh 获取，例如：https://opu.sh/XXXXXXXX",
+  "Opush 推送消息的分组，可选": "Opush 推送消息的分组，可选",
+  "Opush 推送消息的级别：active、timeSensitive、passive、critical，默认 active": "Opush 推送消息的级别：active、timeSensitive、passive、critical，默认 active",
+  "Opush 推送消息的跳转 URL，可选": "Opush 推送消息的跳转 URL，可选"
 }

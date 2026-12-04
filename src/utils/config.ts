@@ -123,6 +123,7 @@ export default {
     { value: 'wxPusherSpt', label: intl.get('WxPusher(极简推送SPT-推荐)') },
     { value: 'openiLink', label: 'OpeniLink' },
     { value: 'wpush', label: 'WPUSH' },
+    { value: 'opush', label: 'Opush' },
     { value: 'chat', label: intl.get('群晖chat') },
     { value: 'email', label: intl.get('邮箱') },
     { value: 'lark', label: intl.get('飞书机器人') },
@@ -438,6 +439,29 @@ export default {
         tip: intl.get(
           '可选，Topic 广播编码；填写后按 Topic 推送，参考 https://wpush.cn/docs',
         ),
+      },
+    ],
+    opush: [
+      {
+        label: 'opushKey',
+        tip: intl.get(
+          'Opush 的推送 key 或完整推送地址，在 Opush App 或 https://app.opu.sh 获取，例如：https://opu.sh/XXXXXXXX',
+        ),
+        required: true,
+      },
+      {
+        label: 'opushGroup',
+        tip: intl.get('Opush 推送消息的分组，可选'),
+      },
+      {
+        label: 'opushLevel',
+        tip: intl.get(
+          'Opush 推送消息的级别：active、timeSensitive、passive、critical，默认 active',
+        ),
+      },
+      {
+        label: 'opushUrl',
+        tip: intl.get('Opush 推送消息的跳转 URL，可选'),
       },
     ],
     openiLink: [

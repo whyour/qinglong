@@ -159,6 +159,11 @@ push_config = {
   'WPUSH_APIKEY': '',  # WPUSH 的 API Key，在 https://wpush.cn/settings 获取
   'WPUSH_CHANNEL': 'wechat',  # 推送渠道，支持 wechat/app/sms/mail/webhook/dingtalk/feishu/wechat_work/clawbot/qqbot
   'WPUSH_TOPIC_CODE': '',  # 可选，Topic 广播编码
+
+    'OPUSH_KEY': '',                    # Opush 的推送 key 或完整推送地址，例：https://opu.sh/XXXXXXXX 官方文档: https://opu.sh/docs
+    'OPUSH_GROUP': '',                  # Opush 推送消息的分组，可选
+    'OPUSH_LEVEL': '',                  # Opush 推送消息的级别：active、timeSensitive、passive、critical
+    'OPUSH_URL': '',                    # Opush 点击通知跳转的 URL，可选
 }
 # fmt: on
 
@@ -1128,6 +1133,38 @@ def wpush(title: str, content: str) -> Optional[bool]:
     return all(audit_results) if audit_results else None
 
 
+def opush(title: str, content: str) -> Optional[bool]:
+    """
+    通过 Opush 推送消息。
+    官方文档: https://opu.sh/docs
+    """
+    audit_results = []
+    if not push_config.get("OPUSH_KEY"):
+        return
+    print("Opush 服务启动")
+
+    key = push_config.get("OPUSH_KEY")
+    url = key if key.startswith("http") else f"https://opu.sh/{key}"
+    data = {"title": title, "body": content}
+    for env, field in (
+        ("OPUSH_GROUP", "group"),
+        ("OPUSH_LEVEL", "level"),
+        ("OPUSH_URL", "url"),
+    ):
+        if push_config.get(env):
+            data[field] = push_config.get(env)
+
+    response = requests.post(url=url, json=data, timeout=REQUEST_TIMEOUT).json()
+
+    if response.get("code") == 200:
+        audit_results.append(True)
+        print("Opush 推送成功！")
+    else:
+        audit_results.append(False)
+        print(f'Opush 推送失败！错误信息：{response.get("message") or response}')
+    return all(audit_results) if audit_results else None
+
+
 def openilink(title: str, content: str) -> Optional[bool]:
     """
     通过 OpeniLink 推送消息。
@@ -1346,6 +1383,8 @@ def add_notify_function():
         notify_function.append(openilink)
     if push_config.get("WPUSH_APIKEY"):
         notify_function.append(wpush)
+    if push_config.get("OPUSH_KEY"):
+        notify_function.append(opush)
     if not notify_function:
         print(f"无推送渠道，请检查通知变量是否正确")
     return notify_function

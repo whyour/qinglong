@@ -36,6 +36,7 @@ export default class NotificationService {
     ['wxPusherSpt', this.wxPusherSpt],
     ['openiLink', this.openiLink],
     ['wpush', this.wpush],
+    ['opush', this.opush],
   ]);
 
   private title = '';
@@ -980,6 +981,34 @@ export default class NotificationService {
         json,
       });
       if (res.code === 0) {
+        return true;
+      } else {
+        throw new Error(JSON.stringify(res));
+      }
+    } catch (error: any) {
+      throw new Error(error.response ? error.response.body : error);
+    }
+  }
+
+  private async opush() {
+    const { opushKey, opushGroup, opushLevel, opushUrl } = this.params;
+    // 只填推送 key 时补上官方服务器；完整网址（团队频道、私有部署）原样使用
+    const url = opushKey.startsWith('http')
+      ? opushKey
+      : `https://opu.sh/${opushKey}`;
+    const json: Record<string, string> = {
+      title: `${this.title}`,
+      body: `${this.content}`,
+    };
+    if (opushGroup) json.group = `${opushGroup}`;
+    if (opushLevel) json.level = `${opushLevel}`;
+    if (opushUrl) json.url = `${opushUrl}`;
+    try {
+      const res = await httpClient.post(url, {
+        ...this.gotOption,
+        json,
+      });
+      if (res.code === 200) {
         return true;
       } else {
         throw new Error(JSON.stringify(res));
