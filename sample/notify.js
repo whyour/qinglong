@@ -68,7 +68,7 @@ const push_config = {
 
   IGOT_PUSH_KEY: '', // iGot 聚合推送的 IGOT_PUSH_KEY，例如：https://push.hellyw.com/XXXXXXXX
 
-  PUSH_KEY: '', // server 酱的 PUSH_KEY，兼容旧版与 Turbo 版
+  PUSH_KEY: '', // server 酱的 PUSH_KEY，兼容旧版、Turbo 版、Server酱³ 与 Server酱 Max
 
   DEER_KEY: '', // PushDeer 的 PUSHDEER_KEY
   DEER_URL: '', // PushDeer 的 PUSHDEER_URL
@@ -309,21 +309,48 @@ function gobotNotify(text, desp) {
   });
 }
 
+function resolveServerChanUrl(rawKey) {
+  const sendKey = String(rawKey || '').trim();
+  if (!sendKey) {
+    throw new Error('ServerChan PUSH_KEY 不能为空');
+  }
+  if (sendKey.startsWith('scx-')) {
+    const match = sendKey.match(/^scx-([1-9][0-9]{0,19})-(.+)$/);
+    if (!match) {
+      throw new Error('ServerChan Max PUSH_KEY 格式无效');
+    }
+    return `https://${match[1]}.max.ft07.com/${sendKey}.send`;
+  }
+  if (sendKey.startsWith('sctp')) {
+    const match = sendKey.match(/^sctp([0-9]+)t/);
+    if (!match) {
+      throw new Error('ServerChan 3 PUSH_KEY 格式无效');
+    }
+    return `https://${match[1]}.push.ft07.com/send/${sendKey}.send`;
+  }
+  return `https://sctapi.ftqq.com/${sendKey}.send`;
+}
+
 function serverNotify(text, desp) {
   let auditSucceeded = false;
   let auditFailed = false;
   return new Promise((resolve) => {
-    const { PUSH_KEY } = push_config;
-    if (PUSH_KEY) {
+    const pushKey = String(push_config.PUSH_KEY || '').trim();
+    if (pushKey) {
+      let url;
+      try {
+        url = resolveServerChanUrl(pushKey);
+      } catch (e) {
+        console.log(`Server 酱发送通知失败😞 ${e.message}\n`);
+        resolve(false);
+        return;
+      }
+
       // 微信server酱推送通知一个\n不会换行，需要两个\n才能换行，故做此替换
       desp = desp.replace(/[\n\r]/g, '\n\n');
 
-      const matchResult = PUSH_KEY.match(/^sctp(\d+)t/i);
       const options = {
-        url:
-          matchResult && matchResult[1]
-            ? `https://${matchResult[1]}.push.ft07.com/send/${PUSH_KEY}.send`
-            : `https://sctapi.ftqq.com/${PUSH_KEY}.send`,
+        url,
         body: `text=${encodeURIComponent(text)}&desp=${encodeURIComponent(
           desp,
         )}`,
@@ -338,11 +365,11 @@ function serverNotify(text, desp) {
             auditFailed = true;
             console.log('Server 酱发送通知调用API失败😞\n', err);
           } else {
-            // server酱和Server酱·Turbo版的返回json格式不太一样
-            if (data.errno === 0 || data.code === 0) {
+            // server酱、Server酱·Turbo、Server酱³与Server酱 Max 的返回json格式略有不同
+            if (data && (data.errno === 0 || data.code === 0)) {
               auditSucceeded = true;
               console.log('Server 酱发送通知消息成功🎉\n');
-            } else if (data.errno === 1024) {
+            } else if (data && data.errno === 1024) {
               // 一分钟内发送相同的内容会触发
               auditFailed = true;
               console.log(`Server 酱发送通知消息异常 ${data.errmsg}\n`);
