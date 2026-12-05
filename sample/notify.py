@@ -72,7 +72,7 @@ push_config = {
 
     'IGOT_PUSH_KEY': '',                # iGot 聚合推送的 IGOT_PUSH_KEY
 
-    'PUSH_KEY': '',                     # server 酱的 PUSH_KEY，兼容旧版与 Turbo 版
+    'PUSH_KEY': '',                     # server 酱的 PUSH_KEY，兼容旧版、Turbo 版、Server酱³ 与 Server酱 Max
 
     'DEER_KEY': '',                     # PushDeer 的 PUSHDEER_KEY
     'DEER_URL': '',                     # PushDeer 的 PUSHDEER_URL
@@ -373,23 +373,40 @@ def iGot(title: str, content: str) -> Optional[bool]:
     return all(audit_results) if audit_results else None
 
 
+def resolve_serverchan_url(raw_key: str) -> str:
+    sendkey = (raw_key or "").strip()
+    if not sendkey:
+        raise ValueError("ServerChan PUSH_KEY 不能为空")
+    if sendkey.startswith("scx-"):
+        match = re.fullmatch(r"scx-([1-9][0-9]{0,19})-(.+)", sendkey)
+        if not match:
+            raise ValueError("ServerChan Max PUSH_KEY 格式无效")
+        return f"https://{match.group(1)}.max.ft07.com/{sendkey}.send"
+    if sendkey.startswith("sctp"):
+        match = re.match(r"^sctp([0-9]+)t", sendkey)
+        if not match:
+            raise ValueError("ServerChan 3 PUSH_KEY 格式无效")
+        return f"https://{match.group(1)}.push.ft07.com/send/{sendkey}.send"
+    return f"https://sctapi.ftqq.com/{sendkey}.send"
+
+
 def serverJ(title: str, content: str) -> Optional[bool]:
     """
     通过 serverJ 推送消息。
     """
     audit_results = []
-    if not push_config.get("PUSH_KEY"):
+    push_key = (push_config.get("PUSH_KEY") or "").strip()
+    if not push_key:
         return
     print("serverJ 服务启动")
 
     data = {"text": title, "desp": content.replace("\n", "\n\n")}
 
-    match = re.match(r"sctp(\d+)t", push_config.get("PUSH_KEY"))
-    if match:
-        num = match.group(1)
-        url = f'https://{num}.push.ft07.com/send/{push_config.get("PUSH_KEY")}.send'
-    else:
-        url = f'https://sctapi.ftqq.com/{push_config.get("PUSH_KEY")}.send'
+    try:
+        url = resolve_serverchan_url(push_key)
+    except ValueError as e:
+        print(f"serverJ 推送失败！{e}")
+        raise
 
     response = requests.post(url, data=data, timeout=REQUEST_TIMEOUT).json()
 
@@ -398,7 +415,8 @@ def serverJ(title: str, content: str) -> Optional[bool]:
         print("serverJ 推送成功！")
     else:
         audit_results.append(False)
-        print(f'serverJ 推送失败！错误码：{response["message"]}')
+        err_msg = response.get("message") or response.get("errmsg") or response
+        print(f"serverJ 推送失败！错误码：{err_msg}")
     return all(audit_results) if audit_results else None
 
 
@@ -1329,7 +1347,7 @@ def add_notify_function():
         notify_function.append(gotify)
     if push_config.get("IGOT_PUSH_KEY"):
         notify_function.append(iGot)
-    if push_config.get("PUSH_KEY"):
+    if (push_config.get("PUSH_KEY") or "").strip():
         notify_function.append(serverJ)
     if push_config.get("DEER_KEY"):
         notify_function.append(pushdeer)

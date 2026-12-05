@@ -9,6 +9,31 @@ import { readNotificationMode } from '../data/notificationSettings';
 import { httpClient } from '../config/http';
 import { ProxyAgent } from 'undici';
 
+const SERVERCHAN_MAX_KEY_RE = /^scx-([1-9][0-9]{0,19})-(.+)$/;
+const SERVERCHAN_SC3_KEY_RE = /^sctp([0-9]+)t/;
+
+export function resolveServerChanUrl(rawKey?: string): string {
+  const sendKey = (rawKey || '').trim();
+  if (!sendKey) {
+    throw new Error('ServerChan SendKey is required');
+  }
+  if (sendKey.startsWith('scx-')) {
+    const match = sendKey.match(SERVERCHAN_MAX_KEY_RE);
+    if (!match) {
+      throw new Error('Invalid ServerChan Max SendKey format');
+    }
+    return `https://${match[1]}.max.ft07.com/${sendKey}.send`;
+  }
+  if (sendKey.startsWith('sctp')) {
+    const match = sendKey.match(SERVERCHAN_SC3_KEY_RE);
+    if (!match) {
+      throw new Error('Invalid ServerChan 3 SendKey format');
+    }
+    return `https://${match[1]}.push.ft07.com/send/${sendKey}.send`;
+  }
+  return `https://sctapi.ftqq.com/${sendKey}.send`;
+}
+
 @Service()
 export default class NotificationService {
   private modeMap = new Map([
@@ -163,11 +188,7 @@ export default class NotificationService {
 
   private async serverChan() {
     const { serverChanKey } = this.params;
-    const matchResult = serverChanKey.match(/^sctp(\d+)t/i);
-    const url =
-      matchResult && matchResult[1]
-        ? `https://${matchResult[1]}.push.ft07.com/send/${serverChanKey}.send`
-        : `https://sctapi.ftqq.com/${serverChanKey}.send`;
+    const url = resolveServerChanUrl(serverChanKey);
 
     try {
       const res = await httpClient.post(url, {
@@ -177,7 +198,7 @@ export default class NotificationService {
         )}&desp=${encodeURIComponent(this.content)}`,
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       });
-      if (res.errno === 0 || res.data.errno === 0) {
+      if (res?.errno === 0 || res?.code === 0 || res?.data?.errno === 0) {
         return true;
       } else {
         throw new Error(JSON.stringify(res));
