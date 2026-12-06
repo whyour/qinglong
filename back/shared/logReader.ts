@@ -47,8 +47,8 @@ export interface LogReadOptions {
   cursor?: string;
 }
 
-export interface LogChunk {
-  content: string;
+export interface LogChunk<T = string> {
+  content: T;
   offset: number;
   nextOffset: number;
   total: number;
@@ -90,10 +90,25 @@ function logDigest(identity: string, from: number, bytes: Buffer) {
     .digest('hex');
 }
 
+export function readLogChunk(
+  filePath: string,
+  options?: LogReadOptions,
+): Promise<LogChunk>;
+export function readLogChunk(
+  filePath: string,
+  options: LogReadOptions,
+  asBuffer: true,
+): Promise<LogChunk<Buffer>>;
+export function readLogChunk(
+  filePath: string,
+  options: LogReadOptions,
+  asBuffer: boolean,
+): Promise<LogChunk<string | Buffer>>;
 export async function readLogChunk(
   filePath: string,
   options: LogReadOptions = {},
-): Promise<LogChunk> {
+  asBuffer = false,
+): Promise<LogChunk<string | Buffer>> {
   let handle: fs.FileHandle | undefined;
   try {
     handle = await fs.open(filePath, 'r');
@@ -134,7 +149,7 @@ export async function readLogChunk(
       verifiedEnds.delete(filePath);
       verifiedEnds.set(filePath, verified);
       return {
-        content: '',
+        content: asBuffer ? Buffer.alloc(0) : '',
         offset: total,
         nextOffset: total,
         total,
@@ -210,7 +225,9 @@ export async function readLogChunk(
 
     return {
       ...(cursor && { cursor, reset }),
-      content: buffer.subarray(leadingBytes, contentEnd).toString('utf8'),
+      content: asBuffer
+        ? buffer.subarray(leadingBytes, contentEnd)
+        : buffer.subarray(leadingBytes, contentEnd).toString('utf8'),
       offset,
       nextOffset,
       total,
@@ -220,7 +237,7 @@ export async function readLogChunk(
     if (error?.code === 'ENOENT') {
       verifiedEnds.delete(filePath);
       return {
-        content: '',
+        content: asBuffer ? Buffer.alloc(0) : '',
         offset: 0,
         nextOffset: 0,
         total: 0,

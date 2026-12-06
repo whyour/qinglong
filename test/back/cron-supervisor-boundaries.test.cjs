@@ -28,13 +28,23 @@ async function fixture(t) {
   };
 }
 function launch(t, f, command, { fallback = false, limited = false } = {}) {
+  const native =
+    !fallback &&
+    process.platform === 'linux' &&
+    process.env.QL_NATIVE_SUPERVISOR === '1';
   const bootstrap = `import runpy,sys${
     limited
       ? ',resource;resource.setrlimit(resource.RLIMIT_FSIZE,(1024,1024))'
       : ''
-  }\n${
-    fallback ? "sys.platform='darwin'\n" : ''
-  }sys.argv=sys.argv[1:];sys.exit(runpy.run_path(sys.argv[0])['main']())`;
+  }\n${fallback ? "sys.platform='darwin'\n" : ''}sys.argv=sys.argv[1:];${
+    native
+      ? `import os;os.execv(${JSON.stringify(
+          path.join(process.env.QL_DIR, 'shell/cron-command-native'),
+        )},[${JSON.stringify(
+          path.join(process.env.QL_DIR, 'shell/cron-command-native'),
+        )}]+sys.argv)`
+      : "sys.exit(runpy.run_path(sys.argv[0])['main']())"
+  }`;
   const child = spawn(
     'python3',
     [

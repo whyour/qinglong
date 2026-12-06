@@ -172,6 +172,135 @@ test('exceptions release unbound reservations and no idle polling remains', asyn
   assert.equal(queries, 0);
 });
 
+test('ready owner birth checks are shared only within each synchronous admission scan', async (t) => {
+  const { db, enqueue, leases } = await fixture(t, 4);
+  const identity = systemOwner(process.pid);
+  const scans = [];
+  let scan;
+  const { GlobalCronBudget: Budget } = load(
+    'back/cron/execution/globalCronBudget.ts',
+    {
+      './cronProcess': {
+        systemOwner(pid) {
+          assert.equal(pid, process.pid);
+          if (scan) scan.checks++;
+          return identity;
+        },
+      },
+    },
+  );
+  const query = db.query.bind(db);
+  t.mock.method(db, 'query', async (sql, options) => {
+    if (scan) {
+      scans.push(scan);
+      scan = undefined;
+    }
+    const rows = await query(sql, options);
+    if (sql.includes('SELECT w.*')) scan = { tasks: rows.length, checks: 0 };
+    return rows;
+  });
+  const budget = new Budget(db);
+  const ids = [];
+  for (let i = 0; i < 32; i++) ids.push(await enqueue('dedup-' + i));
+  let active = 0,
+    peak = 0,
+    completed = 0;
+  await Promise.all(
+    ids.map((id) =>
+      budget.run(id, async () => {
+        peak = Math.max(peak, ++active);
+        await sleep(1);
+        active--;
+        completed++;
+      }),
+    ),
+  );
+  assert.equal(completed, ids.length);
+  assert.equal(peak, 4);
+  assert.ok(scans.some((row) => row.tasks === ids.length));
+  assert.ok(scans.length >= ids.length / 4);
+  assert.ok(scans.every((row) => row.checks === (row.tasks ? 1 : 0)));
+  assert.deepEqual(await leases(), []);
+});
+
+test('ready owner identity is reread after awaiting a stale waiter deletion', async (t) => {
+  const { db, enqueue, leases } = await fixture(t, 2);
+  for (const id of ['a-live', 'b-dead', 'c-reused']) await enqueue(id);
+  await db.query(
+    "INSERT INTO CronConcurrencyWaiters VALUES ('b-dead','dead','crond:999999999:dead')",
+  );
+  const identity = systemOwner(process.pid);
+  let reused = false;
+  const { GlobalCronBudget: Budget } = load(
+    'back/cron/execution/globalCronBudget.ts',
+    {
+      './cronProcess': {
+        systemOwner(pid) {
+          if (pid === 999999999)
+            throw Object.assign(new Error('exited'), { code: 'ESRCH' });
+          assert.equal(pid, process.pid);
+          return reused ? identity + '-reused' : identity;
+        },
+      },
+    },
+  );
+  const query = db.query.bind(db);
+  t.mock.method(db, 'query', async (sql, options) => {
+    const result = await query(sql, options);
+    if (
+      sql.startsWith('DELETE FROM CronConcurrencyWaiters') &&
+      options?.bind?.id === 'b-dead'
+    )
+      reused = true;
+    return result;
+  });
+  const budget = new Budget(db);
+  const first = budget.acquire('a-live', { owner: identity });
+  const last = budget.acquire('c-reused', { owner: identity });
+  const token = await first;
+  assert.ok(token);
+  await budget.release('a-live', token);
+  assert.equal(await last, undefined);
+  assert.equal(reused, true);
+  assert.deepEqual(await leases(), []);
+  assert.deepEqual(
+    await query('SELECT * FROM CronConcurrencyWaiters', {
+      type: QueryTypes.SELECT,
+    }),
+    [],
+  );
+});
+
+test('ready owner permission failures roll back admission and never reuse a previous scan', async (t) => {
+  const { db, enqueue, leases } = await fixture(t, 1);
+  const identity = systemOwner(process.pid);
+  let denied = false;
+  const { GlobalCronBudget: Budget } = load(
+    'back/cron/execution/globalCronBudget.ts',
+    {
+      './cronProcess': {
+        systemOwner() {
+          if (denied)
+            throw Object.assign(new Error('identity unreadable'), {
+              code: 'EACCES',
+            });
+          return identity;
+        },
+      },
+    },
+  );
+  const budget = new Budget(db);
+  const first = await enqueue('before-denied');
+  const token = await budget.acquire(first, { owner: identity });
+  await budget.release(first, token);
+  const second = await enqueue('after-denied');
+  denied = true;
+  await assert.rejects(budget.acquire(second, { owner: identity }), {
+    code: 'EACCES',
+  });
+  assert.deepEqual(await leases(), []);
+});
+
 test('an upgrade counts surviving commands created before budget leases existed', async (t) => {
   const { db, budget, enqueue, leases, history } = await fixture(t, 1);
   await enqueue('old-version');
@@ -875,3 +1004,113 @@ for (const cancel of [false, true]) {
     },
   );
 }
+
+test('priority excludes launch waiting, treats missing or stale timing as unknown and retains aging', async (t) => {
+  const { db, tasks, budget, history, enqueue, leases } = await fixture(t, 1);
+  const at = Date.now() - 60000;
+  for (const [id, duration, commandOffset, changed] of [
+    [1, 9000, 8950, false],
+    [2, 3000, 0, false],
+    [3, 1, null, false],
+    [4, 100, 0, true],
+  ]) {
+    await tasks.CrontabModel.create({
+      id,
+      name: 't' + id,
+      command: 'echo ' + id,
+      schedule: '* * * * *',
+      last_running_time: Math.floor(duration / 1000),
+      last_execution_time: Math.floor(at / 1000),
+      last_instance_id: id,
+      recovery_from: changed ? at + 1 : 0,
+    });
+    await history.enqueue('old-' + id, id, 'manual', null, at);
+    await db.query(
+      "UPDATE CronTriggers SET state='finished',started_at=$at,finished_at=$end,command_started_at=$command,instance_id=$instance WHERE id=$id",
+      {
+        bind: {
+          id: 'old-' + id,
+          at,
+          end: at + duration,
+          command: commandOffset === null ? null : at + commandOffset,
+          instance: id,
+        },
+      },
+    );
+  }
+  const token = await budget.acquire(await enqueue('occupied'));
+  for (const [id, task] of [
+    ['unknown', 3],
+    ['changed', 4],
+    ['medium', 2],
+    ['short', 1],
+    ['aged', 2],
+  ])
+    await history.enqueue(
+      id,
+      task,
+      'manual',
+      null,
+      id === 'aged' ? Date.now() - 31000 : Date.now(),
+    );
+  const order = [];
+  const jobs = ['unknown', 'changed', 'medium', 'short', 'aged'].map((id) =>
+    budget.run(id, async () => {
+      order.push(id);
+    }),
+  );
+  for (let i = 0; i < 100; i++) {
+    const [{ count }] = await db.query(
+      'SELECT COUNT(*) AS count FROM CronConcurrencyWaiters',
+      { type: QueryTypes.SELECT },
+    );
+    if (count === 5) break;
+    await sleep(10);
+  }
+  await budget.release('occupied', token);
+  await Promise.all(jobs);
+  assert.deepEqual(order.slice(0, 3), ['aged', 'short', 'medium']);
+  assert.deepEqual(new Set(order.slice(3)), new Set(['unknown', 'changed']));
+  assert.deepEqual(await leases(), []);
+});
+
+test('a stale release snapshot never deletes a permit bound to a new command identity', async (t) => {
+  const { db, budget, enqueue, leases } = await fixture(t, 1);
+  const token = await budget.acquire(await enqueue('late-bind'));
+  let unblock, sampled;
+  const barrier = new Promise((resolve) => {
+    unblock = resolve;
+  });
+  const observed = new Promise((resolve) => {
+    sampled = resolve;
+  });
+  const query = db.query.bind(db);
+  t.mock.method(db, 'query', async (sql, options) => {
+    const result = await query(sql, options);
+    if (sql.startsWith('SELECT l.*') && options?.bind?.token === token) {
+      sampled();
+      await barrier;
+    }
+    return result;
+  });
+  const releasing = budget.release('late-bind', token);
+  await observed;
+  const identity = systemOwner(process.pid);
+  await query(
+    'UPDATE CronConcurrencyLeases SET command_identity=$identity WHERE trigger_id=$id',
+    {
+      bind: { identity, id: 'late-bind' },
+    },
+  );
+  unblock();
+  await releasing;
+  assert.equal((await leases())[0].command_identity, identity);
+  await query(
+    'UPDATE CronConcurrencyLeases SET command_identity=NULL WHERE trigger_id=$id',
+    {
+      bind: { id: 'late-bind' },
+    },
+  );
+  await budget.release('late-bind', token);
+  assert.deepEqual(await leases(), []);
+});

@@ -84,6 +84,7 @@ export class TriggerSettlement implements TriggerLifecycleEvidence {
     code: number | null,
     finishedAt?: number,
     report?: VerifiedSupervisorExit | 'legacy',
+    commandStartedAt?: number,
   ) {
     const sample = await this.readScriptSample(id);
     await this.database.transaction(async (transaction) => {
@@ -98,6 +99,19 @@ export class TriggerSettlement implements TriggerLifecycleEvidence {
         finishedAt,
         report,
       );
+      // The supervisor's timing pipe is observed in memory. Persist its sample
+      // with settlement, without a writer transaction on the launch path.
+      if (Number.isSafeInteger(commandStartedAt))
+        await this.database.query(
+          `UPDATE CronTriggers SET command_started_at=$at WHERE id=$id
+           AND command_started_at IS NULL AND command_identity IS NOT NULL
+           AND owner IS NOT NULL AND started_at <= $at AND $at <= $now
+           AND state IN ('finished','failed','stopped') AND $at <= finished_at`,
+          {
+            transaction,
+            bind: { id, at: commandStartedAt, now: Date.now() },
+          },
+        );
     });
     if (sample) await fs.unlink(sample.marker).catch(() => {});
   }

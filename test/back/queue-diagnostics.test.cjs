@@ -234,3 +234,54 @@ test('removing and re-admitting an ID during an in-flight sample cannot mark the
   await until(() => calls === 2);
   pool.forget('same-id');
 });
+
+test('deferred dequeue writes only after early exit or rollback and retains the observed time', async (t) => {
+  for (const failure of [false, true]) {
+    await t.test(String(failure), async (t) => {
+      const f = await fixture(t);
+      await f.add('deferred');
+      const dequeue = {};
+      const run = f.pool.track(
+        async () => {
+          assert.equal((await f.rows())[0].dequeued_at, null);
+          assert.ok(Number.isSafeInteger(dequeue.at));
+          await sleep(20);
+          if (failure) throw Error('claim rolled back');
+        },
+        { id: 'deferred', name: 'deferred' },
+        f.db,
+        dequeue,
+      );
+      if (failure) await assert.rejects(run(), /claim rolled back/);
+      else await run();
+      await until(async () => (await f.rows())[0].dequeued_at !== null);
+      assert.equal((await f.rows())[0].dequeued_at, dequeue.at);
+      assert.equal((await f.rows('SELECT * FROM Changes')).length, 1);
+      assert.deepEqual(f.warnings, []);
+    });
+  }
+});
+
+test('committed dequeue acknowledgement avoids a second independent write', async (t) => {
+  const f = await fixture(t);
+  await f.add('committed');
+  const dequeue = {};
+  await f.pool.track(
+    async () => {
+      await f.db.transaction(async (transaction) => {
+        await f.db.query(
+          'UPDATE CronTriggers SET dequeued_at=$at,queue_live_context=NULL WHERE id=$id',
+          { transaction, bind: { id: 'committed', at: dequeue.at } },
+        );
+        assert.equal(dequeue.persisted, undefined);
+      });
+      dequeue.persisted = true;
+    },
+    { id: 'committed', name: 'committed' },
+    f.db,
+    dequeue,
+  )();
+  await sleep(20);
+  assert.equal((await f.rows())[0].dequeued_at, dequeue.at);
+  assert.equal((await f.rows('SELECT * FROM Changes')).length, 1);
+});

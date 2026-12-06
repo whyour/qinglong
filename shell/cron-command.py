@@ -2,7 +2,6 @@
 import errno
 import os
 import sys
-import threading
 import time
 
 
@@ -246,9 +245,47 @@ def spawn_command_pipes(command, merged, destination=None):
     return os.fdopen(output, 'rb') if output is not None else None, os.fdopen(error, 'rb') if error is not None else None, wait
 
 
+def open_receipt_file(directory, prefix):
+    # Only atomic private creation is needed here. tempfile also imports random,
+    # shutil and compression modules on every short-lived supervisor launch.
+    for _ in range(100):
+        # Leave room for the maximum trigger ID, signal and timestamp in NAME_MAX.
+        name = os.path.join(directory, prefix + os.urandom(8).hex())
+        try:
+            fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            continue
+        try:
+            return os.fdopen(fd, 'w'), name
+        except BaseException:
+            os.close(fd)
+            raise
+    raise FileExistsError(errno.EEXIST, 'Could not create private exit receipt')
+
+
 def main():
     command, owner, marker, node, reporter = sys.argv[1:6]
     if sys.stdin.buffer.read() != b'run\n':
+        if marker and sys.platform == 'linux':
+            # EOF without permission proves this supervisor never launched.
+            # Do not additionally depend on when the kernel reparents it: pipe
+            # closure and the observed parent identity need not change together.
+            # Cancellation is checked in the recovery transaction, not here.
+            # Bind evidence to this process birth, never a reusable trigger/PID.
+            import hashlib
+            with open('/proc/self/stat') as source:
+                fields = source.read().rsplit(') ', 1)[1].split()
+            with open('/proc/sys/kernel/random/boot_id') as source:
+                boot = source.read().strip()
+            identity = 'crond:%s:%s:%s' % (os.getpid(), fields[19], boot)
+            digest = hashlib.sha256(identity.encode('utf-8')).hexdigest()
+            directory = os.path.dirname(marker)
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+            proof = os.path.join(directory, '.unstarted.' + os.path.basename(marker) + '.' + digest)
+            fd = os.open(proof, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            os.close(fd)
+            sync_directory(directory)
+            sync_directory(os.path.dirname(directory))
         return 125
     options = sys.argv[6:]
     report_start = options[:1] == ['report-start']
@@ -262,9 +299,12 @@ def main():
                 timing.write(str(time.time_ns() // 1000000).encode('ascii'))
         except OSError:
             pass
-    streams = (([] if output is None else [threading.Thread(target=relay_log, args=(output, log_path))])
-               if log_path else [threading.Thread(target=relay, args=(output, 1)),
-                                 threading.Thread(target=relay, args=(error, 2))])
+    streams = []
+    if output is not None:
+        import threading
+        streams = ([threading.Thread(target=relay_log, args=(output, log_path))]
+                   if log_path else [threading.Thread(target=relay, args=(output, 1)),
+                                     threading.Thread(target=relay, args=(error, 2))])
     for stream in streams:
         stream.start()
     status = wait()
@@ -289,31 +329,31 @@ def main():
     if marker:
         try:
             os.makedirs(os.path.dirname(marker), mode=0o700, exist_ok=True)
-            import tempfile
             prefix = '.pending.' + os.path.basename(marker) + '.'
             directory = os.path.dirname(marker)
             stamp = prefix + 'full-' + str(signame or code) + '-' + str(finished) + '-' + checksum + '-'
             # An empty file publishes the verified result in one directory
             # operation, before any JSON body can be interrupted or run short.
-            with tempfile.NamedTemporaryFile(dir=directory, prefix=stamp, delete=False):
-                pass
+            empty, _ = open_receipt_file(directory, stamp)
+            empty.close()
             # Sync the new entry and the entry for cron-exits itself before
             # treating the marker as published or suppressing a full-volume error.
             sync_directory(directory)
             sync_directory(os.path.dirname(directory))
             try:
                 if os.statvfs(directory).f_bavail:
-                    with tempfile.NamedTemporaryFile(dir=directory, prefix=stamp, mode='w', delete=False) as out:
+                    out, out_name = open_receipt_file(directory, stamp)
+                    with out:
                         out.write(receipt)
                         out.flush()
                         os.fsync(out.fileno())
                     try:
-                        os.link(out.name, marker)
+                        os.link(out_name, marker)
                     except FileExistsError:
                         import secrets
                         while True:
                             try:
-                                os.link(out.name, os.path.join(directory, prefix + secrets.token_hex(16)))
+                                os.link(out_name, os.path.join(directory, prefix + secrets.token_hex(16)))
                                 break
                             except FileExistsError:
                                 continue

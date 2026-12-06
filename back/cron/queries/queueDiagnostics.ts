@@ -6,6 +6,9 @@ import {
 
 type Occupant = { id?: string; name: string };
 type WaitingSample = { db: Sequelize; context?: string };
+// A manual claimant can include the observed dequeue in its startup transaction.
+// Only the caller's successful COMMIT acknowledges that this sample is durable.
+export type QueueDequeue = { at?: number; persisted?: boolean };
 const LIVE_SAMPLE_INTERVAL_MS = 250;
 export type Admission = {
   queue: 'manual' | 'scheduled' | 'global';
@@ -112,22 +115,33 @@ export class QueueOccupants {
     };
   }
 
-  track<T>(job: () => Promise<T>, occupant: Occupant, db?: Sequelize) {
+  track<T>(
+    job: () => Promise<T>,
+    occupant: Occupant,
+    db?: Sequelize,
+    dequeue?: QueueDequeue,
+  ) {
     return async () => {
       this.forget(occupant.id);
       this.active.add(occupant);
       this.refresh();
-      if (occupant.id && db) {
+      const at = Date.now();
+      const record = () => {
+        if (!occupant.id || !db) return;
         void db
           .query(
             'UPDATE CronTriggers SET dequeued_at=$at,queue_live_context=NULL WHERE id=$id AND queued_at <= $at AND dequeued_at IS NULL',
-            { bind: { id: occupant.id, at: Date.now() } },
+            { bind: { id: occupant.id, at } },
           )
           .catch(this.warn);
-      }
+      };
+      if (dequeue) dequeue.at = at;
+      else record();
       try {
         return await job();
       } finally {
+        // Rejection, early exit and rollback still retain the real dequeue time.
+        if (dequeue && !dequeue.persisted) record();
         this.active.delete(occupant);
         this.refresh();
       }

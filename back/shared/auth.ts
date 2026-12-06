@@ -1,5 +1,6 @@
 import { AuthInfo, TokenInfo } from '../data/system';
-import jwt from 'jsonwebtoken';
+import type { Request } from 'express';
+import { hasValidJwt } from './requestJwt';
 
 export function isDefaultAuthInfo(authInfo: AuthInfo): boolean {
   return authInfo.username === 'admin' && authInfo.password === 'admin';
@@ -19,16 +20,14 @@ export function isValidToken(
   headerToken: string,
   platform: string,
   secret: string,
+  request?: Request,
 ): boolean {
   if (!authInfo || !headerToken) {
     return false;
   }
 
   try {
-    const claims = jwt.verify(headerToken, secret, { algorithms: ['HS384'] });
-    if (typeof claims === 'string' || typeof claims.exp !== 'number') {
-      return false;
-    }
+    if (!hasValidJwt(headerToken, secret, request)) return false;
   } catch {
     return false;
   }

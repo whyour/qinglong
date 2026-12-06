@@ -18,6 +18,9 @@ patchedDependencies:
   decode-uri-component@0.5.1:
     hash: pq5fpi6bdtcwt5b6h6ltmw7wja
     path: patches/decode-uri-component@0.5.1.patch
+  sequelize@6.37.8:
+    hash: w4g6wetlg4smtl52eoyewgw24a
+    path: patches/sequelize@6.37.8.patch
 
 dependencies:
   '@ant-design/plots':
@@ -130,7 +133,7 @@ dependencies:
     version: 3.3.0
   sequelize:
     specifier: 6.37.8
-    version: 6.37.8(@whyour/sqlite3@1.1.5)
+    version: 6.37.8(patch_hash=w4g6wetlg4smtl52eoyewgw24a)(@whyour/sqlite3@1.1.5)
   sockjs:
     specifier: ^0.3.24
     version: 0.3.24
@@ -15076,7 +15079,7 @@ packages:
     engines: {node: '>= 10.0.0'}
     dev: false
 
-  /sequelize@6.37.8(@whyour/sqlite3@1.1.5):
+  /sequelize@6.37.8(patch_hash=w4g6wetlg4smtl52eoyewgw24a)(@whyour/sqlite3@1.1.5):
     resolution: {integrity: sha512-HJ0IQFqcTsTiqbEgiuioYFMSD00TP6Cz7zoTti+zVVBwVe9fEhev9cH6WnM3XU31+ABS356durAb99ZuOthnKw==}
     engines: {node: '>=10.0.0'}
     peerDependencies:
@@ -15129,6 +15132,7 @@ packages:
     transitivePeerDependencies:
       - supports-color
     dev: false
+    patched: true
 
   /serialize-javascript@7.1.3:
     resolution: {integrity: sha512-kYEnegpAxWFjUw3dSYdSM9zVlTrsxDbsSkq/qd3B7VanqyJ+JdDy6qVyuqVGBhSfuD/rLZQEKuXsO5KZFCrVYQ==}

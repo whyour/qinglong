@@ -128,7 +128,8 @@
       "celebrate>lodash": "4.18.0"
     },
     "patchedDependencies": {
-      "decode-uri-component@0.5.1": "patches/decode-uri-component@0.5.1.patch"
+      "decode-uri-component@0.5.1": "patches/decode-uri-component@0.5.1.patch",
+      "sequelize@6.37.8": "patches/sequelize@6.37.8.patch"
     }
   },
   "dependencies": {

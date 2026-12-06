@@ -1,0 +1,110 @@
+三项目补充对比与下一步优化判断（2026-11-25）
+
+这轮补齐上一轮遗漏的跨项目对比。上一轮三个容器是青龙三个版本，不能替代青龙/白虎/呆呆的对照。当前青龙仍为未提交的状态 SQL 候选，没有在这轮修改生产代码，也没有推送远程。
+固定三镜像：青龙 sha256:3498692322ed96f7674ca03ee59aba25ac16f013725a0b25732d69fcebf04050；白虎 sha256:58a75be53249936de5f890b59cee5b3d34e853b41a044aa0e99a6d0a9ce80799；呆呆 sha256:c75605d89c6c9a9b70848ef1025bef207b862c39f838fb410fbfbd4ae7cd02ed。后两者与 11 月 24 日镜像对照一致，未追随浮动 latest 标签拉取新版本。
+
+方法
+每个容器 2CPU/1536MiB/512PID，统一任务并发上限4。三个都常驻，同时只给一个面板加压。全新隔离数据、相同脚本、16独立HTTP提交者，64任务中16长48短，Python/JavaScript/Shell轮换。
+3轮新ID冷历史，1轮固定ID预热不计分，3轮热历史；轮换项目顺序。空载前后各30秒。业务脚本含数据生成、压缩、校验和编号中英文stdout/stderr。
+采用各镜像默认缓存行为，不强制清除青龙 pnpm 缓存。因此不能将本轮青龙数字与上一轮强制冷缓存、不同容器生命周期的数字相减，声称又获得了新的代码收益。
+CPU取cgroup累计CPU秒。内存同时报告匿名峰值和含文件缓存的总峰值；表格统一取三轮各自峰值的中位数。P95为提交到脚本入口，表格为各轮P95的中位数，并另存合并样本P95。
+直接执行参照：相同64任务、相同并发4、同容器运行时、日志写入挂载文件，绕过面板API/调度/状态和回执。包含容器内启动与日志写入CPU，不包含宿主docker-exec客户端/daemon的CPU。它不具备完整面板语义，CPU差额是综合额外成本的诊断，不是可直接消除的开销预算，也不是可靠性等价方案。
+进程采样在主性能阶段后独立运行，Python/JS/Shell各一次，5ms采样可能漏掉极短PID；不是内核fork精确计数。PSS/匿名RSS快照为收尾时点，不能与cgroup峰值直接互换。
+
+判断边界
+不是已达到性能极限。上一轮SQL热点改动的完整任务CPU收益约1%，只能说明该条优化路线边际收益较小。
+CPU、内存、短任务P95需要分别判断：冷历史任务缺少耗时信息，同样默认估时下的并发接收顺序会改变长短任务排列；历史排序改善短等待不意味着整批CPU更少。
+跨项目OS、Python/Node版本不同，Go服务与多个V8进程也不是同一实现。直接执行参照帮助约束解释，但不能承诺青龙无需改变架构就一定达到白虎CPU/呆呆内存。
+已有HTTP按角色加载、gRPC处理器延迟加载和worker APM优化仍在；后续不应重复宣称这些已完成措施是新增优化。
+本轮没有重跑仪表盘5万行查询夹具或完整故障注入。上一轮当前候选的638次真实执行、16个名额检查点和348项Linux回归是独立证据，不混入本轮样本。
+跨项目对比通过也不代表上一轮候选的版本A/B验收缺口已经消失。该候选仍未提交。
+
+本轮结果（3轮中位数；CPU/延迟单位秒，内存单位MiB）
+
+冷历史：项目 | CPU | 匿名峰值 | 总内存峰值 | 短P95 | 整批完成 | CPU限流时间
+qinglong | 42.220 | 288.410 | 330.727 | 40.684 | 52.732 | 5.341
+baihu | 13.167 | 106.473 | 472.785 | 37.781 | 40.958 | 0.010
+daidai | 37.028 | 93.992 | 262.305 | 41.505 | 52.063 | 3.592
+
+热历史：项目 | CPU | 匿名峰值 | 总内存峰值 | 短P95 | 整批完成 | CPU限流时间
+qinglong | 47.128 | 313.055 | 474.855 | 18.061 | 57.157 | 19.587
+baihu | 13.694 | 126.812 | 491.250 | 33.008 | 42.086 | 0.045
+daidai | 39.925 | 101.336 | 346.660 | 39.433 | 49.563 | 6.949
+
+逐轮结果（不删除尖峰）
+qinglong cold0: CPU=43.489, anon=301.004, P95=41.185, throttled=8.396
+qinglong cold1: CPU=41.832, anon=259.648, P95=37.170, throttled=5.341
+qinglong cold2: CPU=42.220, anon=288.410, P95=40.684, throttled=3.039
+qinglong warm0: CPU=47.128, anon=312.832, P95=18.061, throttled=20.100
+qinglong warm1: CPU=55.419, anon=313.055, P95=21.512, throttled=19.395
+qinglong warm2: CPU=46.506, anon=314.184, P95=15.966, throttled=19.587
+qinglong warmup: CPU=43.366, anon=306.680, P95=45.906, throttled=4.347
+baihu cold0: CPU=13.334, anon=110.812, P95=37.781, throttled=0.010
+baihu cold1: CPU=13.167, anon=92.012, P95=38.814, throttled=0.083
+baihu cold2: CPU=12.912, anon=106.473, P95=31.390, throttled=0.000
+baihu warm0: CPU=13.458, anon=126.812, P95=32.371, throttled=0.000
+baihu warm1: CPU=14.274, anon=128.598, P95=33.008, throttled=0.045
+baihu warm2: CPU=13.694, anon=111.023, P95=38.220, throttled=0.053
+baihu warmup: CPU=13.526, anon=99.863, P95=32.227, throttled=0.000
+daidai cold0: CPU=46.482, anon=98.066, P95=44.445, throttled=3.586
+daidai cold1: CPU=36.890, anon=93.527, P95=36.471, throttled=4.580
+daidai cold2: CPU=37.028, anon=93.992, P95=41.505, throttled=3.592
+daidai warm0: CPU=38.479, anon=101.336, P95=39.433, throttled=5.529
+daidai warm1: CPU=42.379, anon=100.422, P95=45.800, throttled=10.845
+daidai warm2: CPU=39.925, anon=103.473, P95=38.152, throttled=6.949
+daidai warmup: CPU=39.282, anon=92.176, P95=47.736, throttled=11.974
+
+相同64脚本直接执行参照（每项目一次，不是三轮中位数）
+qinglong: CPU 17.278 秒，整批 42.534 秒，并发峰值 4，完整标记日志 38912 行。
+baihu: CPU 13.123 秒，整批 41.338 秒，并发峰值 4，完整标记日志 38912 行。
+daidai: CPU 19.652 秒，整批 43.643 秒，并发峰值 3，完整标记日志 38912 行。
+青龙经面板冷历史CPU中位数42.220秒，直接执行17.278秒，相差约24.942秒。这证明存在明显综合链路成本，不证明24.942秒都能去掉。白虎为13.167/13.123秒，呆呆为37.028/19.652秒；运行时差异及直接对照只有一次，不据微小差额给出精确框架成本百分比。
+
+空载匿名内存，前/后30秒窗口的结束值（MiB）
+qinglong: 202.879 / 231.809
+baihu: 11.973 / 75.434
+daidai: 19.215 / 30.949
+
+三语言累计采样PID（含常驻，不是fork精确计数）：
+qinglong: Python 20 / JS 15 / Shell 20
+baihu: Python 3 / JS 3 / Shell 8
+daidai: Python 12 / JS 8 / Shell 12
+默认缓存时机及进程寿命会影响采样，不能将这些PID数与历史不同缓存状态的记录直接相减认定版本回退。
+
+收尾时点各进程PSS/匿名RSS（MiB）
+qinglong: node /ql/static role=http PSS=154.827, anonymousRSS=136.348
+qinglong: node /ql/static role=grpc PSS=64.249, anonymousRSS=47.352
+qinglong: PM2 v7.1.2: God role=- PSS=33.655, anonymousRSS=20.832
+qinglong: node /ql/static role=- PSS=30.882, anonymousRSS=18.672
+qinglong: docker-entrypoi role=- PSS=1.363, anonymousRSS=0.543
+qinglong: crond role=- PSS=0.423, anonymousRSS=0.195
+baihu: baihu role=- PSS=98.730, anonymousRSS=70.645
+baihu: tini role=- PSS=1.117, anonymousRSS=0.094
+daidai: daidai-server role=- PSS=50.008, anonymousRSS=27.164
+daidai: nginx role=- PSS=1.344, anonymousRSS=2.059
+daidai: nginx role=- PSS=1.107, anonymousRSS=2.051
+daidai: nginx role=- PSS=1.107, anonymousRSS=2.051
+daidai: nginx role=- PSS=1.107, anonymousRSS=2.051
+daidai: entrypoint.sh role=- PSS=0.599, anonymousRSS=0.102
+daidai: nginx role=- PSS=0.538, anonymousRSS=1.586
+
+后续优化顺序
+1. 先量化并精简每任务执行链路：spawnCronCommand 是手动 runSingle 与定时 execute 的共同入口。当前每个受管任务启动独立Python监督程序、日志relay与Bash包装；核对进程CPU profile后，再对共享初始化/轻量监督实现做隔离原型A/B。执行许可、后代进程回收、独立日志、退出回执和worker故障隔离必须保留。直接执行成绩只能作诊断，不能替代完整功能验收。
+2. 内存优先看HTTP worker（PSS约154.8MiB）和调度worker（64.3MiB）的模块、缓存及活跃堆；再评估PM2与主进程重复管理（合计PSS约64.5MiB）。PSS包含共享页摊分，这不是删除两个进程就必然释放的内存承诺。现有按角色加载措施已实施，下一步需要实际模块/堆归因，不能只看导入行数。
+3. 保留短历史任务优先策略，同时验证启动阶段并发控制。青龙冷/热限流时间中位数5.34/19.59秒，说明热历史短任务集中启动时确有明显配额竞争，但不能把CPU增长全部归因于限流。限制启动初始化的同时进行数量是待测候选；全局执行上限仍为4，需重新验证取消、超时与恢复时名额清理。
+4. 冷历史缺少可用耗时，调度器不知道哪个新任务短；如需稳定改善这种负载，可评估明确的预计耗时/优先级或可靠的历史复用机制，并保留老化与公平性。不能按压测脚本参数特判来美化P95。
+5. 普通CRUD继续ORM；SQL只保留已证明有收益的热点，不再把扩大原生SQL改写作为主要优化方向。
+
+可靠性与范围
+21轮经面板混合执行（含3轮不计分预热）共1344次，817152行标记输出完整；3次直接执行参照共192次、116736行。合计1536次、933888行逐行核对，漏跑、重复、缺行、多行、乱序与异常终态均为0，实际并发峰值均不超过4。正常负载API请求无错误，OOM kill计数为0。
+另9个单任务进程采样只作诊断，不混入主性能与逐行日志统计。此前取消、超时、worker重启验收结果保持独立，不能据本轮普通执行测试宣称三个项目在这些故障下完全等价。
+青龙完整普通日志、钩子、退出回执等语义没有为了排名调整；竞品默认日志上限等差异见11月24日完整报告，本轮单任务输出低于这些上限。
+本轮新增测试与报告，未修改应用源码、未提交或推送远程。上一轮候选的原版A/B P95与内存验收缺口仍然保留。
+
+证据
+/tmp/qinglong-three-candidate-dev-2026-11-25.tar.gz
+4831个普通文件，4270844字节。
+SHA256 57182b8fdda390670d6a79e4988f6a30a0dbd1f9e6ece2379143cb133733ab7e。
+已下载并核对SHA256及成员白名单，排除token/cookie、数据目录、产品中间文件和完整内存转储。
+
+收尾：青龙许可、等待者、queued、running再次检查均为0；三个cmp3测试容器均已停止，既有业务服务未操作。项目格式化和检查通过，693文件检查、0文件需格式化。

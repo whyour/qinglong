@@ -1,0 +1,21 @@
+diff --git a/lib/dialects/sqlite/query.js b/lib/dialects/sqlite/query.js
+--- a/lib/dialects/sqlite/query.js
++++ b/lib/dialects/sqlite/query.js
+@@ -191,7 +191,7 @@
+         function afterExecute(executionError, results) {
+           try {
+             complete();
+-            resolve(query._handleQueryResponse(this, columnTypes, executionError, results, errForStack.stack));
++            resolve(query._handleQueryResponse(this, columnTypes, executionError, results, executionError ? errForStack.stack : undefined));
+             return;
+           } catch (error) {
+             reject(error);
+@@ -211,7 +211,7 @@
+         conn[method](sql, parameters, afterExecute);
+         return null;
+       };
+-      if (this.getDatabaseMethod() === "all") {
++      if (this.getDatabaseMethod() === "all" && !(this.isSelectQuery() && this.options.raw)) {
+         let tableNames = [];
+         if (this.options && this.options.tableNames) {
+           tableNames = this.options.tableNames;

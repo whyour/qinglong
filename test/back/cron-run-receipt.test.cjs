@@ -114,9 +114,12 @@ test('run returns committed per-task receipts including overlap skips and preser
 });
 
 test('transaction failure publishes neither a receipt nor a dispatch', async (t) => {
-  const { service, launched, history, models } = await fixture(t);
-  t.mock.method(models.CrontabModel, 'update', async () => {
-    throw new Error('write failed');
+  const { service, launched, history, db } = await fixture(t);
+  const query = db.query.bind(db);
+  t.mock.method(db, 'query', (sql, options) => {
+    if (String(sql).startsWith('UPDATE Crontabs SET status=3,queued_token='))
+      throw new Error('write failed');
+    return query(sql, options);
   });
   await assert.rejects(service.run([1]), /write failed/);
   assert.deepEqual(await history.recent(1, 0), []);

@@ -142,8 +142,8 @@ export class GlobalCronBudget {
     // A failed callback or a stop request is not proof that its child exited.
     if (lease && (!lease.command_identity || !liveLease(lease))) {
       await this.db.query(
-        'DELETE FROM CronConcurrencyLeases WHERE trigger_id=$id AND token=$token',
-        { bind: { id, token } },
+        'DELETE FROM CronConcurrencyLeases WHERE trigger_id=$id AND token=$token AND command_identity IS $identity',
+        { bind: { id, token, identity: lease.command_identity ?? null } },
       );
     }
     this.wake();
@@ -326,12 +326,20 @@ export class GlobalCronBudget {
               `
               SELECT w.* FROM CronConcurrencyWaiters w JOIN CronTriggers t ON t.id=w.trigger_id
               LEFT JOIN Crontabs c ON c.id=t.cron_id
+              LEFT JOIN CronTriggers previous ON previous.instance_id=c.last_instance_id AND previous.cron_id=c.id
               WHERE t.state='queued' AND COALESCE(t.stop_requested,0)=0
                 AND NOT EXISTS(SELECT 1 FROM CronConcurrencyLeases l WHERE l.trigger_id=w.trigger_id)
               ORDER BY CASE WHEN t.queued_at <= $aged THEN 0 ELSE 1 END,
                 CASE WHEN t.queued_at <= $aged THEN t.queued_at
                   ELSE CASE WHEN c.last_execution_time > 0 AND c.last_running_time IS NOT NULL
-                    THEN MAX(0,c.last_running_time)*1000 ELSE 10000 END END,
+                    THEN CASE
+                      WHEN c.last_instance_id IS NULL THEN MAX(0,c.last_running_time)*1000
+                      WHEN previous.state IN ('finished','failed')
+                        AND previous.observed_at >= COALESCE(c.recovery_from,0)
+                        AND previous.command_started_at >= previous.started_at
+                        AND previous.finished_at >= previous.command_started_at
+                      THEN CAST((previous.finished_at-previous.command_started_at)/1000 AS INTEGER)*1000
+                      ELSE 10000 END ELSE 10000 END END,
                 t.queued_at,t.observed_at,t.id`,
               {
                 bind: { aged: Date.now() - 30000 },
@@ -340,8 +348,17 @@ export class GlobalCronBudget {
               },
             );
             const selected = new Set<string>();
+            const liveOwners = new Map<string, boolean>();
             for (const request of ready) {
-              if (!budgetOwnerAlive(request.owner)) {
+              // A worker can own many waiting tasks. Check its full birth
+              // identity once during this synchronous scan, not once per task.
+              // Never retain liveness across an await or another admission.
+              let alive = liveOwners.get(request.owner);
+              if (alive === undefined) {
+                alive = budgetOwnerAlive(request.owner);
+                liveOwners.set(request.owner, alive);
+              }
+              if (!alive) {
                 await this.db.query(
                   'DELETE FROM CronConcurrencyWaiters WHERE trigger_id=$id AND token=$token',
                   {
@@ -349,6 +366,7 @@ export class GlobalCronBudget {
                     transaction,
                   },
                 );
+                liveOwners.clear();
               } else if (selected.size < free) selected.add(request.token);
             }
             // Resolve local permits in the same order as the shared ranking.

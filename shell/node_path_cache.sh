@@ -61,6 +61,26 @@ ql_read_node_path_cache() {
   return 1
 }
 
+ql_discover_node_global_path() {
+  local compile_cache="${dir_tmp}/pnpm-compile-${EUID}" mode
+  # Cache compiled CLI code, never configuration or the discovered root. Keep
+  # explicit Node settings and coverage runs untouched; older Node ignores this.
+  if [[ -z "${NODE_COMPILE_CACHE+x}" && -z "${NODE_DISABLE_COMPILE_CACHE:-}" && -z "${NODE_V8_COVERAGE:-}" ]]; then
+    if [[ ! -e "$compile_cache" && ! -L "$compile_cache" ]]; then
+      (umask 077; mkdir -p -- "$dir_tmp" && mkdir -- "$compile_cache") 2>/dev/null || true
+    fi
+    if [[ -d "$compile_cache" && ! -L "$compile_cache" && -O "$compile_cache" ]]; then
+      mode=$(stat -c '%a' "$compile_cache" 2>/dev/null) || \
+        mode=$(stat -f '%Lp' "$compile_cache" 2>/dev/null) || mode=""
+      if [[ "$mode" == 700 ]]; then
+        NODE_COMPILE_CACHE="$compile_cache" pnpm root -g 2>/dev/null
+        return $?
+      fi
+    fi
+  fi
+  pnpm root -g 2>/dev/null
+}
+
 # Keep the lock descriptor in a subshell so sourcing this helper never changes
 # the caller's descriptors. A crashed refresher releases the kernel lock.
 ql_refresh_node_global_path() (
@@ -100,7 +120,7 @@ ql_refresh_node_global_path() (
   find "$dir_tmp" -maxdepth 1 -type f -user "$EUID" \
     -name "pnpm-root-${EUID}-*.cache" -mmin +60 -delete 2>/dev/null || true
   now=${EPOCHSECONDS:-$(date +%s)}
-  result=$(pnpm root -g 9>&- 2>/dev/null) || return $?
+  result=$(ql_discover_node_global_path 9>&-) || return $?
   # Never cache failed, empty, multiline or non-absolute answers.
   if [[ "$result" == /* && "$result" != *$'\n'* && "$result" != *$'\r'* ]]; then
     (
