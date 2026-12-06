@@ -465,7 +465,7 @@ jobs:
           # The published legacy launcher resets PATH to standard directories.
           # /usr/local is confined to this disposable job container; PM2_HOME
           # remains private to each verification run.
-          npm install --global --prefix /usr/local --no-audit --no-fund pm2@6.0.14
+          npm install --global --prefix /usr/local --no-audit --no-fund pm2@6.0.14 ts-node@10.9.2 typescript@5.2.2
       - name: Install and upgrade the exact npm archive
         env:
           QL_PANEL_PACKAGE_TEST_ISOLATED: '1'

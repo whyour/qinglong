@@ -1,6 +1,11 @@
 # crond's supervisor survives the command to publish its actual exit code.
 system_receipt_cli="$QL_DIR/static/build/bootstrap/systemCron.js"
 if (( ${#BASH_SOURCE[@]} == 1 )); then
+  if [[ ${1:-} == --command-octal || ${1:-} == --command-escaped ]]; then
+    (( $# >= 2 )) || exit 2
+    printf -v system_cron_command '%b' "$2"
+    set -- "$system_cron_command" "${@:3}"
+  fi
   entered=${EPOCHREALTIME:-}
   entered=${entered/./}
   if [[ ! $entered =~ ^[0-9]{13,}$ ]]; then entered="$(date +%s)000"; fi

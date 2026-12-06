@@ -28,6 +28,7 @@ const requiredFiles = [
   '.env.example',
   'back/protos/api.proto',
   'ecosystem.config.js',
+  'tsconfig.json',
   'version.yaml',
   'shell/upgrade.cjs',
   'shell/install-bundle.cjs',
@@ -402,6 +403,41 @@ async function verifyPanel(input, output) {
       await fetch(`http://127.0.0.1:${port}/`).then((r) => r.text()),
       /<html/i,
     );
+    const verifyTypeScript = async () => {
+      const typescriptScript = path.join(
+        env.QL_DATA_DIR,
+        'scripts/npm-typescript-check.ts',
+      );
+      await fs.mkdir(path.dirname(typescriptScript), { recursive: true });
+      await fs.writeFile(
+        typescriptScript,
+        'const n: number = 42; console.log(`NPM_TS_${n}`);\n',
+      );
+      const typescriptEnv = {
+        ...env,
+        QL_DIR: root,
+        real_time: 'true',
+        no_delay: 'true',
+        QL_TRIGGER_ID: 'npm-typescript-check',
+      };
+      for (const name of Object.keys(typescriptEnv))
+        if (name.startsWith('TS_NODE_')) delete typescriptEnv[name];
+      const result = await run(
+        'bash',
+        [path.join(root, 'shell/task.sh'), 'npm-typescript-check.ts', 'now'],
+        { cwd: temp, env: typescriptEnv },
+      );
+      assert.ok(
+        result.stdout.includes('NPM_TS_42'),
+        result.stdout + result.stderr,
+      );
+      assert.doesNotMatch(result.stdout + result.stderr, /TS5109/);
+      await fs.unlink(typescriptScript);
+      console.log(
+        'Installed npm TypeScript task passed with an external data directory',
+      );
+    };
+    await verifyTypeScript();
     await stop();
     await fs.rm(path.join(temp, 'fresh'), { recursive: true, force: true });
     env.QL_DATA_DIR = data;
@@ -638,7 +674,9 @@ async function verifyPanel(input, output) {
       taskExecuted,
       'Retained task did not execute after npm package upgrades',
     );
+    await verifyTypeScript();
     const result = {
+      externalDataTypeScriptTask: true,
       node: process.version,
       platform: fixture.target,
       archiveSha256: hash(await fs.readFile(input)),

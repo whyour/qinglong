@@ -8,7 +8,7 @@ run_task_command() {
   local target=${2:-}
   if [[ -n ${QL_TRIGGER_ID:-} && ${QL_TRIGGER_ID} =~ ^[a-z0-9-]{1,120}$ && -n ${dir_tmp:-} ]]; then
     case "${1##*/}" in
-      run_shell_script|node|python3|ts-node-transpile-only)
+      run_shell_script|run_typescript_script|node|python3|ts-node-transpile-only)
         if [[ -f $target ]]; then
           local -x QL_SCRIPT_START_FILE="$dir_tmp/cron-start-$QL_TRIGGER_ID"
           local -x QL_SCRIPT_ENTRY

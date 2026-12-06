@@ -129,8 +129,15 @@ def registered(listing, task, namespace, kind):
                 continue
             ident = args[index]
             prefix, args = args[:index], args[index + 1:]
-            if len(args) == 4 and args[:3] == ['QL_TRIGGER_SOURCE=system', 'bash', '$QL_DIR/shell/system-cron.sh']:
-                args = decode(args[3])
+            if args[:3] == ['QL_TRIGGER_SOURCE=system', 'bash', '$QL_DIR/shell/system-cron.sh']:
+                if len(args) == 5 and args[3] in ('--command-octal', '--command-escaped'):
+                    pattern = r'\\0([0-7]{3})' if args[3] == '--command-octal' else r'\\([0-7]{3})'
+                    command = re.sub(pattern, lambda match: chr(int(match[1], 8)), args[4])
+                elif len(args) == 4:
+                    command = args[3]
+                else:
+                    continue
+                args = decode(command)
                 prefix = []
                 while args and re.match(r'^\w+=', args[0]) and not args[0].startswith('ID='):
                     prefix.append(args.pop(0))

@@ -1,7 +1,7 @@
 {
   "name": "@whyour/qinglong",
   "packageManager": "pnpm@8.3.1",
-  "version": "2.25.0-rc.3",
+  "version": "2.25.0-rc.8",
   "description": "Timed task management platform supporting Python3, JavaScript, Shell, Typescript",
   "repository": {
     "type": "git",
@@ -17,6 +17,7 @@
     "back/protos/api.proto",
     "cli/src/internal/maintenance/*.cjs",
     "ecosystem.config.js",
+    "./tsconfig.json",
     "patches/*.patch",
     "README*.md",
     "sample/*.sample.*",

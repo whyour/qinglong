@@ -1,8 +1,8 @@
-version: 2.25.0-rc.3
-changeLogLink: https://github.com/whyour/qinglong/blob/develop/docs/releases/2.25.0-rc.3.md
-publishTime: '2026-11-21 19:00:16'
+version: 2.25.0-rc.8
+changeLogLink: https://github.com/whyour/qinglong/blob/develop/docs/releases/2.25.0-rc.8.md
+publishTime: '2026-12-07 02:00:00'
 changeLog: |
-  1. 补齐 OpenAPI 可执行配置、脚本写入、趋势查询和 Perl 环境变量的安全边界。
-  2. 修复 HTTP 工作进程异常退出后的任务日志保留，完善正常退出与失败任务的日志记录。
-  3. 优化版本信息展示与脚本、配置编辑器的自动换行控件。
-  4. 修复 Node 24 开发模式冷启动，以及 Node、Alpine 带版本依赖卸载。
+  1. 修复自定义 QL_DATA_DIR 位于安装目录外时 TypeScript 任务报 TS5109 的问题。
+  2. Shell 与 CLI 优先尊重脚本自己的 tsconfig 和显式 TS_NODE 配置，无配置时回退到青龙配置。
+  3. 补充真实解释器回归及 npm 安装、升级后的外置数据目录执行验证。
+  4. 统一 npm、镜像和升级包版本元数据，保留此前候选版本修复。

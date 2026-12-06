@@ -16,6 +16,7 @@ import { taskDependencyEnvironment } from './dependencies';
 import { translate } from '../../shared/i18n/index';
 import { matchesDelayExtension } from './taskDelay';
 import { prepareLanguagePreload } from './languagePreload';
+import { typescriptEnvironment } from './typescriptProject';
 
 export interface ExecutionOptions {
   argv: string[];
@@ -345,6 +346,13 @@ export async function executeTask(
       );
       program = await prepareProgram({ ...context, env }, options.argv);
     }
+    if (program.program === 'ts-node-transpile-only')
+      env = await typescriptEnvironment(
+        context.root,
+        program.args[0]!,
+        program.cwd,
+        env,
+      );
     const mode = options.mode ?? 'normal';
     let accounts: number[] = [];
     let allAccounts: string[] = [];

@@ -41,6 +41,32 @@ run_shell_script() {
   )
 }
 
+run_typescript_script() {
+  # A relocated data directory cannot inherit the panel's tsconfig. Preserve
+  # explicit projects and script-local configurations; use the panel only as a fallback.
+  local -x TS_NODE_PROJECT="${TS_NODE_PROJECT:-}"
+  local script_path="$1" search_dir skip_project=false
+  case "${TS_NODE_SKIP_PROJECT:-}" in
+    1|[yY]|[yY][eE][sS]|[tT][rR][uU][eE]) skip_project=true ;;
+  esac
+  if [[ -z $TS_NODE_PROJECT && $skip_project == false && -f "$dir_root/tsconfig.json" ]]; then
+    if [[ $script_path != /* ]]; then
+      script_path="${TS_NODE_CWD:-${TS_NODE_DIR:-$PWD}}/$script_path"
+    fi
+    script_path=$(realpath "$script_path" 2>/dev/null) || script_path=""
+    if [[ -n $script_path ]]; then
+      search_dir="${script_path%/*}"
+      while [[ ! -f "$search_dir/tsconfig.json" && -n $search_dir ]]; do
+        search_dir="${search_dir%/*}"
+      done
+      if [[ ! -f "${search_dir:-/}/tsconfig.json" ]]; then
+        TS_NODE_PROJECT="$dir_root/tsconfig.json"
+      fi
+    fi
+  fi
+  ts-node-transpile-only "$@"
+}
+
 define_program() {
   local file_param=$1
   if [[ $file_param == *.js ]] || [[ $file_param == *.mjs ]]; then
@@ -50,7 +76,7 @@ define_program() {
   elif [[ $file_param == *.sh ]]; then
     which_program="run_shell_script"
   elif [[ $file_param == *.ts ]]; then
-    which_program="ts-node-transpile-only"
+    which_program="run_typescript_script"
   else
     which_program=""
   fi

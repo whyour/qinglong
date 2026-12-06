@@ -43,7 +43,9 @@ export class SystemCronAdapter {
         crontab_string += '# ';
         crontab_string += tab.schedule;
         crontab_string += ' ';
-        crontab_string += command(tab);
+        crontab_string += command(tab)
+          .replace(/\r/g, '\\r')
+          .replace(/\n/g, '\\n');
         crontab_string += '\n';
       } else {
         crontab_string += tab.schedule;
@@ -57,8 +59,14 @@ export class SystemCronAdapter {
           tab.schedule!,
         )} ID=${
           tab.id
-        } QL_TRIGGER_SOURCE=system bash "$QL_DIR/shell/system-cron.sh" ${shellQuote(
-          command(tab),
+        } QL_TRIGGER_SOURCE=system bash "$QL_DIR/shell/system-cron.sh" --command-octal ${shellQuote(
+          // crond parses comments, newlines and percent before shell quoting.
+          // Bash %b consumes up to three digits after the leading zero.
+          // Always provide all three so adjacent digits remain literal.
+          command(tab).replace(
+            /[\\\n\r#%]/g,
+            (char) => '\\0' + char.charCodeAt(0).toString(8).padStart(3, '0'),
+          ),
         )}`;
         crontab_string += '\n';
       }

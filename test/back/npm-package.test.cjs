@@ -31,6 +31,7 @@ async function packageFixture(t) {
     '.env.example',
     'ecosystem.config.js',
     'version.yaml',
+    'tsconfig.json',
     'README.md',
     'LICENSE',
     'scripts/prepare-npm-package.cjs',
@@ -88,6 +89,9 @@ async function packageFixture(t) {
     'data/config/auth.json',
     'back/private.json',
     'back/private.ts',
+    'back/tsconfig.json',
+    'cli/tsconfig.json',
+    'sample/tsconfig.json',
     'sample/tool.ts',
     'sample/private.json',
     'sample/__pycache__/notify.pyc',
@@ -182,6 +186,10 @@ test('real npm pack excludes local state and its installed lifecycle restores ve
     /Unexpected npm file/,
   );
   const names = new Set(archive.files.map((file) => file.path));
+  assert.ok(
+    names.has('tsconfig.json'),
+    'published TypeScript runtime configuration',
+  );
   assert.ok(names.has('shell/upgrade-lock.yaml'));
   assert.ok(names.has('shell/subscription-files.py'));
   for (const name of Object.keys(files)) assert.ok(names.has('static/' + name));
@@ -206,6 +214,21 @@ test('real npm pack excludes local state and its installed lifecycle restores ve
     { cwd: temp, env, timeout: 60000 },
   );
   const installed = path.join(prefix, 'node_modules/@whyour/qinglong');
+  const script = path.join(installed, 'data/scripts/npm-typescript-check.ts');
+  await fs.mkdir(path.dirname(script), { recursive: true });
+  await fs.writeFile(
+    script,
+    'const n: number = 42; console.log(`PACKED_TS_${n}`);\n',
+  );
+  const typescriptEnv = { ...env };
+  delete typescriptEnv.TS_NODE_PROJECT;
+  delete typescriptEnv.TS_NODE_COMPILER_OPTIONS;
+  const typescript = await execute(
+    process.execPath,
+    [require.resolve('ts-node/dist/bin-transpile.js'), script],
+    { cwd: path.dirname(script), env: typescriptEnv },
+  );
+  assert.equal(typescript.stdout.trim(), 'PACKED_TS_42');
   for (const patch of patches)
     assert.deepEqual(
       await fs.readFile(path.join(installed, patch)),
