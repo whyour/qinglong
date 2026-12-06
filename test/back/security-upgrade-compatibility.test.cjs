@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { createRequire } = require('node:module');
 const { once } = require('node:events');
-const { Readable } = require('node:stream');
+const { pipeline } = require('node:stream/promises');
 const { gzipSync } = require('node:zlib');
 const express = require('express');
 const bodyParser = require('body-parser');
@@ -119,7 +119,7 @@ test('CommonJS query-string consumers retain safe decoding with the ESM compatib
   assert.equal(decode(input), '%FFA'.repeat(20000));
 });
 
-test('tar keeps the streaming API used by sqlite native package installation', async (t) => {
+test('sqlite native package installation extracts streamed archives without legacy tar', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ql-tar-compat-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const source = path.join(root, 'source');
@@ -127,17 +127,18 @@ test('tar keeps the streaming API used by sqlite native package installation', a
   fs.mkdirSync(source);
   fs.mkdirSync(target);
   fs.writeFileSync(path.join(source, 'binding.node'), 'fixture');
-  const sqliteRequire = createRequire(require.resolve('sqlite3'));
-  const tar = sqliteRequire('tar');
-  const chunks = [];
-  for await (const chunk of tar.create({ cwd: source, gzip: true }, [
-    'binding.node',
-  ]))
-    chunks.push(chunk);
-  const extractor = tar.extract({ cwd: target });
-  const completed = once(extractor, 'close');
-  Readable.from(Buffer.concat(chunks)).pipe(extractor);
-  await completed;
+  const sqliteRequire = createRequire(require.resolve('sqlite3/package.json'));
+  const archive = sqliteRequire('./tools/archive.js');
+  assert.equal(sqliteRequire('./package.json').dependencies.tar, undefined);
+  const filename = path.join(root, 'binding.tgz');
+  await require('tar/core').create(
+    { fs: fs.promises, cwd: source, gzip: true, file: filename },
+    ['binding.node'],
+  );
+  await pipeline(
+    fs.createReadStream(filename),
+    archive.extract({ cwd: target }),
+  );
   assert.equal(
     fs.readFileSync(path.join(target, 'binding.node'), 'utf8'),
     'fixture',

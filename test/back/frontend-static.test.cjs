@@ -5,6 +5,7 @@ const fsp = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const express = require('express');
+const rateLimit = require('express-rate-limit');
 const { frontendStatic } = require('../../back/shared/frontendStatic');
 
 test('API namespaces skip frontend filesystem lookups without bypassing auth or breaking uploads and base paths', async (t) => {
@@ -25,6 +26,7 @@ test('API namespaces skip frontend filesystem lookups without bypassing auth or 
   await fsp.writeFile(path.join(dist, 'apiary/example'), 'sibling');
   await fsp.writeFile(path.join(upload, 'public.txt'), 'UPLOAD');
   const router = express.Router();
+  router.use(rateLimit({ windowMs: 60_000, limit: 100 }));
   router.use('/api/static', express.static(upload));
   router.use(frontendStatic(dist, ['/api', '/open']));
   router.use(['/api', '/open'], (_req, res) =>

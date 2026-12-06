@@ -1,6 +1,6 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const tar = require('tar');
+const tar = require('tar/core');
 const bundle = require('../cli/src/internal/maintenance/platformBundle.cjs');
 const {
   verifyUpgrade,
@@ -88,8 +88,9 @@ async function buildBundle(root, output) {
     const filename = `qinglong-${build.sourceCommit}-${bundle.targetKey(
       target,
     )}.tar.gz`;
-    await tar.c(
+    await tar.create(
       {
+        fs,
         gzip: true,
         portable: true,
         noMtime: true,

@@ -5,7 +5,9 @@ const crypto = require('node:crypto');
 const os = require('node:os');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
-const tar = require('tar');
+// Bundle the runtime-independent parser: the server entry requires Node 22,
+// while an installed panel may still upgrade with Node 20 on ARMv6.
+const tar = require('tar/core');
 const { serverRuntimeArgs } = require('./nodeRuntime.cjs');
 const {
   prestartBackend,
@@ -229,46 +231,41 @@ async function smokeDependencies(source, signal) {
 async function extractArchive(archive, destination) {
   const entries = new Map(),
     links = new Set();
-  let unpacked = 0,
-    invalid;
-  await tar.t({
+  let unpacked = 0;
+  await tar.list({
+    fs,
     file: archive,
     strict: true,
-    onReadEntry(entry) {
-      try {
-        const name = entry.path.replace(/\/$/, '');
+    onEntry(entry) {
+      const name = entry.path.replace(/\/$/, '');
+      if (
+        !name ||
+        name.includes('\\') ||
+        /[\x00-\x1f\x7f]/.test(name) ||
+        name.split('/').some((p) => !p || p === '.' || p === '..') ||
+        !(name === 'qinglong' || name.startsWith('qinglong/')) ||
+        entries.has(name) ||
+        !['File', 'OldFile', 'Directory', 'SymbolicLink'].includes(entry.type)
+      )
+        throw new Error(`Unsafe bundle archive entry: ${name}`);
+      unpacked += entry.size;
+      if (unpacked > 2 * 1024 ** 3 || entries.size > 200000)
+        throw new Error('Bundle archive exceeds extraction limits');
+      entries.set(name, entry.type);
+      if (entry.type === 'SymbolicLink') {
         if (
-          !name ||
-          name.includes('\\') ||
-          /[\x00-\x1f\x7f]/.test(name) ||
-          name.split('/').some((p) => !p || p === '.' || p === '..') ||
-          !(name === 'qinglong' || name.startsWith('qinglong/')) ||
-          entries.has(name) ||
-          !['File', 'OldFile', 'Directory', 'SymbolicLink'].includes(entry.type)
-        )
-          throw new Error(`Unsafe bundle archive entry: ${name}`);
-        unpacked += entry.size;
-        if (unpacked > 2 * 1024 ** 3 || entries.size > 200000)
-          throw new Error('Bundle archive exceeds extraction limits');
-        entries.set(name, entry.type);
-        if (entry.type === 'SymbolicLink') {
-          if (
-            path.posix.isAbsolute(entry.linkpath) ||
-            entry.linkpath.includes('\\') ||
-            !inside(
-              '/qinglong',
-              path.posix.resolve('/', path.posix.dirname(name), entry.linkpath),
-            )
+          path.posix.isAbsolute(entry.linkpath) ||
+          entry.linkpath.includes('\\') ||
+          !inside(
+            '/qinglong',
+            path.posix.resolve('/', path.posix.dirname(name), entry.linkpath),
           )
-            throw new Error('Unsafe bundle symlink');
-          links.add(name);
-        }
-      } catch (error) {
-        invalid ||= error;
+        )
+          throw new Error('Unsafe bundle symlink');
+        links.add(name);
       }
     },
   });
-  if (invalid) throw invalid;
   for (const name of entries.keys()) {
     let parent = path.posix.dirname(name);
     while (parent !== '.') {
@@ -277,12 +274,14 @@ async function extractArchive(archive, destination) {
       parent = path.posix.dirname(parent);
     }
   }
-  await tar.x({
+  await tar.extract({
+    fs,
     file: archive,
-    cwd: destination,
+    cwd: path.resolve(destination),
+    platform: process.platform === 'win32' ? 'win32' : 'posix',
     strict: true,
     preservePaths: false,
-    noChown: true,
+    preserveOwner: false,
     umask: 0,
   });
 }
