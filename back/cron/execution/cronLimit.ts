@@ -2,7 +2,7 @@ import { EventEmitter } from 'events';
 import PQueue, { QueueAddOptions } from 'p-queue-cjs';
 import os from 'os';
 import type { Sequelize } from 'sequelize';
-import { QueueOccupants } from '../queries/queueDiagnostics';
+import { QueueOccupants, type QueueDequeue } from '../queries/queueDiagnostics';
 import { CronWaitQueue, CronQueueOptions } from './cronWaitQueue';
 import { AuthDataType, SystemModel } from '../../data/system';
 import Logger from '../../loaders/logger';
@@ -228,10 +228,11 @@ class CronLimit {
     current?: () => boolean,
     signal?: EventEmitter,
     dispatch?: (job: () => Promise<T>) => Promise<T | void>,
+    dequeue?: QueueDequeue,
   ) {
     // Durable wait diagnostics come from the shared budget, before local
     // dispatch. Local occupancy cannot see other workers or a fresh batch.
-    const tracked = pool.track(fn, occupant, db);
+    const tracked = pool.track(fn, occupant, db, dequeue);
     return async () => {
       try {
         return occupant.id && db
@@ -253,6 +254,7 @@ class CronLimit {
     options?: Partial<QueueAddOptions>,
     occupant: { id?: string; name: string } = { name: '—' },
     db?: Sequelize,
+    dequeue?: QueueDequeue,
   ): Promise<T | void> {
     const run = this.trackAdmission(
       this.manualOccupants,
@@ -264,6 +266,7 @@ class CronLimit {
       occupant.id && db
         ? (job) => this.manualCronoLimit.add(job, options)
         : undefined,
+      dequeue,
     );
     return occupant.id && db ? run() : this.manualCronoLimit.add(run, options);
   }

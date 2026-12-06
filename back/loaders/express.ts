@@ -17,6 +17,8 @@ import { AppScope } from '../data/open';
 import uniqueConstraintError from '../middlewares/uniqueConstraintError';
 import protectedPathCase from '../middlewares/protectedPathCase';
 import Logger from './logger';
+import { requestJwtOptions } from '../shared/requestJwt';
+import { frontendStatic } from '../shared/frontendStatic';
 
 function resolveTrustProxy(value = process.env.QL_TRUST_PROXY) {
   const setting = value?.trim();
@@ -75,13 +77,10 @@ export default ({ app }: { app: Application }) => {
   app.use(bodyParser.urlencoded({ limit: '50mb', extended: true }));
 
   const frontendPath = path.join(config.rootPath, 'static/dist');
-  app.use(express.static(frontendPath));
+  app.use(frontendStatic(frontendPath, [config.api.prefix, '/open']));
 
   app.use(
-    expressjwt({
-      secret: config.jwt.secret,
-      algorithms: ['HS384'],
-    }).unless({
+    expressjwt(requestJwtOptions(config.jwt.secret)).unless({
       path: [...config.apiWhiteList, /^(\/(?!api\/).*)$/i],
     }),
   );
@@ -182,7 +181,9 @@ export default ({ app }: { app: Application }) => {
     }
 
     const authInfo = await shareStore.getAuthInfo();
-    if (isValidToken(authInfo, headerToken, req.platform, config.jwt.secret)) {
+    if (
+      isValidToken(authInfo, headerToken, req.platform, config.jwt.secret, req)
+    ) {
       return next();
     }
 

@@ -20,7 +20,7 @@ export type CronLogOptions = LogReadOptions & {
   instanceId?: number;
 };
 
-export type CronLogResult = LogChunk & {
+export type CronLogResult<T = string> = LogChunk<T> & {
   status: string;
   logPath?: string;
   triggerId?: string;
@@ -36,10 +36,19 @@ export class CronLogReader {
     ) => Promise<Crontab>,
   ) {}
 
+  public log(id: number, options?: CronLogOptions): Promise<CronLogResult>;
+  public log(
+    id: number,
+    options: CronLogOptions,
+    asBuffer: true,
+  ): Promise<CronLogResult<Buffer>>;
   public async log(
     id: number,
     options: CronLogOptions = {},
-  ): Promise<CronLogResult> {
+    asBuffer = false,
+  ): Promise<CronLogResult<string | Buffer>> {
+    const encode = (content: string) =>
+      asBuffer ? Buffer.from(content) : content;
     let doc: Pick<Crontab, 'status' | 'log_path' | 'log_name'> & {
       logTriggerId?: string;
     };
@@ -77,7 +86,7 @@ export class CronLogReader {
     const triggerId = doc.logTriggerId ?? undefined;
     if (doc.log_name === '/dev/null' || doc.log_path === '/dev/null') {
       return {
-        content: t('日志设置为忽略'),
+        content: encode(t('日志设置为忽略')),
         status: 'ignored',
         triggerId,
         offset: 0,
@@ -90,7 +99,7 @@ export class CronLogReader {
       // The next run has reserved a slot but has not published its own path yet.
       return {
         triggerId,
-        content: '',
+        content: encode(''),
         status: 'running',
         offset: 0,
         nextOffset: 0,
@@ -111,6 +120,7 @@ export class CronLogReader {
         changed
           ? { ...options, cursor: undefined, offset: 0, tail: !options.follow }
           : options,
+        asBuffer,
       );
       const isRunning =
         typeof doc.status === 'number' &&
@@ -129,7 +139,9 @@ export class CronLogReader {
           : 'notFound';
       return {
         triggerId,
-        content: status === 'running' ? t('运行中...') : t('日志不存在...'),
+        content: encode(
+          status === 'running' ? t('运行中...') : t('日志不存在...'),
+        ),
         status,
         offset: 0,
         nextOffset: 0,

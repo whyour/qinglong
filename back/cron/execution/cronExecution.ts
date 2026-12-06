@@ -1,3 +1,4 @@
+import { serializeManualSubmission } from '../../shared/manualSubmission';
 import { randomUUID } from 'crypto';
 import dayjs from 'dayjs';
 import fs from 'fs/promises';
@@ -5,6 +6,7 @@ import path from 'path';
 import {
   FindOptions,
   Op,
+  QueryTypes,
   Transaction,
   col,
   col as colFn,
@@ -31,6 +33,7 @@ import { TriggerHistory, TriggerState } from '../history';
 import { shellValue } from '../scheduling/cronScheduling';
 import { releaseCronCommand, spawnCronCommand } from './cronCommandProcess';
 import taskLimit from './cronLimit';
+import type { QueueDequeue } from '../queries/queueDiagnostics';
 import {
   finishStoppedTree,
   hasLiveCronProcess,
@@ -81,77 +84,93 @@ export class CronExecution {
     const token = randomUUID();
     const database = CrontabModel.sequelize!;
     const history = new TriggerHistory(database);
-    const submission = await database.transaction(async (transaction) => {
-      const rows = await CrontabModel.findAll({
-        where: { id: ids },
-        transaction,
-      });
-      const accepted: Crontab[] = [];
-      const triggers: Array<{
-        taskId: number;
-        triggerId: string;
-        state: 'queued' | 'skipped';
-        reason: 'overlap' | null;
-      }> = [];
-      for (const row of rows) {
-        const id = row.id!;
-        const trigger = token + '-' + id;
-        await history.enqueue(
-          trigger,
-          id,
-          source,
-          null,
-          Date.now(),
+    const submission = await serializeManualSubmission(database, () =>
+      database.transaction(async (transaction) => {
+        const rows = await CrontabModel.findAll({
+          where: { id: ids },
           transaction,
-        );
-        if (
-          !row.allow_multiple_instances &&
-          (hasLiveCronProcess(row.status, row.pid) ||
-            (await history.isRunning(id, transaction)))
-        ) {
-          await history.finish(
+        });
+        const accepted: Crontab[] = [];
+        const triggers: Array<{
+          taskId: number;
+          triggerId: string;
+          state: 'queued' | 'skipped';
+          reason: 'overlap' | null;
+        }> = [];
+        for (const row of rows) {
+          const id = row.id!;
+          const trigger = token + '-' + id;
+          await history.enqueue(
             trigger,
-            'skipped',
-            'overlap',
+            id,
+            source,
             null,
+            Date.now(),
             transaction,
           );
-          triggers.push({
-            taskId: id,
-            triggerId: trigger,
-            state: 'skipped',
-            reason: 'overlap',
-          });
-        } else {
-          accepted.push(row.get({ plain: true }));
+          if (
+            !row.allow_multiple_instances &&
+            (hasLiveCronProcess(row.status, row.pid) ||
+              (await history.isRunning(id, transaction)))
+          ) {
+            await history.finish(
+              trigger,
+              'skipped',
+              'overlap',
+              null,
+              transaction,
+            );
+            triggers.push({
+              taskId: id,
+              triggerId: trigger,
+              state: 'skipped',
+              reason: 'overlap',
+            });
+          } else {
+            accepted.push(row.get({ plain: true }));
+            await database.query(
+              'INSERT INTO CronManualSubmissions(trigger_id,token,snapshot) VALUES ($id,$token,$snapshot)',
+              {
+                transaction,
+                bind: {
+                  id: trigger,
+                  token,
+                  snapshot: JSON.stringify(row.get({ plain: true })),
+                },
+              },
+            );
+            triggers.push({
+              taskId: id,
+              triggerId: trigger,
+              state: 'queued',
+              reason: null,
+            });
+          }
+        }
+        // Fixed execution-state writes bypass ORM query construction. Preserve
+        // the accepted set and the caller's transaction; CRUD still uses models.
+        const updatedAt = new Date()
+          .toISOString()
+          .replace('T', ' ')
+          .replace('Z', ' +00:00');
+        for (let offset = 0; offset < accepted.length; offset += 200) {
+          const ids = accepted
+            .slice(offset, offset + 200)
+            .map((row) => row.id!);
           await database.query(
-            'INSERT INTO CronManualSubmissions(trigger_id,token,snapshot) VALUES ($id,$token,$snapshot)',
+            `UPDATE Crontabs SET status=3,queued_token=$1,updatedAt=$2 WHERE id IN (${ids
+              .map((_, index) => '$' + (index + 3))
+              .join(',')})`,
             {
               transaction,
-              bind: {
-                id: trigger,
-                token,
-                snapshot: JSON.stringify(row.get({ plain: true })),
-              },
+              bind: [token, updatedAt, ...ids],
+              type: QueryTypes.BULKUPDATE,
             },
           );
-          triggers.push({
-            taskId: id,
-            triggerId: trigger,
-            state: 'queued',
-            reason: null,
-          });
         }
-      }
-      await CrontabModel.update(
-        { status: CrontabStatus.queued, queued_token: token },
-        {
-          where: { id: accepted.map((row) => row.id!) },
-          transaction,
-        },
-      );
-      return { queued: accepted, triggers };
-    });
+        return { queued: accepted, triggers };
+      }),
+    );
     for (const row of submission.queued) {
       const id = row.id!;
       void this.host
@@ -176,8 +195,15 @@ export class CronExecution {
           attributes: [],
           required: true,
           where: {
-            state: 'queued',
-            [Op.or]: [{ stop_requested: null }, { stop_requested: 0 }],
+            [Op.and]: [
+              {
+                [Op.or]: [
+                  { state: 'queued' },
+                  { state: 'running', reason: 'restart' },
+                ],
+              },
+              { [Op.or]: [{ stop_requested: null }, { stop_requested: 0 }] },
+            ],
           },
         },
       ],
@@ -187,12 +213,39 @@ export class CronExecution {
       ],
       raw: true,
     });
-    for (const row of rows) {
-      const snapshot: Crontab = JSON.parse(row.snapshot);
-      void this.host
-        .runSingle(snapshot.id!, row.token, row.trigger_id, snapshot)
-        .catch((error) => this.logger.error(String(error)));
-    }
+    const pending = new Map(rows.map((row) => [row.trigger_id, row]));
+    if (!pending.size) return;
+    const history = new TriggerHistory(CrontabModel.sequelize!);
+    const resume = async () => {
+      try {
+        await history.recoverSystemOwners();
+        const states = await executionModel(
+          CrontabModel.sequelize!,
+          'CronTriggers',
+        ).findAll({
+          attributes: ['id', 'state'],
+          where: { id: [...pending.keys()] },
+          raw: true,
+        });
+        const byId = new Map(states.map((row) => [row.id, row.state]));
+        for (const [id, row] of pending) {
+          const state = byId.get(id);
+          if (state === 'running') continue;
+          pending.delete(id);
+          if (state !== 'queued') continue;
+          const snapshot: Crontab = JSON.parse(row.snapshot);
+          void this.host
+            .runSingle(snapshot.id!, row.token, row.trigger_id, snapshot)
+            .catch((error) => this.logger.error(String(error)));
+        }
+      } catch (error) {
+        this.logger.error(String(error));
+      }
+      // Only the startup orphan cohort is watched. Never resubmit normal live
+      // requests or poll an idle worker after that finite cohort drains.
+      if (pending.size) setTimeout(resume, 15000).unref();
+    };
+    await resume();
   }
 
   private readonly stoppingBatches = new Map<string, Promise<void>>();
@@ -747,6 +800,8 @@ export class CronExecution {
     triggerId?: string,
     submitted?: Crontab,
   ): Promise<number | void> {
+    const dequeue: QueueDequeue | undefined =
+      triggerId && submitted ? {} : undefined;
     return taskLimit.manualRunWithCronLimit(
       async () => {
         let absolutePath: string | undefined;
@@ -754,6 +809,8 @@ export class CronExecution {
         let queuedLogPath: string | null | undefined;
         let queuedToken: string | null = null;
         let claimed = false;
+        let claimDenied = false;
+        let commandStartedAt: number | undefined;
         const history = new TriggerHistory(CrontabModel.sequelize!);
         let state: TriggerState = 'skipped';
         let reason: string | null = 'changed';
@@ -804,19 +861,6 @@ export class CronExecution {
             await fs.mkdir(path.dirname(absolutePath), { recursive: true });
           }
           const outputPath = absolutePath;
-          if (triggerId && submitted) {
-            const claim = await history.claimManual(
-              triggerId,
-              submitted,
-              expectedToken!,
-              independent,
-            );
-            if (claim !== 'started') {
-              reason = claim;
-              queuedToken = expectedToken!;
-              return;
-            }
-          }
           const launchCommand = `real_log_path=${shellValue(
             logPath,
           )} no_delay=true ${this.host.makeCommand(cron, true)}`;
@@ -826,57 +870,88 @@ export class CronExecution {
           const cp = spawnCronCommand(
             launchCommand,
             triggerId,
-            undefined,
+            (at) => {
+              commandStartedAt = at;
+            },
             outputPath,
           );
           // Install observers before the first await: very short children may already exit.
           const { completed } = observeChildProcess(cp, {
             onStart: async () => {
               try {
-                if (
-                  triggerId &&
-                  !(await history.bindCommand(triggerId, cp.pid!, logPath))
-                )
-                  throw new Error('Task was cancelled before startup');
-                const [count] = await CrontabModel.update(
-                  {
-                    status: CrontabStatus.running,
-                    pid: cp.pid,
-                    log_path: logPath,
-                    ...(!triggerId && {
-                      last_execution_time: dayjs().unix(),
-                      last_running_time: null,
-                    }),
-                  },
-                  {
-                    where: {
-                      id,
-                      ...(independent
-                        ? {}
-                        : {
-                            status: CrontabStatus.queued,
-                            [Op.and]: [
-                              where(colFn('queued_token'), {
-                                [Op.eq]: queuedToken,
-                              }),
-                              where(colFn('log_path'), {
-                                [Op.eq]: queuedLogPath,
-                              }),
-                            ],
-                          }),
+                const bind = async (transaction?: Transaction) => {
+                  if (triggerId && submitted) {
+                    const claim = await history.claimManual(
+                      triggerId,
+                      submitted,
+                      expectedToken!,
+                      independent,
+                      transaction,
+                      dequeue?.at,
+                    );
+                    if (claim !== 'started') {
+                      reason = claim;
+                      queuedToken = expectedToken!;
+                      claimDenied = true;
+                      return;
+                    }
+                  }
+                  if (
+                    triggerId &&
+                    !(await history.bindCommand(
+                      triggerId,
+                      cp.pid!,
+                      logPath,
+                      transaction,
+                    ))
+                  )
+                    throw new Error('Task was cancelled before startup');
+                  const count = await CrontabModel.sequelize!.query(
+                    `UPDATE Crontabs SET status=0,pid=$pid,log_path=$log,
+                   last_execution_time=CASE WHEN $legacy THEN $started ELSE last_execution_time END,
+                   last_running_time=CASE WHEN $legacy THEN NULL ELSE last_running_time END,
+                   updatedAt=$updatedAt WHERE id=$id AND
+                   ($independent OR (status=3 AND queued_token IS $token AND log_path IS $previousLog))`,
+                    {
+                      transaction,
+                      type: QueryTypes.BULKUPDATE,
+                      bind: {
+                        id,
+                        pid: cp.pid!,
+                        log: logPath,
+                        legacy: Number(!triggerId),
+                        started: dayjs().unix(),
+                        independent: Number(independent),
+                        token: queuedToken,
+                        previousLog: queuedLogPath ?? null,
+                        updatedAt: new Date()
+                          .toISOString()
+                          .replace('T', ' ')
+                          .replace('Z', ' +00:00'),
+                      },
                     },
-                  },
-                );
-                if (count !== 1)
-                  throw new Error(
-                    'Task was stopped or superseded before startup',
                   );
+                  if (count !== 1)
+                    throw new Error(
+                      'Task was stopped or superseded before startup',
+                    );
+                };
+                // Publish the claim, lease, instance and task status together. The
+                // supervisor remains blocked until this commit succeeds.
+                if (triggerId) await CrontabModel.sequelize!.transaction(bind);
+                else await bind();
+                if (claimDenied) {
+                  cp.stdin.end();
+                  return;
+                }
+                if (dequeue) dequeue.persisted = true;
                 claimed = true;
                 if (triggerId) {
                   if (await history.shouldStop(triggerId)) cp.stdin.end();
                   else await releaseCronCommand(cp);
                 }
               } catch (error) {
+                claimDenied = false;
                 if (triggerId) cp.stdin.destroy();
                 else if (cp.pid) await killTask(cp.pid, true);
                 throw error;
@@ -899,6 +974,7 @@ export class CronExecution {
               : undefined,
           });
           const result = await completed;
+          if (claimDenied) return;
           state = result.signal
             ? 'stopped'
             : result.error || result.code !== 0
@@ -938,33 +1014,24 @@ export class CronExecution {
           }
           try {
             // Do not overwrite a newer run's state or its script-reported exit code.
-            await CrontabModel.update(
+            await CrontabModel.sequelize!.query(
+              `UPDATE Crontabs SET status=1,pid=NULL,queued_token=NULL,updatedAt=$updatedAt
+               WHERE id=$id AND queued_token IS $token AND
+               (($unclaimed AND status=3 AND log_path IS $previousLog) OR
+                ($claimed AND status=0 AND log_path=$log))`,
               {
-                status: CrontabStatus.idle,
-                pid: null,
-                queued_token: null,
-              } as any,
-              {
-                where: {
+                type: QueryTypes.BULKUPDATE,
+                bind: {
                   id: cronId,
-                  [Op.and]: where(colFn('queued_token'), {
-                    [Op.eq]: queuedToken,
-                  }),
-                  [Op.or]: [
-                    ...(queuedLogPath !== undefined && !claimed
-                      ? [
-                          {
-                            status: CrontabStatus.queued,
-                            [Op.and]: where(colFn('log_path'), {
-                              [Op.eq]: queuedLogPath,
-                            }),
-                          },
-                        ]
-                      : []),
-                    ...(claimed && logPath
-                      ? [{ log_path: logPath, status: CrontabStatus.running }]
-                      : []),
-                  ],
+                  token: queuedToken,
+                  unclaimed: Number(queuedLogPath !== undefined && !claimed),
+                  previousLog: queuedLogPath ?? null,
+                  claimed: Number(Boolean(claimed && logPath)),
+                  log: logPath ?? null,
+                  updatedAt: new Date()
+                    .toISOString()
+                    .replace('T', ' ')
+                    .replace('Z', ' +00:00'),
                 },
               },
             );
@@ -975,7 +1042,15 @@ export class CronExecution {
             );
           }
           if (triggerId)
-            await history.complete(triggerId, state, reason, exitCode);
+            await history.complete(
+              triggerId,
+              state,
+              reason,
+              exitCode,
+              undefined,
+              undefined,
+              commandStartedAt,
+            );
         }
       },
       undefined,
@@ -984,6 +1059,7 @@ export class CronExecution {
         name: submitted?.name || submitted?.command || String(cronId),
       },
       CrontabModel.sequelize,
+      dequeue,
     );
   }
 }

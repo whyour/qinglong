@@ -104,8 +104,17 @@ export class TriggerHistory {
     snapshot: Crontab,
     token: string,
     independent: boolean,
+    transaction?: Transaction,
+    dequeuedAt?: number,
   ) {
-    return this.lifecycle.claimManual(id, snapshot, token, independent);
+    return this.lifecycle.claimManual(
+      id,
+      snapshot,
+      token,
+      independent,
+      transaction,
+      dequeuedAt,
+    );
   }
 
   async finish(
@@ -134,6 +143,7 @@ export class TriggerHistory {
     code: number | null,
     finishedAt?: number,
     report?: VerifiedSupervisorExit | 'legacy',
+    commandStartedAt?: number,
   ) {
     return this.settlement.complete(
       id,
@@ -142,6 +152,7 @@ export class TriggerHistory {
       code,
       finishedAt,
       report,
+      commandStartedAt,
     );
   }
 
@@ -332,8 +343,13 @@ export class TriggerHistory {
     return this.lifecycle.recordCommandStart(id, at);
   }
 
-  async bindCommand(id: string, pid: number, log?: string) {
-    return this.lifecycle.bindCommand(id, pid, log);
+  async bindCommand(
+    id: string,
+    pid: number,
+    log?: string,
+    transaction?: Transaction,
+  ) {
+    return this.lifecycle.bindCommand(id, pid, log, transaction);
   }
 
   async activeCommands(ids: number[], transaction?: Transaction) {

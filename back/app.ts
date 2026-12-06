@@ -161,7 +161,34 @@ class Application {
     ) {
       workerEnv.pmx = 'false';
     }
-    const worker = cluster.fork(workerEnv);
+    const execArgv = cluster.settings?.execArgv ?? process.execArgv;
+    const constrainedMemory = (
+      process as NodeJS.Process & { constrainedMemory?: () => number }
+    ).constrainedMemory?.();
+    const tuneHttpHeap =
+      serviceType === 'http' &&
+      process.env.QL_CONTAINER === 'true' &&
+      Number(process.versions?.node?.split('.')[0]) >= 24 &&
+      (constrainedMemory ?? 0) >= 1024 ** 3 &&
+      !/--(?:max|min)[-_]semi[-_]space[-_]size\b/.test(
+        `${(execArgv ?? []).join(' ')} ${process.env.NODE_OPTIONS ?? ''}`,
+      );
+    let worker: Worker;
+    if (tuneHttpHeap) {
+      // Bound transient HTTP allocations without changing the old-generation
+      // budget. Pass a process argument, not NODE_OPTIONS inherited by tasks.
+      cluster.setupPrimary({
+        execArgv: [...execArgv, '--max-semi-space-size=16'],
+      });
+      try {
+        worker = cluster.fork(workerEnv);
+      } finally {
+        // A later gRPC restart must retain its own original runtime arguments.
+        cluster.setupPrimary({ execArgv });
+      }
+    } else {
+      worker = cluster.fork(workerEnv);
+    }
     if (serviceType === 'grpc')
       worker.on('message', (msg) => {
         if (

@@ -1,4 +1,4 @@
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { existsSync } from 'fs';
 import { receiptPath } from '../settlement/exitReceipt.cjs';
 import { spawn } from 'cross-spawn';
@@ -30,15 +30,25 @@ export function spawnCronCommand(
   ];
   if (onCommandStart) args.push('report-start');
   if (outputPath) args.push('log-output', outputPath);
-  const child = spawn('python3', args, {
-    env: {
-      ...process.env,
-      QL_TRIGGER_ID: triggerId,
-      QL_SUPERVISOR_RECEIPT: '1',
-      QL_SUPERVISOR_LOG_BOUND: outputPath ? '1' : '',
+  const native = join(dirname(supervisor), 'cron-command-native');
+  const useNative =
+    process.platform === 'linux' &&
+    process.env.QL_NATIVE_SUPERVISOR === '1' &&
+    !!outputPath &&
+    existsSync(native);
+  const child = spawn(
+    useNative ? native : 'python3',
+    useNative ? args.slice(2) : args,
+    {
+      env: {
+        ...process.env,
+        QL_TRIGGER_ID: triggerId,
+        QL_SUPERVISOR_RECEIPT: '1',
+        QL_SUPERVISOR_LOG_BOUND: outputPath ? '1' : '',
+      },
+      stdio: onCommandStart ? ['pipe', 'pipe', 'pipe', 'pipe'] : 'pipe',
     },
-    stdio: onCommandStart ? ['pipe', 'pipe', 'pipe', 'pipe'] : 'pipe',
-  }) as ChildProcessWithoutNullStreams;
+  ) as ChildProcessWithoutNullStreams;
   if (onCommandStart && child.stdio[3]) {
     const timing = child.stdio[3] as Readable;
     let stamp = '';

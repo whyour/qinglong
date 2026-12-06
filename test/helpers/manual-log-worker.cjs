@@ -17,7 +17,12 @@ const Service = load('back/services/cron.ts', {
   '../config': { logPath: root },
   '../data/cron': {
     CrontabStatus: { queued: 3, running: 0, idle: 1 },
-    CrontabModel: { update: async () => [1] },
+    CrontabModel: {
+      sequelize: {
+        query: async () => 1,
+        transaction: async (write) => write({}),
+      },
+    },
   },
   '../data/runningInstance': {},
   '../config/util': { getUniqPath: async () => "log's $directory" },
@@ -42,6 +47,7 @@ const Service = load('back/services/cron.ts', {
     spawn: (file, args, options) => {
       // Record the real supervisor's receipt without starting a panel database.
       if (file === 'python3') args[7] = reporter;
+      if (path.basename(file) === 'cron-command-native') args[5] = reporter;
       return spawn(file, args, options);
     },
   },

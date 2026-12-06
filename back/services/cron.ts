@@ -785,6 +785,15 @@ export default class CronService {
     ).log(id, options);
   }
 
+  public async logBytes(
+    id: number,
+    options: CronLogOptions = {},
+  ): Promise<CronLogResult<Buffer>> {
+    return new CronLogReader((cronId, attributes) =>
+      this.getDb({ id: cronId }, attributes),
+    ).log(id, options, true);
+  }
+
   public async logs(id: number) {
     return new CronLogReader((cronId, attributes) =>
       this.getDb({ id: cronId }, attributes),

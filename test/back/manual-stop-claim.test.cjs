@@ -25,12 +25,13 @@ for (const conflict of ['stop', 'newer-queue', 'stop-requeue']) {
         await db.close();
         await fs.rm(root, { recursive: true, force: true });
       });
-      const crons = db.define('Cron', {
+      const crons = db.define('Crontab', {
         status: DataTypes.INTEGER,
         pid: DataTypes.INTEGER,
         log_path: DataTypes.STRING,
         queued_token: DataTypes.STRING,
         last_execution_time: DataTypes.INTEGER,
+        last_running_time: DataTypes.FLOAT,
         command: DataTypes.STRING,
       });
       const instances = db.define('Instance', {
@@ -171,12 +172,13 @@ test('a runner waiting for a concurrency slot cannot adopt a newer queued genera
     logging: false,
   });
   t.after(() => db.close());
-  const crons = db.define('Cron', {
+  const crons = db.define('Crontab', {
     status: DataTypes.INTEGER,
     pid: DataTypes.INTEGER,
     log_path: DataTypes.STRING,
     queued_token: DataTypes.STRING,
     last_execution_time: DataTypes.INTEGER,
+    last_running_time: DataTypes.FLOAT,
   });
   await db.sync();
   await db.transaction((tx) =>

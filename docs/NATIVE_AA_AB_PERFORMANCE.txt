@@ -1,0 +1,92 @@
+同镜像校准、原生启动器复验与HTTP内存诊断（2026-12-02）
+
+结论与保留范围
+启动链路仍有明确优化空间，不能认为项目已经达到性能极限。本轮同一不可变镜像开关对照中，原生候选降低了混合执行CPU、匿名内存峰值和短任务启动P95；HTTP整体不回退仍未得到充分证明。
+恢复5个文件的原生启动器候选及测试，默认关闭。仅Linux、QL_NATIVE_SUPERVISOR=1、已绑定日志路径且原生二进制存在时启用，否则沿用Python。仅开发候选，未接入正式Docker构建、未修改默认开关、未做多架构验收、未提交或推送。
+本轮恢复源码与已经测试的dev镜像候选源码逐字节一致。既有HTTP路由、日志API、SQL及排队策略未作本轮产品修改。不能把此候选数据称为默认运行方式已经获得的收益。
+本报告补充ARCHITECTURE_CANDIDATES_PERFORMANCE.txt的历史结论，不删除之前的负样本。此次是青龙内部隔离变量实验，不是重新进行白虎/呆呆三项目比较。
+
+实验设计
+唯一镜像：sha256:8892eb82d4d4f4c9752b253ba27f35d265ea227bc9e73d04d76c16f56996abf0，linux/amd64，qinglong-local:architecture-native-final-1129。
+A/A：8对、两边开关均0；A/B：8对、分别0和1。固定8对，平衡左右、启动和计分顺序；每对新容器、同一50641条历史快照；2 CPU、1536MiB、pids-limit=512、全局执行上限4。未清宿主机页缓存，不声称完全冷机。
+HTTP每版8客户端，历史2048、仪表盘2048、日志256次计分请求；固定预热256/256/64与静置。合计139264次HTTP计分请求，不含预热。客户端计时包含HTTP、读体和JSON解码，排除线程API初始化；哈希在计时外但共享Python客户端进程，不等于纯服务端耗时。协议不同，不与旧HTTP分位数合池。
+HTTP先于任务创建与执行，并检查历史数不变、无活动触发器。开关只在spawnCronCommand分支使用，因此此段为负对照；即使统计指标呈显著差异，也不能直接归因于启动器。
+A/B每版64个真实任务，16长48短，Python/JS/Shell混合、16提交客户端。短任务P95定义为客户端提交到脚本启动记录；包含排队，不是脚本执行耗时。A/A仅校准HTTP，不包含混合任务A/A。
+以轮次为配对单位，计算对数比中位变化；配对轮次bootstrap 20000次、固定种子1202、95%百分位区间。8轮、多个指标、固定实验顺序限制了推断力度；请求数不能充当独立重复次数。A/A差异不是允许回退的容差，不把区间跨0解释为证明等效。
+
+原生混合执行：8对
+CPU秒/64任务：基线/候选各轮中位数 43.922 → 36.018；配对中位变化 -17.13%；95%区间 [-18.64%, -16.40%]；改善 8/8。
+匿名内存峰值MiB：基线/候选各轮中位数 276.182 → 248.178；配对中位变化 -9.92%；95%区间 [-13.07%, -5.13%]；改善 8/8。
+cgroup总内存峰值MiB：基线/候选各轮中位数 309.137 → 281.189；配对中位变化 -8.88%；95%区间 [-10.31%, -7.07%]；改善 8/8。
+短任务启动P95毫秒：基线/候选各轮中位数 39853.572 → 37769.701；配对中位变化 -5.35%；95%区间 [-8.27%, -0.74%]；改善 7/8。
+短P95逐对变化(%)：-8.27, -1.08, -7.94, -9.30, -5.21, -0.74, +0.14, -5.49。包含第7对+0.14%，未剔除。
+1024次执行，622592行日志逐行校验；并发峰值4，无重复启动、缺行、多行、乱序或退出状态错误；每版初始、HTTP后、执行前和执行后租约/等待者/queued/running均为0。
+每轮/proc可执行文件采样均确认：关闭时maxNative=0、maxPython=8，开启时maxNative=8、maxPython=0。监管器/转存角色数没有减少，收益来自替换Python运行时。定时入口未绑定日志路径时仍走Python，不能外推同等收益。
+任务完成后的日志核对阶段属于探索性附加测量：CPU中位1.918461→1.899451秒，匿名峰值195.796875→194.019531MiB；不代替8并发大日志HTTP指标，也未作为预设主指标。
+
+HTTP校准及A/B负对照：配对中位变化与95%区间
+AA
+  history.cpuSeconds: +2.20% [-3.35%, +4.55%]
+  history.peakAnonMiB: +0.34% [-6.22%, +8.36%]
+  history.p95Ms: -0.33% [-7.89%, +14.87%]
+  history.httpPeakPssMiB: -0.29% [-0.77%, +2.24%]
+  dashboard.cpuSeconds: -1.98% [-6.88%, +3.40%]
+  dashboard.peakAnonMiB: +0.45% [-5.75%, +6.75%]
+  dashboard.p95Ms: -6.42% [-29.80%, +0.18%]
+  dashboard.httpPeakPssMiB: +0.49% [+0.08%, +1.26%]
+  log.cpuSeconds: +5.22% [-3.83%, +28.50%]
+  log.peakAnonMiB: +0.15% [-7.98%, +1.32%]
+  log.p95Ms: +13.76% [+1.43%, +27.73%]
+  log.httpPeakPssMiB: -1.97% [-4.65%, +5.50%]
+AB
+  history.cpuSeconds: -1.03% [-4.29%, +0.80%]
+  history.peakAnonMiB: +0.07% [-4.95%, +7.37%]
+  history.p95Ms: -2.27% [-8.83%, -0.04%]
+  history.httpPeakPssMiB: +1.03% [-8.15%, +6.02%]
+  dashboard.cpuSeconds: +0.36% [-5.13%, +5.41%]
+  dashboard.peakAnonMiB: +0.41% [-6.50%, +7.65%]
+  dashboard.p95Ms: +9.79% [-24.55%, +24.84%]
+  dashboard.httpPeakPssMiB: -0.60% [-1.79%, +0.15%]
+  log.cpuSeconds: +4.06% [-7.39%, +8.71%]
+  log.peakAnonMiB: +3.24% [-5.30%, +5.00%]
+  log.p95Ms: +3.11% [-4.10%, +16.30%]
+  log.httpPeakPssMiB: -2.70% [-8.15%, +4.19%]
+A/A无任何功能差异，日志P95仍8/8同向，配对中位+13.76%；仪表盘PSS有约+0.49%的小差值。A/B仪表盘P95+9.79%、日志CPU+4.06%、日志匿名峰值+3.24%的区间均跨0。保留这些数值，不宣称HTTP整体无回退或原生导致HTTP回退。
+A/A日志窗口累计CPU配额限流约0.018–1.152秒，宿主机压力与GC/客户端相位可能影响尾延迟，但未确证单一原因。探索性A/A扣除不作为放宽验收门槛的依据。
+
+故障验证、失败记录与容量复核
+常规定时/手动共享上限、Python/JS/Shell取消、超时、HTTP/gRPC worker重启、队列过期、钩子与许可前崩溃均完成。许可前杀HTTP恢复后仅1次执行，200行日志完整。
+首次并发提交中重启测试失败：state-submission-restart-1.json在queued/running/等待者为0时仍有1条终态租约；原始断言、日志、数据库观察和失败归档全部保留，不描述为首次全部通过。随后容器按原runner的finally停止。
+代码GlobalCronBudget只在申请时清理失效租约，空闲不轮询；快照按command_identity/owner与停止目标的进程出生身份计算有效占用，不按原始行数占名额。该残留在复核时出生身份已失效，有效占用为0；未直接删除数据库行，也未改变产品清理策略。原始失败瞬间未采样进程存活，不能事后证明当时的精确退出时刻。
+第一次容量探针错误地在脚本.done后立即断言数据库终态，触发夹具时序失败；保留日志，等待结算后只复核同一批4次执行，没有重跑这些任务。4任务实际重叠峰值4，800行日志完整；新申请自然清除残留。
+新增2轮提交中重启，均保存应答与持久化执行对应关系后检查有效名额：8和11个应答/执行各自一一对应，无重复；两轮原始租约行也为0。第二批4任务满容量探针再次通过。终态检查区分原始行与出生身份有效占用，并保留每次观察；不将故障测试改成无条件忽略租约。
+总计169次真实启动、21份唯一执行账本；15个原始检查点中保留上述1个失败记录，其余为0；4个补充有效占用检查通过；最终原始租约、等待者、queued、running均为0。已取消/过期请求按预期不启动，不计为漏跑。
+这些结果覆盖已测试故障，并非任意故障下绝对exactly-once保证。若产品契约要求空闲时数据库租约表立即无行，当前惰性回收仍不满足该更强要求；此次证明的是可用并发名额没有被残留占用。
+
+HTTP内存诊断：独立容器，非性能评分
+固定原生开关0、同一快照，单个持续Inspector会话；每轮历史/仪表盘各1024、日志128请求，共3轮。记录memoryUsage、V8空间、GC事件、CPU抽样和保留对象分配抽样；没有导出含用户对象的完整堆快照。采样仅用于定位，不能把其CPU/峰值混入A/A或A/B。
+轮1：日志后external 14.35MiB → 静置15秒 4.11MiB；RSS 182.77 → 173.25 → 显式GC后 132.55MiB；GC后heapUsed 41.23MiB。
+轮2：日志后external 15.04MiB → 静置15秒 4.11MiB；RSS 173.56 → 171.88 → 显式GC后 132.87MiB；GC后heapUsed 41.42MiB。
+轮3：日志后external 17.77MiB → 静置15秒 4.11MiB；RSS 175.64 → 172.61 → 显式GC后 133.22MiB；GC后heapUsed 41.63MiB。
+本轮未见大日志Buffer持续累积；空闲后external回落，RSS仍受堆保留/分配器及释放时机影响。三轮短诊断不证明不存在长期泄漏，RSS也不等同于JS存活对象大小。arrayBuffers包含于external，不能相加。
+最后一轮日志非空闲CPU抽样：GC约18.6%、writev约6.5%、update约4.3%、etag约1.3%，另有StringDecoder与encodeLogBytes.append；CPU抽样含原生/匿名帧，不能直接当作精确CPU秒归因。仪表盘systemScheduleAudit约7.5%，历史与仪表盘有Keyv defaultDeserialize采样。
+显式GC的GC事件耗时约276–348ms/次诊断阶段，未作为产品优化。优先进一步实验减少重复大Buffer分配/响应哈希扫描、复用仪表盘审计结果；每项需独立候选与端到端验证，不能据采样直接删除ETag、改JSON语义或削弱权限。
+冷任务无历史耗时时全局排队按10000ms估时，30秒aging；新任务无法仅靠历史分辨长短。启动器优化不能代替冷任务排队策略，本轮不为压测脚本硬编码优先级。
+
+修改范围与验证
+恢复：back/cron/execution/cronCommandProcess.ts、shell/cron-command-native.c、test/back/native-supervisor.test.cjs、test/back/cron-supervisor-boundaries.test.cjs、test/helpers/manual-log-worker.cjs。新增本报告；此前全部未提交修改保留。
+GitNexus入口上游4符号/2直接调用方（execute、CronExecution.runSingle），LOW；边界测试launch为LOW。测试局部spawn被同名解析关联到68符号/2流程，CRITICAL，已在编辑前提示并人工核查局部注入范围。索引已刷新，自动生成的AGENTS/CLAUDE变动已撤回；相对develop的检测包含此前全部未提交工作，不能把它全算成本轮改动。
+本地全量：ℹ tests 1585；ℹ pass 1549；ℹ fail 0；ℹ cancelled 0；ℹ skipped 36；ℹ duration_ms 326559.908
+初次格式命令受PATH中的不可执行git影响，切换系统git后执行；初次本地测试受沙箱localhost listen EPERM影响，失败日志保留，允许本地监听后完整重跑。npm run prettier、npm run prettier:check与后端构建通过。前端本轮未改，未重复构建。
+原生C在本机非Linux的测试按条件跳过；本轮dev真实镜像故障与负载重新验证。该不可变镜像此前203项Linux定向测试的证据仍在旧报告，本报告不将其冒充本轮再次执行。
+正式构建尚未集成：dev现有静态二进制用-DQL_SIGNAL_RTMIN=35匹配Alpine目标信号ABI。该值不是通用跨平台配置；后续应在目标libc/架构构建并重新验收。
+
+证据与可复核性
+本地：/tmp/ql-calibration-1202；远端：/var/tmp/ql-calibration-1202。全部归档核对远端SHA256并逐项校验manifest字节数/hash，排除data目录和认证token/cookies。失败归档保存在faults.tar.gz内，未删除负样本。
+aa: c730deb0e5b6f320798fb35e9cf81fba2521cefd7b36da617d621c384938a10b；3278677字节；392项清单。
+ab: 79385a2022eafdcf4b4e8291d9a05c8526a073a35684bb975ea2f32548f83bf9；82131136字节；5688项清单。
+faults: ce06912df24947ecd349347aefa4ecbb3d0282f898d85de62716beb800980a5b；3669671字节；862项清单。
+profile: 871c702569f5b2d7463eb3a4d29282643d83e2da12442441b45e46f2639370a8；432175字节；34项清单。
+calibration-metadata: 780b227d616882554dac403cf235ffd6383cbc4fee677aaeb739fa2a3e4cec22；240112字节；12项清单。
+统计：summary-aa-ab.json；故障：summary-faults.json；内存：summary-profile.json、profile-peaks.json；宿主机：summary-host.json；源码：restored-candidate-hashes.json。
+主机监控4972条、约83分钟，最小可用内存5669MiB；CPU/内存/IO压力记录保留，不能声称完全没有外部干扰。业务容器ID未变；最终只剩demo、ql、redis、certimate_server运行，全部本轮测试容器停止。

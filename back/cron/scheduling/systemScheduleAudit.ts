@@ -153,12 +153,9 @@ export async function systemScheduleAudit(
   if (!installs.length && !receipts.length) return null;
   const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const minute = 60000;
-  const plans = installs.map((plan) => ({
-    ...plan,
-    tasks: new Map(
-      (JSON.parse(plan.rules) as SystemRule[]).map((rule) => [rule.id, rule]),
-    ),
-  }));
+  const plans = installs;
+  type DecodedPlan = Install & { tasks: Map<number, SystemRule> };
+  const decodedPlans = new Map<number, DecodedPlan>();
   const matched =
     details && details.kind !== 'missing'
       ? new Map<string, { time: number; name?: string }>()
@@ -218,6 +215,10 @@ export async function systemScheduleAudit(
   let baseline = -1,
     last = -1;
   const calendar = new Map<string, Set<number>>();
+  let windowBaseline = -2,
+    windowLast = -2;
+  let possible: DecodedPlan[] = [];
+  let tasks = new Set<number>();
   for (
     let time =
       Math.ceil(Math.max(since, plans[0]?.staged ?? since) / minute) * minute;
@@ -237,19 +238,42 @@ export async function systemScheduleAudit(
       baseline = confirmed;
     }
     if (last < 0) continue;
-    const possible = plans.slice(Math.max(0, baseline), last + 1);
+    // These inputs change only at a staged/confirmed plan boundary. Reuse
+    // their insertion order within this audit, including anomaly pagination.
+    if (baseline !== windowBaseline || last !== windowLast) {
+      windowBaseline = baseline;
+      windowLast = last;
+      const first = Math.max(0, baseline);
+      // Once a confirmed boundary advances, earlier rules can never explain a
+      // later callback. Keep decoded objects only for the current audit window.
+      for (const index of decodedPlans.keys())
+        if (index < first) decodedPlans.delete(index);
+      possible = [];
+      for (let index = first; index <= last; index++) {
+        let plan = decodedPlans.get(index);
+        if (!plan) {
+          const install = plans[index];
+          const rules = new Map<number, SystemRule>();
+          for (const rule of JSON.parse(install.rules) as SystemRule[])
+            rules.set(rule.id, rule);
+          plan = { ...install, tasks: rules };
+          decodedPlans.set(index, plan);
+        }
+        possible.push(plan);
+      }
+      tasks = new Set<number>();
+      for (const plan of possible)
+        for (const id of plan.tasks.keys()) tasks.add(id);
+    }
     if (dst || possible.some((plan) => plan.zone !== zone)) {
       partial = true;
       continue;
     }
-    const tasks = new Set<number>();
-    for (const plan of possible)
-      for (const id of plan.tasks.keys()) tasks.add(id);
     const block = time - (time % blockSize);
     if (time === block) calendar.clear();
     const entries: Slot[] = [];
     for (const task of tasks) {
-      const schedules = new Set<string>();
+      let schedules: Set<string> | undefined;
       let name: string | undefined;
       for (const plan of possible) {
         const rule = plan.tasks.get(task);
@@ -260,9 +284,10 @@ export async function systemScheduleAudit(
           times = new Set(blockSlots(rule.schedule, zone, block));
           calendar.set(rule.schedule, times);
         }
-        if (times.has(time)) schedules.add(rule.schedule);
+        if (times.has(time))
+          (schedules ??= new Set<string>()).add(rule.schedule);
       }
-      if (!schedules.size) continue;
+      if (!schedules?.size) continue;
       const [schedule] = schedules;
       const stable =
         baseline >= 0 &&

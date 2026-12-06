@@ -1,4 +1,8 @@
 import { Op, QueryTypes, Sequelize, Transaction, col, fn } from 'sequelize';
+import { createHash } from 'crypto';
+import fs from 'fs/promises';
+import { basename, dirname, join } from 'path';
+import { receiptPath } from '../settlement/exitReceipt.cjs';
 import type { Crontab } from '../../data/cron';
 import {
   executionAssociation,
@@ -148,15 +152,27 @@ export class TriggerLifecycle {
     now = Date.now(),
     multiple = false,
     transaction?: Transaction,
+    dequeuedAt?: number,
   ) {
     const claim = () =>
       this.database.query(
-        `UPDATE CronTriggers SET state='running', started_at=$now WHERE id=$id AND state='queued'
+        `UPDATE CronTriggers SET state='running', started_at=$now,
+         dequeued_at=CASE WHEN dequeued_at IS NULL AND queued_at <= $dequeued THEN $dequeued ELSE dequeued_at END,
+         queue_live_context=CASE WHEN dequeued_at IS NULL AND queued_at <= $dequeued THEN NULL ELSE queue_live_context END
+         WHERE id=$id AND state='queued'
        AND ($multiple OR NOT EXISTS (SELECT 1 FROM CronTriggers AS active
          WHERE active.cron_id=CronTriggers.cron_id AND active.state='running'))`,
         {
           transaction,
-          bind: { id, now, multiple: Number(multiple) },
+          bind: {
+            id,
+            now,
+            multiple: Number(multiple),
+            dequeued:
+              Number.isSafeInteger(dequeuedAt) && dequeuedAt! <= now
+                ? dequeuedAt
+                : null,
+          },
           type: QueryTypes.BULKUPDATE,
         },
       );
@@ -181,8 +197,10 @@ export class TriggerLifecycle {
     snapshot: Crontab,
     token: string,
     independent: boolean,
+    transaction?: Transaction,
+    dequeuedAt?: number,
   ) {
-    return this.database.transaction(async (transaction) => {
+    const claim = async (transaction: Transaction) => {
       // The write transaction orders a configuration save and a manual claim.
       const rows = await this.database.query(
         `SELECT 1 FROM Crontabs WHERE id=$cronId AND recovery_from IS $revision
@@ -206,10 +224,17 @@ export class TriggerLifecycle {
       if (!rows.length) return 'changed';
       if (!independent)
         await this.recoverSystemOwners(snapshot.id, transaction);
-      return (await this.start(id, Date.now(), independent, transaction))
+      return (await this.start(
+        id,
+        Date.now(),
+        independent,
+        transaction,
+        dequeuedAt,
+      ))
         ? 'started'
         : 'overlap';
-    });
+    };
+    return transaction ? claim(transaction) : this.database.transaction(claim);
   }
 
   async finish(
@@ -445,7 +470,12 @@ export class TriggerLifecycle {
     );
   }
 
-  async bindCommand(id: string, pid: number, log?: string) {
+  async bindCommand(
+    id: string,
+    pid: number,
+    log?: string,
+    transaction?: Transaction,
+  ) {
     let identity: string;
     try {
       identity = systemOwner(pid);
@@ -454,7 +484,7 @@ export class TriggerLifecycle {
         return false;
       throw error;
     }
-    return this.database.transaction(async (transaction) => {
+    const bind = async (transaction: Transaction) => {
       const [row] = await this.database.query<{
         instance_id: number | null;
         cron_id: number;
@@ -497,7 +527,8 @@ export class TriggerLifecycle {
         );
       }
       return true;
-    });
+    };
+    return transaction ? bind(transaction) : this.database.transaction(bind);
   }
 
   private async registerCommandInstance(
@@ -905,10 +936,101 @@ export class TriggerLifecycle {
           stop_exit_at: number | null;
         }>(
           `SELECT stop_requested,exit_code,stop_exit_at FROM CronTriggers WHERE id=$id AND state='running'
+           AND (CASE WHEN owner LIKE 'crond:%' THEN owner ELSE COALESCE(command_identity,process_identity) END)=$identity
            AND NOT EXISTS (SELECT 1 FROM CronStopRequests s WHERE s.instance_id=CronTriggers.instance_id AND s.targets IS NOT NULL)`,
-          { transaction: tx, bind: { id: row.id }, type: QueryTypes.SELECT },
+          {
+            transaction: tx,
+            bind: { id: row.id, identity: row.owner },
+            type: QueryTypes.SELECT,
+          },
         );
         if (!current) return;
+        const receipt = receiptPath(row.id);
+        const proof =
+          receipt &&
+          join(
+            dirname(receipt),
+            '.unstarted.' +
+              basename(receipt) +
+              '.' +
+              createHash('sha256').update(row.owner).digest('hex'),
+          );
+        const unpublished =
+          proof &&
+          (await fs.lstat(proof).then(
+            (stat) => stat.isFile() && stat.size === 0,
+            (error: NodeJS.ErrnoException) => {
+              if (error.code === 'ENOENT') return false;
+              throw error;
+            },
+          ));
+        if (unpublished && !current.stop_requested) {
+          // A dead, birth-matched supervisor explicitly observed EOF before
+          // permission. Absence of a start/exit record alone is never enough.
+          const [manual] = await this.database.query<{
+            instance_id: number | null;
+            cron_id: number;
+          }>(
+            `SELECT instance_id,cron_id FROM CronTriggers WHERE id=$id AND state='running'
+             AND command_identity=$identity AND COALESCE(stop_requested,0)=0
+             AND script_started_at IS NULL AND command_started_at IS NULL AND counted=0
+             AND EXISTS (SELECT 1 FROM CronManualSubmissions WHERE trigger_id=$id)`,
+            {
+              transaction: tx,
+              bind: { id: row.id, identity: row.owner },
+              type: QueryTypes.SELECT,
+            },
+          );
+          if (manual) {
+            await this.database.query(
+              `UPDATE RunningInstances SET status=2,finished_at=$now WHERE id=$instance AND status=0`,
+              {
+                transaction: tx,
+                bind: {
+                  instance: manual.instance_id,
+                  now: Math.floor(Date.now() / 1000),
+                },
+              },
+            );
+            await this.database.query(
+              `UPDATE Crontabs SET status=3,pid=NULL WHERE id=$cronId
+               AND queued_token=(SELECT token FROM CronManualSubmissions WHERE trigger_id=$id)
+               AND (status=3 OR (status=0 AND pid=$pid))`,
+              {
+                transaction: tx,
+                bind: { cronId: manual.cron_id, id: row.id, pid },
+              },
+            );
+            await this.database.query(
+              `DELETE FROM CronConcurrencyLeases WHERE trigger_id=$id AND command_identity=$identity`,
+              { transaction: tx, bind: { id: row.id, identity: row.owner } },
+            );
+            await this.database.query(
+              `UPDATE CronTriggers SET state='queued',started_at=NULL,finished_at=NULL,reason=NULL,
+               command_identity=NULL,process_identity=NULL,instance_id=NULL,log_path=NULL,dequeued_at=NULL
+               WHERE id=$id AND state='running' AND command_identity=$identity`,
+              { transaction: tx, bind: { id: row.id, identity: row.owner } },
+            );
+            // COMMIT can fail before Sequelize's afterCommit hook. Only retire
+            // evidence after a separate committed snapshot no longer owns it.
+            tx.afterCommit(async () => {
+              try {
+                const [saved] = await this.database.query<{ pending: number }>(
+                  `SELECT EXISTS(SELECT 1 FROM CronTriggers WHERE id=$id AND command_identity=$identity) AS pending`,
+                  {
+                    transaction: null,
+                    bind: { id: row.id, identity: row.owner },
+                    type: QueryTypes.SELECT,
+                  },
+                );
+                if (!saved.pending) await fs.unlink(proof!);
+              } catch {
+                /* Keep the proof if its committed state cannot be verified. */
+              }
+            });
+            return;
+          }
+        }
         await this.evidence.recoverScriptSample(row.id, tx);
         await this.evidence.completeCommandExit(
           row.id,

@@ -213,3 +213,71 @@ test('task entry tolerates discovery failure with errexit enabled', (t) => {
     assert.equal(r.stdout, 'continued:/existing:/legacy/deps');
   }
 });
+
+test('compile cache is private, scoped to discovery, and preserves caller state', (t) => {
+  const f = fixture(t);
+  fs.writeFileSync(
+    path.join(f.bin, 'pnpm'),
+    '#!/bin/bash\nprintf "%s\\n" "${NODE_COMPILE_CACHE-unset}" >> "$CALLS"\numask >> "$CALLS"\n[[ -e /dev/fd/9 ]] && echo inherited-lock >> "$CALLS"\nprintf "/test/global/node_modules\\n"\n',
+    { mode: 0o755 },
+  );
+  const code =
+    'unset NODE_COMPILE_CACHE NODE_DISABLE_COMPILE_CACHE NODE_V8_COVERAGE; umask 027; ' +
+    f.command +
+    '; printf "parent:%s:" "${NODE_COMPILE_CACHE-unset}"; umask';
+  const r = f.run({}, code);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, '/test/global/node_modules\nparent:unset:0027\n');
+  const dir = path.join(f.env.dir_tmp, `pnpm-compile-${process.getuid()}`);
+  assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+  assert.deepEqual(fs.readFileSync(f.env.CALLS, 'utf8').trim().split('\n'), [
+    dir,
+    '0027',
+  ]);
+});
+
+test('compile cache respects explicit settings, coverage, and unsafe destinations', (t) => {
+  const f = fixture(t);
+  fs.writeFileSync(
+    path.join(f.bin, 'pnpm'),
+    '#!/bin/bash\nprintf "%s\\n" "${NODE_COMPILE_CACHE-unset}"\nexit "${FAIL:-0}"\n',
+    { mode: 0o755 },
+  );
+  const command =
+    'unset NODE_COMPILE_CACHE NODE_DISABLE_COMPILE_CACHE NODE_V8_COVERAGE; . "$HELPER"; ';
+  for (const [setting, answer] of [
+    ['NODE_COMPILE_CACHE="/explicit path"', '/explicit path'],
+    ['NODE_COMPILE_CACHE=""', ''],
+    ['NODE_DISABLE_COMPILE_CACHE=1', 'unset'],
+    ['NODE_V8_COVERAGE="/coverage path"', 'unset'],
+  ]) {
+    const r = f.run(
+      {},
+      command + 'export ' + setting + '; ql_discover_node_global_path',
+    );
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, answer + '\n');
+    assert.equal(fs.existsSync(f.env.dir_tmp), false);
+  }
+  fs.mkdirSync(f.env.dir_tmp);
+  const dir = path.join(f.env.dir_tmp, `pnpm-compile-${process.getuid()}`);
+  const target = path.join(f.root, 'target');
+  fs.mkdirSync(target);
+  fs.symlinkSync(target, dir);
+  assert.equal(
+    f.run({}, command + 'ql_discover_node_global_path').stdout,
+    'unset\n',
+  );
+  assert.deepEqual(fs.readdirSync(target), []);
+  fs.unlinkSync(dir);
+  fs.mkdirSync(dir, { mode: 0o755 });
+  assert.equal(
+    f.run({}, command + 'ql_discover_node_global_path').stdout,
+    'unset\n',
+  );
+  fs.chmodSync(dir, 0o700);
+  assert.equal(
+    f.run({ FAIL: '17' }, command + 'ql_discover_node_global_path').status,
+    17,
+  );
+});

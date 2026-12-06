@@ -7727,15 +7727,26 @@ for (const [operation, stages] of Object.entries(receiptBoundaries)) {
           const bothAtBegin = new Promise((resolve) => {
             release = resolve;
           });
-          const query = db.query.bind(db);
-          const gate = t.mock.method(db, 'query', (sql, ...args) => {
-            const pending = query(sql, ...args);
-            if (String(sql).startsWith('BEGIN') && ++began === 2) release();
-            return pending;
+          // Each worker owns a separate Sequelize connection manager and FIFO.
+          // Two retries in one owner now intentionally share a single writer.
+          const peers = [1, 2].map(
+            () =>
+              load('back/data/index.ts', {
+                '../config/index': { dbPath: root },
+              }).sequelize,
+          );
+          t.after(() => Promise.all(peers.map((peer) => peer.close())));
+          const gates = peers.map((peer) => {
+            const query = peer.query.bind(peer);
+            return t.mock.method(peer, 'query', (sql, ...args) => {
+              const pending = query(sql, ...args);
+              if (String(sql).startsWith('BEGIN') && ++began === 2) release();
+              return pending;
+            });
           });
           receiptsSettled = Promise.allSettled(
-            [1, 2].map(() =>
-              new TriggerHistory(db).complete(id, 'finished', null, 0, old, {
+            peers.map((peer) =>
+              new TriggerHistory(peer).complete(id, 'finished', null, 0, old, {
                 version: 1,
                 code: 0,
                 signal: null,
@@ -7759,7 +7770,7 @@ for (const [operation, stages] of Object.entries(receiptBoundaries)) {
             ]);
           } finally {
             clearTimeout(timeout);
-            gate.mock.restore();
+            for (const gate of gates) gate.mock.restore();
           }
         } finally {
           child.kill('SIGKILL');
@@ -8361,9 +8372,12 @@ for (const producer of ['python', 'crond']) {
           '-S',
           '-c',
           `
-import errno,os,runpy,sys,tempfile,time
-def full(*args,**kwargs):raise OSError(errno.ENOSPC,'no free inode')
-tempfile.NamedTemporaryFile=full
+import errno,os,runpy,sys,time
+original_open=os.open
+def full(file,*args,**kwargs):
+    if '/cron-exits/' in str(file):raise OSError(errno.ENOSPC,'no free inode')
+    return original_open(file,*args,**kwargs)
+os.open=full
 time.time_ns=lambda: int(os.environ['FINISH'])*1000000
 sys.argv=sys.argv[1:]
 sys.exit(runpy.run_path(sys.argv[0])['main']())
@@ -11324,3 +11338,343 @@ for (const source of ['node', 'system'])
       assert.deepEqual(await history.visibleTriggers(11, [id]), []);
     },
   );
+
+test('large manual state batches roll back atomically and only publish accepted tasks after commit', async (t) => {
+  const { db, models } = await fixture(t, true);
+  const launched = [];
+  const Service = load('back/services/cron.ts', {
+    '../data/cron': models,
+    '../config': {},
+    '../config/util': {},
+    '../schedule/client': {},
+    '../cron/execution/cronLimit': {},
+    '../shared/logStreamManager': {},
+    '../shared/utils': {},
+    '../data/runningInstance': {},
+    '../shared/i18n': { t: (key) => key },
+  }).default;
+  const service = new Service(logger);
+  service.runSingle = async (id) => {
+    launched.push(id);
+  };
+  await models.CrontabModel.bulkCreate(
+    Array.from({ length: 202 }, (_, i) => ({
+      id: i + 1,
+      command: 'echo batch',
+      status: 1,
+    })),
+  );
+  await models.CrontabModel.create({
+    id: 203,
+    command: 'echo running',
+    status: 0,
+    pid: process.pid,
+  });
+  const ids = Array.from({ length: 203 }, (_, i) => i + 1);
+  const query = db.query.bind(db);
+  let chunks = 0;
+  const failure = t.mock.method(db, 'query', (sql, options) => {
+    if (
+      String(sql).startsWith('UPDATE Crontabs SET status=3,queued_token=') &&
+      ++chunks === 2
+    )
+      throw new Error('injected second state chunk failure');
+    return query(sql, options);
+  });
+  await assert.rejects(service.run(ids), /second state chunk failure/);
+  failure.mock.restore();
+  assert.equal(chunks, 2);
+  assert.deepEqual(launched, []);
+  for (const table of ['CronTriggers', 'CronManualSubmissions']) {
+    const [rows] = await db.query('SELECT COUNT(*) AS count FROM ' + table);
+    assert.equal(rows[0].count, 0);
+  }
+  assert.equal(await models.CrontabModel.count({ where: { status: 1 } }), 202);
+  const before = Date.now();
+  await service.run(ids);
+  assert.deepEqual(
+    launched.sort((a, b) => a - b),
+    ids.slice(0, 202),
+  );
+  const rows = await models.CrontabModel.findAll({ where: { status: 3 } });
+  assert.equal(rows.length, 202);
+  assert.equal(new Set(rows.map((row) => row.queued_token)).size, 1);
+  assert.ok(rows.every((row) => new Date(row.updatedAt).getTime() >= before));
+  const live = await models.CrontabModel.findByPk(203);
+  assert.deepEqual([live.status, live.pid], [0, process.pid]);
+  await service.run([]);
+  assert.equal(launched.length, 202);
+});
+
+test('birth-bound unstarted proof restores only an uncancelled manual submission, survives rollback and ignores stale proof', async (t) => {
+  const { createHash } = require('node:crypto');
+  const { spawn } = require('node:child_process');
+  const { once } = require('node:events');
+  for (const mode of ['valid', 'stale', 'cancelled', 'absent', 'rollback']) {
+    await t.test(mode, async (t) => {
+      const { root, db, history, models } = await fixture(t);
+      const previous = process.env.QL_DATA_DIR;
+      process.env.QL_DATA_DIR = root;
+      t.after(() => {
+        if (previous === undefined) delete process.env.QL_DATA_DIR;
+        else process.env.QL_DATA_DIR = previous;
+      });
+      const child = spawn(process.execPath, [
+        '-e',
+        'setInterval(() => {}, 1000)',
+      ]);
+      t.after(() => child.kill('SIGKILL'));
+      await once(child, 'spawn');
+      const identity = systemOwner(child.pid);
+      await models.CrontabModel.create({
+        id: 1,
+        command: 'true',
+        status: 3,
+        queued_token: 'submission',
+        log_path: '',
+      });
+      await history.enqueue('unstarted', 1, 'manual', null);
+      await db.query(
+        "INSERT INTO CronManualSubmissions VALUES ('unstarted','submission',$snapshot)",
+        { bind: { snapshot: JSON.stringify({ id: 1, command: 'true' }) } },
+      );
+      await db.query(
+        "INSERT INTO CronConcurrencyLeases VALUES ('unstarted','lease','http',NULL)",
+      );
+      assert.equal(await history.start('unstarted'), true);
+      assert.equal(
+        await history.bindCommand('unstarted', child.pid, 'before.log'),
+        true,
+      );
+      await models.CrontabModel.update(
+        { status: 0, pid: child.pid, log_path: 'before.log' },
+        { where: { id: 1 } },
+      );
+      if (mode === 'cancelled')
+        await db.query(
+          "UPDATE CronTriggers SET stop_requested=1 WHERE id='unstarted'",
+        );
+      const closed = once(child, 'close');
+      child.kill('SIGKILL');
+      await closed;
+      const proof = path.join(
+        root,
+        'db/cron-exits',
+        '.unstarted.unstarted.' +
+          createHash('sha256')
+            .update(mode === 'stale' ? identity + '-old' : identity)
+            .digest('hex'),
+      );
+      if (mode !== 'absent') {
+        await fs.mkdir(path.dirname(proof), { recursive: true });
+        await fs.writeFile(proof, '');
+      }
+      if (mode === 'rollback') {
+        await db.query(
+          "UPDATE CronTriggers SET reason='restart' WHERE id='unstarted'",
+        );
+        await assert.rejects(
+          db.transaction(async (tx) => {
+            await history.recoverSystemOwners(undefined, tx);
+            throw new Error('rollback recovery');
+          }),
+          /rollback recovery/,
+        );
+        await fs.access(proof);
+        assert.equal((await history.recent(1, 0))[0].state, 'running');
+      }
+      await history.interrupt('http');
+      const [row] = await history.recent(1, 0);
+      if (mode === 'valid' || mode === 'rollback') {
+        assert.equal(row.state, 'queued');
+        assert.equal(row.started_at, null);
+        const [binding] = await db.query(
+          "SELECT instance_id FROM CronTriggers WHERE id='unstarted'",
+          { type: QueryTypes.SELECT },
+        );
+        assert.equal(binding.instance_id, null);
+        assert.equal((await models.CrontabModel.findByPk(1)).status, 3);
+        const [leases] = await db.query(
+          'SELECT COUNT(*) AS n FROM CronConcurrencyLeases',
+          { type: QueryTypes.SELECT },
+        );
+        assert.equal(leases.n, 0);
+        await assert.rejects(fs.access(proof), { code: 'ENOENT' });
+        await history.interrupt('http');
+        assert.equal((await history.recent(1, 0))[0].state, 'queued');
+      } else
+        assert.equal(row.state, mode === 'cancelled' ? 'stopped' : 'unknown');
+    });
+  }
+});
+
+test(
+  'Linux supervisor publishes unstarted evidence even before its parent identity changes',
+  { skip: process.platform !== 'linux' },
+  async (t) => {
+    const { spawn } = require('node:child_process');
+    const { once } = require('node:events');
+    const { createHash } = require('node:crypto');
+    const { root, history, db, models } = await fixture(t);
+    const previous = process.env.QL_DATA_DIR;
+    process.env.QL_DATA_DIR = root;
+    t.after(() => {
+      if (previous === undefined) delete process.env.QL_DATA_DIR;
+      else process.env.QL_DATA_DIR = previous;
+    });
+    const userMarker = path.join(root, 'user-started');
+    const marker = path.join(root, 'db/cron-exits/orphan-gate');
+    const child = spawn('python3', [
+      '-I',
+      '-S',
+      path.resolve('shell/cron-command.py'),
+      'touch ' + userMarker,
+      String(process.pid),
+      marker,
+      process.execPath,
+      '/unused-reporter',
+    ]);
+    t.after(() => child.kill('SIGKILL'));
+    await once(child, 'spawn');
+    const identity = systemOwner(child.pid);
+    await models.CrontabModel.create({
+      id: 1,
+      command: 'true',
+      status: 3,
+      queued_token: 'submission',
+    });
+    await history.enqueue('orphan-gate', 1, 'manual', null);
+    await db.query(
+      "INSERT INTO CronManualSubmissions VALUES ('orphan-gate','submission','{}')",
+    );
+    await history.start('orphan-gate');
+    await history.bindCommand('orphan-gate', child.pid, 'empty.log');
+    const closed = once(child, 'close');
+    child.stdin.end();
+    assert.equal((await closed)[0], 125);
+    await assert.rejects(fs.access(userMarker), { code: 'ENOENT' });
+    const proof = path.join(
+      path.dirname(marker),
+      '.unstarted.orphan-gate.' +
+        createHash('sha256').update(identity).digest('hex'),
+    );
+    assert.equal((await fs.stat(proof)).size, 0);
+    await history.interrupt('http');
+    assert.equal((await history.recent(1, 0))[0].state, 'queued');
+  },
+);
+
+test('startup recovery watches only its orphan cohort and dispatches a late unstarted proof once', async (t) => {
+  const { spawn } = require('node:child_process');
+  const { once } = require('node:events');
+  const { createHash } = require('node:crypto');
+  const { root, db, history, models } = await fixture(t);
+  const previous = process.env.QL_DATA_DIR;
+  process.env.QL_DATA_DIR = root;
+  t.after(() => {
+    if (previous === undefined) delete process.env.QL_DATA_DIR;
+    else process.env.QL_DATA_DIR = previous;
+  });
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)']);
+  t.after(() => child.kill('SIGKILL'));
+  await once(child, 'spawn');
+  const identity = systemOwner(child.pid);
+  await models.CrontabModel.create({
+    id: 1,
+    command: 'true',
+    status: 3,
+    queued_token: 'submission',
+  });
+  await history.enqueue('late-gate', 1, 'manual', null);
+  await db.query(
+    "INSERT INTO CronManualSubmissions VALUES ('late-gate','submission',$snapshot)",
+    { bind: { snapshot: JSON.stringify({ id: 1, command: 'true' }) } },
+  );
+  await history.start('late-gate');
+  await history.bindCommand('late-gate', child.pid, 'empty.log');
+  await history.interrupt('http');
+  const { CronExecution } = load('back/cron/execution/cronExecution.ts', {
+    '../../data/cron': models,
+    './cronLimit': {},
+    '../history': { TriggerHistory },
+  });
+  const launched = [],
+    timers = [];
+  const original = global.setTimeout;
+  t.mock.method(global, 'setTimeout', (fn, ms, ...args) =>
+    ms === 15000
+      ? {
+          unref() {
+            timers.push(fn);
+          },
+        }
+      : original(fn, ms, ...args),
+  );
+  const execution = new CronExecution(logger, {
+    runSingle: async (...args) => launched.push(args),
+  });
+  await execution.recoverQueued();
+  assert.equal(launched.length, 0);
+  assert.equal(timers.length, 1);
+  await history.enqueue('new-request', 1, 'manual', null);
+  await db.query(
+    "INSERT INTO CronManualSubmissions VALUES ('new-request','new','{}')",
+  );
+  const closed = once(child, 'close');
+  child.kill('SIGKILL');
+  await closed;
+  const proof = path.join(
+    root,
+    'db/cron-exits',
+    '.unstarted.late-gate.' +
+      createHash('sha256').update(identity).digest('hex'),
+  );
+  await fs.mkdir(path.dirname(proof), { recursive: true });
+  await fs.writeFile(proof, '');
+  await timers.shift()();
+  assert.equal(launched.length, 1);
+  assert.equal(launched[0][2], 'late-gate');
+  assert.equal(timers.length, 0, 'no idle recovery polling remains');
+  assert.equal(
+    (await history.recent(1, 0)).find((row) => row.id === 'new-request').state,
+    'queued',
+  );
+});
+
+test('a stale recovery scan cannot settle a command rebound before its transaction', async (t) => {
+  const { spawn } = require('node:child_process');
+  const { once } = require('node:events');
+  const { db, history, models } = await fixture(t);
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)']);
+  t.after(() => child.kill('SIGKILL'));
+  await once(child, 'spawn');
+  await models.CrontabModel.create({ id: 1, command: 'true' });
+  await history.enqueue('rebound', 1, 'manual', null);
+  await history.start('rebound');
+  await history.bindCommand('rebound', child.pid, 'old.log');
+  await db.query("UPDATE CronTriggers SET reason='restart' WHERE id='rebound'");
+  const closed = once(child, 'close');
+  child.kill('SIGKILL');
+  await closed;
+  const query = db.query.bind(db);
+  let rebound = false;
+  t.mock.method(db, 'query', async (sql, ...args) => {
+    const result = await query(sql, ...args);
+    if (!rebound && sql.startsWith('SELECT id,state,CASE WHEN owner')) {
+      rebound = true;
+      assert.equal(
+        await history.bindCommand('rebound', process.pid, 'new.log'),
+        true,
+      );
+    }
+    return result;
+  });
+  await history.recoverSystemOwners();
+  assert.equal(rebound, true);
+  const [row] = await db.query(
+    "SELECT state,command_identity FROM CronTriggers WHERE id='rebound'",
+    { type: QueryTypes.SELECT },
+  );
+  assert.equal(row.state, 'running');
+  assert.equal(row.command_identity, systemOwner(process.pid));
+});

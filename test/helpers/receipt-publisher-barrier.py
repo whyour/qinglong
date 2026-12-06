@@ -4,7 +4,6 @@ import pathlib
 import runpy
 import signal
 import sys
-import tempfile
 import time
 
 stage, finish, script, marker, owner = sys.argv[1:]
@@ -20,17 +19,20 @@ def checkpoint(point):
         signal.pause()
 
 
-open_temp = tempfile.NamedTemporaryFile
 writes = 0
 
 
 class TempFile:
-    def __init__(self, **kwargs):
-        global writes
-        self.first = writes == 0
-        writes += 1
-        checkpoint('before-write' if self.first else 'before-mirror')
-        self.file = open_temp(**kwargs)
+    def __init__(self, file, first):
+        self.first = first
+        self.file = file
+
+    def __getattr__(self, name):
+        return getattr(self.file, name)
+
+    def close(self):
+        self.file.close()
+        checkpoint('after-write' if self.first else 'after-mirror')
 
     def __enter__(self):
         self.file.__enter__()
@@ -54,10 +56,23 @@ def publish(source, dest):
     checkpoint('after-link')
 
 
-tempfile.NamedTemporaryFile = TempFile
 os.link = publish
 sys.argv = [script, 'exit 23', owner, marker, '', '']
-main = runpy.run_path(script)['main']
+module = runpy.run_path(script)
+main = module['main']
+open_temp = module['open_receipt_file']
+
+
+def create(directory, prefix):
+    global writes
+    first = writes == 0
+    writes += 1
+    checkpoint('before-write' if first else 'before-mirror')
+    file, name = open_temp(directory, prefix)
+    return TempFile(file, first), name
+
+
+main.__globals__['open_receipt_file'] = create
 status = main()
 checkpoint('published')
 sys.exit(status)

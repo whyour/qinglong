@@ -1,6 +1,5 @@
 import { persistNotificationAudit } from '../shared/notificationAudit';
 import crypto from 'crypto';
-import nodemailer from 'nodemailer';
 import { Service } from 'typedi';
 import { parseBody, parseHeaders } from '../config/util';
 import { NotificationInfo } from '../data/notify';
@@ -620,6 +619,7 @@ export default class NotificationService {
     const recipients = this.parseMailRecipients(emailTo) || emailUser;
 
     try {
+      const nodemailer: typeof import('nodemailer') = require('nodemailer');
       const transporter = nodemailer.createTransport({
         service: emailService,
         auth: {

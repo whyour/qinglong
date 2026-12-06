@@ -90,6 +90,52 @@ async function fixture(t) {
   };
 }
 
+test('command binding rolls back with caller status storage and can be retried once', async (t) => {
+  const { db, lifecycle, start, rows, instances } = await fixture(t);
+  await lifecycle.enqueue('atomic-bind', 1, 'manual', null, start);
+  assert.equal(await lifecycle.start('atomic-bind', start, true), true);
+  await db.query(
+    "INSERT INTO CronConcurrencyLeases(trigger_id,token,owner) VALUES ('atomic-bind','permit','owner')",
+  );
+  await assert.rejects(
+    db.transaction(async (transaction) => {
+      assert.equal(
+        await lifecycle.bindCommand(
+          'atomic-bind',
+          process.pid,
+          'atomic.log',
+          transaction,
+        ),
+        true,
+      );
+      assert.equal(
+        await instances.RunningInstanceModel.count({ transaction }),
+        1,
+      );
+      throw Error('status write failed');
+    }),
+    /status write failed/,
+  );
+  const [row] = await rows();
+  assert.equal(row.command_identity, null);
+  assert.equal(row.instance_id, null);
+  assert.equal(await instances.RunningInstanceModel.count(), 0);
+  const [lease] = await db.query(
+    'SELECT command_identity FROM CronConcurrencyLeases',
+    { type: QueryTypes.SELECT },
+  );
+  assert.equal(lease.command_identity, null);
+  assert.equal(
+    await lifecycle.bindCommand('atomic-bind', process.pid, 'atomic.log'),
+    true,
+  );
+  assert.equal(
+    await lifecycle.bindCommand('atomic-bind', process.pid, 'atomic.log'),
+    true,
+  );
+  assert.equal(await instances.RunningInstanceModel.count(), 1);
+});
+
 test('caller rollback preserves exit evidence, state and statistics; a fresh settlement books the replay once', async (t) => {
   const { db, seed, start, settlement, components, rows, stats, instances } =
     await fixture(t);
@@ -149,7 +195,15 @@ test('failed COMMIT keeps the receipt despite afterCommit hooks and allows exact
     'CREATE TRIGGER fail_settlement_commit AFTER INSERT ON CrontabStats BEGIN INSERT INTO deferred_child VALUES (1); END',
   );
   await assert.rejects(
-    settlement.complete('commit-failure', 'failed', null, 1),
+    settlement.complete(
+      'commit-failure',
+      'failed',
+      null,
+      1,
+      undefined,
+      undefined,
+      start + 1000,
+    ),
     /constraint|foreign key/i,
   );
   assert.deepEqual(
@@ -157,6 +211,7 @@ test('failed COMMIT keeps the receipt despite afterCommit hooks and allows exact
     [['running', 0]],
   );
   assert.deepEqual(await stats(), []);
+  assert.equal((await rows())[0].command_started_at, null);
   assert.equal((await readExit('commit-failure')).code, 0);
   await db.query('DROP TRIGGER fail_settlement_commit');
   await settlement.complete('commit-failure', 'unknown', 'restart', null);
@@ -272,4 +327,178 @@ test('a damaged receipt stays unknown and uncounted until verified evidence repa
       max_time: 1000,
     },
   ]);
+});
+
+test('supervisor start timing is committed with settlement without changing lifecycle statistics', async (t) => {
+  const { db, seed, start, settlement, rows, stats } = await fixture(t);
+  await seed('timed');
+  writeExit('timed', 0, null, start + 10000);
+  await settlement.complete(
+    'timed',
+    'finished',
+    null,
+    0,
+    undefined,
+    undefined,
+    start + 9750,
+  );
+  const [row] = await rows();
+  assert.equal(row.command_started_at, start + 9750);
+  assert.equal(row.finished_at - row.command_started_at, 250);
+  assert.equal((await stats())[0].total_time, 10000);
+  const [task] = await db.query(
+    'SELECT last_running_time FROM Crontabs WHERE id=1',
+    { type: QueryTypes.SELECT },
+  );
+  assert.equal(task.last_running_time, 10);
+  await settlement.complete(
+    'timed',
+    'finished',
+    null,
+    0,
+    undefined,
+    undefined,
+    start + 9000,
+  );
+  assert.equal((await rows())[0].command_started_at, start + 9750);
+  assert.equal((await stats())[0].run_count, 1);
+});
+
+test('invalid, missing and post-exit command timing never becomes a short-run estimate', async (t) => {
+  const { seed, start, settlement, rows } = await fixture(t);
+  const samples = [
+    undefined,
+    NaN,
+    start - 1,
+    start + 1000.5,
+    start + 3000,
+    Date.now() + 60000,
+  ];
+  for (const [i, sample] of samples.entries()) {
+    const id = 'bad-timing-' + i;
+    await seed(id);
+    writeExit(id, 0, null, start + 2000);
+    await settlement.complete(
+      id,
+      'finished',
+      null,
+      0,
+      undefined,
+      undefined,
+      sample,
+    );
+  }
+  assert.ok(
+    (await rows()).every(
+      (row) =>
+        row.state === 'finished' &&
+        row.command_started_at === null &&
+        row.counted === 1,
+    ),
+  );
+});
+
+test('manual claim and binding roll back together and retry without duplicate instances', async (t) => {
+  const { db, lifecycle, start, rows, instances } = await fixture(t);
+  await lifecycle.enqueue('atomic-claim', 1, 'manual', null, start);
+  await db.query(
+    "INSERT INTO CronConcurrencyLeases(trigger_id,token,owner) VALUES ('atomic-claim','permit','owner')",
+  );
+  const [snapshot] = await db.query('SELECT * FROM Crontabs WHERE id=1', {
+    type: QueryTypes.SELECT,
+  });
+  const launch = async (tx) => {
+    assert.equal(
+      await lifecycle.claimManual('atomic-claim', snapshot, 'token', true, tx),
+      'started',
+    );
+    assert.equal(
+      await lifecycle.bindCommand('atomic-claim', process.pid, 'claim.log', tx),
+      true,
+    );
+  };
+  await assert.rejects(
+    db.transaction(async (tx) => {
+      await launch(tx);
+      throw Error('abort startup');
+    }),
+    /abort startup/,
+  );
+  const [row] = await rows();
+  assert.equal(row.state, 'queued');
+  assert.equal(row.started_at, null);
+  assert.equal(row.command_identity, null);
+  assert.equal(row.instance_id, null);
+  assert.equal(await instances.RunningInstanceModel.count(), 0);
+  const [lease] = await db.query(
+    'SELECT command_identity FROM CronConcurrencyLeases',
+    { type: QueryTypes.SELECT },
+  );
+  assert.equal(lease.command_identity, null);
+  await db.transaction(launch);
+  assert.equal((await rows())[0].state, 'running');
+  assert.equal(
+    await lifecycle.claimManual('atomic-claim', snapshot, 'token', true),
+    'overlap',
+  );
+  assert.equal(await instances.RunningInstanceModel.count(), 1);
+});
+
+test('manual dequeue time commits atomically with the claim and survives a delayed start', async (t) => {
+  const { db, lifecycle, start, rows } = await fixture(t);
+  await lifecycle.enqueue('dequeue-claim', 1, 'manual', null, start);
+  await db.query(
+    "UPDATE CronTriggers SET queue_live_context='waiting' WHERE id='dequeue-claim'",
+  );
+  const [snapshot] = await db.query('SELECT * FROM Crontabs WHERE id=1', {
+    type: QueryTypes.SELECT,
+  });
+  const observed = start + 10;
+  await assert.rejects(
+    db.transaction(async (transaction) => {
+      assert.equal(
+        await lifecycle.claimManual(
+          'dequeue-claim',
+          snapshot,
+          'token',
+          true,
+          transaction,
+          observed,
+        ),
+        'started',
+      );
+      throw Error('rollback dequeue');
+    }),
+    /rollback dequeue/,
+  );
+  let [row] = await rows();
+  assert.equal(row.dequeued_at, null);
+  assert.equal(row.queue_live_context, 'waiting');
+  assert.equal(row.state, 'queued');
+  await db.transaction((transaction) =>
+    lifecycle.claimManual(
+      'dequeue-claim',
+      snapshot,
+      'token',
+      true,
+      transaction,
+      observed,
+    ),
+  );
+  [row] = await rows();
+  assert.equal(row.dequeued_at, observed);
+  assert.equal(row.queue_live_context, null);
+  assert.ok(row.started_at > observed);
+  assert.equal(
+    await lifecycle.claimManual(
+      'dequeue-claim',
+      snapshot,
+      'token',
+      true,
+      undefined,
+      observed + 5,
+    ),
+    'overlap',
+  );
+  assert.equal((await rows())[0].dequeued_at, observed);
 });

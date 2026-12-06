@@ -1,3 +1,4 @@
+import { readCronLogResponse } from '../shared/logResponse';
 import {
   executionIdPattern,
   executionTriggerId,
@@ -404,32 +405,21 @@ export default (app: Router) => {
       const logger: Logger = Container.get('logger');
       try {
         const cronService = Container.get(CronService);
-        const result = await cronService.log(req.params.id, {
-          triggerId: req.query.triggerId as string | undefined,
-          instanceId:
-            req.query.instanceId === undefined
-              ? undefined
-              : Number(req.query.instanceId),
-          previousPath: req.query.previousPath as string | undefined,
-          follow: req.query.follow as unknown as boolean,
-          cursor: req.query.cursor as string | undefined,
-          offset: req.query.offset as unknown as number,
-          limit: req.query.limit as unknown as number,
-          tail: req.query.tail as unknown as boolean,
-        });
-        return res.send({
-          code: 200,
-          data: result.content,
-          logStatus: result.status,
-          logPath: result.logPath,
-          triggerId: result.triggerId,
-          cursor: result.cursor,
-          reset: result.reset,
-          offset: result.offset,
-          nextOffset: result.nextOffset,
-          total: result.total,
-          truncated: result.truncated,
-        });
+        return await readCronLogResponse(res, () =>
+          cronService.logBytes(req.params.id, {
+            triggerId: req.query.triggerId as string | undefined,
+            instanceId:
+              req.query.instanceId === undefined
+                ? undefined
+                : Number(req.query.instanceId),
+            previousPath: req.query.previousPath as string | undefined,
+            follow: req.query.follow as unknown as boolean,
+            cursor: req.query.cursor as string | undefined,
+            offset: req.query.offset as unknown as number,
+            limit: req.query.limit as unknown as number,
+            tail: req.query.tail as unknown as boolean,
+          }),
+        );
       } catch (e) {
         return next(e);
       }
