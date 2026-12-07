@@ -607,6 +607,12 @@ export default class SystemService {
         currentFileStream.on('end', () => {
           sendFiles(res, fileNames);
         });
+        // A log rotated or removed after the directory listing makes the
+        // stream emit 'error'; without a listener that throws and exits the
+        // process. Abort this response instead.
+        currentFileStream.on('error', (error) => {
+          res.destroy(error);
+        });
         currentFileStream.pipe(res, { end: false });
       }
     })(res, selected);
