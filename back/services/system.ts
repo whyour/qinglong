@@ -583,13 +583,19 @@ export default class SystemService {
       }
     }
 
+    if (res.destroyed || res.writableEnded) return;
+
     const contentLength = selected.reduce((size, log) => size + log.length, 0);
     res.set({
       'Content-Length': contentLength,
       'X-QL-Log-Total': total,
       'X-QL-Log-Truncated': total > contentLength ? 'true' : 'false',
     });
+    let activeStream: fs.ReadStream | undefined;
+    // pipe() pauses on disconnect but leaves the source file descriptor open.
+    res.once('close', () => activeStream?.destroy());
     (function sendFiles(res, fileNames) {
+      if (res.destroyed || res.writableEnded) return;
       if (fileNames.length === 0) {
         res.end();
         return;
@@ -604,6 +610,7 @@ export default class SystemService {
             end: currentLog.start + currentLog.length - 1,
           },
         );
+        activeStream = currentFileStream;
         currentFileStream.on('end', () => {
           sendFiles(res, fileNames);
         });
