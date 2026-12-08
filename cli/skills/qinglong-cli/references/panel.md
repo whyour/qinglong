@@ -21,7 +21,7 @@ Apps permission is not offered in the current panel UI's scope list. Use already
 
 `auth logout` removes the saved application file only. It does not revoke server tokens or clear the parent environment; a direct token remains active until removed or revoked. Resetting an app secret invalidates that app's old tokens, requiring login with the new secret. Do not report remote access as revoked merely because logout succeeded.
 
-Remote URLs require HTTPS; loopback HTTP is allowed. Use the panel root URL with any base path, without /open. Requests do not follow redirects. 401/403 does not trigger a retry or fallback; direct-token expiry needs a replacement token, while cached application expiry refreshes using its saved credentials.
+Remote URLs require HTTPS by default; loopback HTTP is allowed. For a trusted network path, the user can explicitly opt in with `ql login --url http://panel.example:5799 --allow-http`. The exception is stored for that exact panel URL and does not apply to direct token connections. Do not opt in on the user’s behalf without explicit approval. Use the panel root URL with any base path, without /open. Requests do not follow redirects. 401/403 does not trigger a retry or fallback; direct-token expiry needs a replacement token, while cached application expiry refreshes using its saved credentials.
 
 ## Inspect and diagnose
 

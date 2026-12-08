@@ -3,7 +3,7 @@ import readline from 'node:readline';
 import { Writable } from 'node:stream';
 import { authenticate, request } from '../api/client';
 import { readConfig, saveConfig, logout } from '../auth/store';
-import { panelUrl } from '../auth/url';
+import { isRemoteHttp, panelUrl } from '../auth/url';
 import { CliError, fail } from '../../shared/errors';
 import type { ApiResponse } from '../../shared/types';
 import type { Command, Session } from '../types';
@@ -86,7 +86,8 @@ export async function auth(
     return { code: 200, data: { authenticated: false, localOnly: true } };
   }
   if (command.kind === 'login') {
-    const url = panelUrl(command.url);
+    const url = panelUrl(command.url, command.allowHttp === true);
+    const allowHttpFor = isRemoteHttp(new URL(url)) ? url : undefined;
     const clientId =
       process.env.QL_CLIENT_ID ||
       (await promptCredential(translate(process.env, '应用 ID')));
@@ -95,8 +96,20 @@ export async function auth(
       (await promptCredential(translate(process.env, '应用密钥'), true));
     if (!clientId.trim() || !clientSecret.trim())
       fail(translate(process.env, '凭据不能为空。'), 2);
-    const config = await authenticate({ url, clientId, clientSecret });
+    const config = await authenticate({
+      url,
+      clientId,
+      clientSecret,
+      ...(allowHttpFor ? { allowHttpFor } : {}),
+    });
     saveConfig(config);
+    if (allowHttpFor)
+      process.stderr.write(
+        translate(
+          process.env,
+          '警告：此面板连接使用 HTTP，不加密应用凭据或令牌。请仅在可信网络中使用。',
+        ) + '\n',
+      );
     return { code: 200, data: { authenticated: true, url } };
   }
   const config = await session();

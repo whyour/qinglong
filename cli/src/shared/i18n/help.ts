@@ -27,6 +27,8 @@ const chinese: Record<string, string> = {
   'Skip OS boot registration (for containers)': '跳过系统开机注册（用于容器）',
   'Authenticate with a remote panel application': '使用远程面板应用凭据登录',
   'Panel URL including optional base path': '面板地址，可包含基础路径',
+  'Allow plaintext HTTP for this saved panel URL':
+    '允许此保存的面板地址使用明文 HTTP',
   'Verify authentication and resource permission': '检查登录状态和资源权限',
   'Permission to check': '要检查的权限',
   'Remove local credentials (does not revoke the server token)':

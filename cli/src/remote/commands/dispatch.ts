@@ -16,7 +16,11 @@ export async function dispatchRemote(
   if (name.startsWith('auth ')) {
     const { auth } = await import('./auth');
     if (name === 'auth login')
-      return auth({ kind: 'login', url: values.url as string });
+      return auth({
+        kind: 'login',
+        url: values.url as string,
+        allowHttp: values['allow-http'] === true,
+      });
     return name === 'auth logout'
       ? auth({ kind: 'logout' })
       : auth({

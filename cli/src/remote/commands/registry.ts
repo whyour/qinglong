@@ -27,6 +27,10 @@ export const commands: readonly CommandSpec[] = [
         description: 'Panel URL including optional base path',
         required: true,
       },
+      'allow-http': {
+        type: 'boolean',
+        description: 'Allow plaintext HTTP for this saved panel URL',
+      },
     },
   },
   {

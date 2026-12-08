@@ -5,7 +5,7 @@ import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { CliError, fail } from '../../shared/errors';
 import type { StoredConfig } from '../types';
-import { panelUrl } from './url';
+import { isRemoteHttp, panelUrl } from './url';
 
 export function configPath(): string {
   return path.resolve(
@@ -49,8 +49,16 @@ export function readConfig(): StoredConfig {
     ) {
       fail(translate(process.env, 'CLI 配置无效，请运行 ql login。'));
     }
+    // A saved exception must match the exact canonical URL written by login.
+    // Do not carry it forward if the persisted address was changed.
+    const url = panelUrl(value.url, value.allowHttpFor === value.url);
+    const allowHttpFor =
+      value.allowHttpFor === url && isRemoteHttp(new URL(url))
+        ? url
+        : undefined;
     return {
-      url: panelUrl(value.url),
+      url,
+      ...(allowHttpFor ? { allowHttpFor } : {}),
       clientId: value.clientId,
       clientSecret: value.clientSecret,
       token: typeof value.token === 'string' ? value.token : undefined,

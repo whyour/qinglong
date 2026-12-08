@@ -97,7 +97,7 @@ Auth status checks crons read permission by default. Use --scope subscriptions, 
 
 Auth logout deletes only saved application configuration. It neither revokes server tokens nor clears QL_ACCESS_TOKEN from the parent environment, so direct-token access may continue. Revoke access through the panel's application/session management. Resetting an application secret invalidates its old tokens; login again with the new secret.
 
-Use the panel root URL with any proxy prefix, without /open. Remote connections require HTTPS; loopback HTTP is allowed. Requests never follow redirects. The 2.x application token endpoint carries credentials in query parameters; avoid logging that query at the proxy. Operations are not replayed after 401/403. An expired direct token must be replaced; the CLI does not fall back to saved application credentials.
+Use the panel root URL with any proxy prefix, without /open. Remote connections require HTTPS by default; loopback HTTP is still allowed. Only on a trusted network path, use `ql login --url http://panel.example:5799 --allow-http` to allow plaintext HTTP for that saved panel URL, including later commands and token refresh. It does not apply to direct `QL_URL` / `QL_ACCESS_TOKEN` connections. Requests never follow redirects or fall back to HTTP. The 2.x application token endpoint carries credentials in query parameters; avoid logging that query at the proxy. Operations are not replayed after 401/403. An expired direct token must be replaced; the CLI does not fall back to saved application credentials.
 
 ## Tasks, subscriptions and output
 

@@ -205,6 +205,100 @@ test('compiled entry: login aliases, private storage, status, refresh and local 
   assert.equal((await f.invoke(['auth', 'logout', '--json'])).code, 0);
 });
 
+test('remote HTTP is explicit and bound to the saved panel through token refresh', async (t) => {
+  const f = await fixture(t);
+  const preload = path.join(f.dir, 'local-panel.cjs');
+  fs.writeFileSync(
+    preload,
+    `const dns = require('node:dns');
+const lookup = dns.lookup;
+dns.lookup = (host, ...args) =>
+  lookup(host === 'ql-panel.test' ? '127.0.0.1' : host, ...args);
+`,
+  );
+  const env = {
+    NODE_OPTIONS: `--require "${preload}"`,
+    NO_PROXY: 'ql-panel.test,127.0.0.1',
+    no_proxy: 'ql-panel.test,127.0.0.1',
+    QL_LANG: 'en',
+    QL_URL: '',
+    QL_ACCESS_TOKEN: '',
+  };
+  const remoteUrl = f.url.replace('127.0.0.1', 'ql-panel.test');
+  const invoke = (args, extraEnv) =>
+    f.invoke([...args, '--json'], { ...env, ...extraEnv });
+
+  failure(await invoke(['login', '--url', remoteUrl]), 2);
+  failure(await invoke(['login', '--url', remoteUrl, '--allow-http=false']), 2);
+  failure(await invoke(['task', 'list', '--allow-http']), 2);
+  for (const url of [
+    remoteUrl.replace('http:', 'ftp:'),
+    remoteUrl.replace('http://', 'http://user:password@'),
+    remoteUrl + '?unexpected=1',
+    remoteUrl + '?',
+    remoteUrl + '#fragment',
+    remoteUrl + '#',
+  ])
+    failure(await invoke(['login', '--url', url, '--allow-http']), 2);
+  assert.equal(f.requests.length, 0);
+  assert.equal(fs.existsSync(f.file), false);
+
+  const login = await invoke([
+    'auth',
+    'login',
+    '--url',
+    remoteUrl + '/',
+    '--allow-http',
+  ]);
+  assert.equal(login.code, 0, login.err);
+  assert.equal(JSON.parse(login.out).data.url, remoteUrl);
+  assert.match(login.err, /HTTP.*does not encrypt/);
+  assert.doesNotMatch(login.err, /test-secret|test-token/);
+  const saved = JSON.parse(fs.readFileSync(f.file, 'utf8'));
+  assert.equal(saved.allowHttpFor, remoteUrl);
+  assert.equal(f.requests.at(-1).url.pathname, '/panel/open/auth/token');
+
+  const list = await invoke(['task', 'list']);
+  assert.equal(list.code, 0, list.err);
+  assert.equal(f.requests.at(-1).authorization, 'Bearer test-token');
+  fs.writeFileSync(f.file, JSON.stringify({ ...saved, expiration: 0 }));
+  const refreshed = await invoke(['task', 'get', '12']);
+  assert.equal(refreshed.code, 0, refreshed.err);
+  assert.equal(f.requests.at(-2).url.pathname, '/panel/open/auth/token');
+  assert.equal(JSON.parse(fs.readFileSync(f.file)).allowHttpFor, remoteUrl);
+
+  const count = f.requests.length;
+  for (const config of [
+    { ...saved, allowHttpFor: undefined },
+    { ...saved, allowHttpFor: true },
+    { ...saved, url: remoteUrl + '/other' },
+    { ...saved, url: remoteUrl + '?', allowHttpFor: remoteUrl + '?' },
+    { ...saved, url: remoteUrl + '#', allowHttpFor: remoteUrl + '#' },
+    { ...saved, url: remoteUrl.replace('ql-panel.test', 'different.test') },
+    { ...saved, url: remoteUrl.replace(/:\d+/, ':9') },
+  ]) {
+    fs.writeFileSync(f.file, JSON.stringify(config));
+    failure(await invoke(['task', 'list']), 2);
+  }
+  fs.writeFileSync(f.file, JSON.stringify(saved));
+  failure(
+    await invoke(['task', 'list'], {
+      QL_URL: remoteUrl,
+      QL_ACCESS_TOKEN: 'direct-token',
+    }),
+    2,
+  );
+  failure(await invoke(['login', '--url', remoteUrl]), 2);
+  assert.equal(f.requests.length, count);
+
+  f.state.mode = 'redirect';
+  failure(await invoke(['task', 'list']), 1);
+  assert.equal(f.requests.length, count + 1);
+  f.state.mode = 'ok';
+  await f.login();
+  assert.equal(JSON.parse(fs.readFileSync(f.file)).allowHttpFor, undefined);
+});
+
 test('list pagination, exact task operations and log tail preserve the 2.x API contract', async (t) => {
   const f = await fixture(t);
   await f.login();

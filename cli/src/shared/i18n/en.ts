@@ -202,8 +202,10 @@ export const english: Record<string, string> = {
   '请输入有效的面板 URL。': 'A valid panel URL is required.',
   '请使用不含凭据、查询参数或片段的 HTTP(S) 面板 URL。':
     'Use an HTTP(S) panel URL without credentials, query or fragment.',
-  '远程认证需要 HTTPS；HTTP 仅允许回环地址。':
-    'Remote authentication requires HTTPS; HTTP is allowed only for loopback.',
+  '远程连接默认要求 HTTPS。仅在可信网络中，可用 ql login --allow-http 显式允许该面板使用 HTTP。':
+    'Remote connections require HTTPS by default. On a trusted network only, use ql login --allow-http to opt in for this panel.',
+  '警告：此面板连接使用 HTTP，不加密应用凭据或令牌。请仅在可信网络中使用。':
+    'Warning: HTTP for this panel does not encrypt application credentials or tokens. Use it only on a trusted network.',
   '非交互登录需要 QL_CLIENT_ID 和 QL_CLIENT_SECRET。':
     'Non-interactive login requires QL_CLIENT_ID and QL_CLIENT_SECRET.',
   '登录已取消。': 'Login cancelled.',
