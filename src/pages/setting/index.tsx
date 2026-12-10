@@ -16,7 +16,7 @@ import {
   Input,
 } from 'antd';
 import config from '@/utils/config';
-import { PageContainer } from '@ant-design/pro-layout';
+import { PageContainer } from '@ant-design/pro-components/layout';
 import { request } from '@/utils/http';
 import AppModal from './appModal';
 import {

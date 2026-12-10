@@ -1,4 +1,4 @@
-@import '~antd/es/style/themes/default.less';
+@import '~@/styles/antd-tokens.less';
 @import '~@/styles/variable.less';
 
 @font-face {
@@ -16,6 +16,8 @@
 }
 
 body {
+  margin: 0;
+  width: 100%;
   // 禁止手机页面下拉刷新
   overflow: hidden;
 
@@ -98,11 +100,11 @@ body {
   }
 }
 
-.ant-pro-grid-content.wide {
+.ql-container-wrapper .ant-pro-grid-content {
   max-width: unset !important;
   overflow: auto;
 
-  .ant-pro-page-container-children-content {
+  .ant-pro-page-container-children-container {
     overflow: auto;
     height: 100%;
     background-color: @component-background;
@@ -111,7 +113,7 @@ body {
 }
 
 .ql-container-wrapper-has-tab {
-  .ant-pro-grid-content.wide .ant-pro-page-container-children-content {
+  .ant-pro-grid-content .ant-pro-page-container-children-container {
     padding-top: 0;
   }
 }
@@ -231,10 +233,13 @@ body[data-mode='phone'] {
 .ant-pro-page-container.ql-container-wrapper {
   display: flex;
   flex-direction: column;
-  height: calc(100vh - 48px);
-  height: calc(100vh - var(--vh-offset, 0px) - 48px);
+  height: calc(100vh - var(--vh-offset, 0px));
+  body[data-mode='phone'] & {
+    height: calc(100vh - var(--vh-offset, 0px) - 48px);
+  }
 
-  .ant-pro-grid-content.wide {
+  .ant-pro-grid-content {
+    min-height: 0;
     flex: 1;
 
     .ant-pro-grid-content-children {
@@ -273,12 +278,6 @@ body[data-mode='phone'] {
   .ant-tooltip {
     max-width: 300px !important;
   }
-}
-
-.ant-layout-content.ant-pro-basicLayout-content.ant-pro-basicLayout-has-header {
-  margin-bottom: 0 !important;
-  min-height: calc(100vh - 72px);
-  min-height: calc(100vh - var(--vh-offset, 0px) - 72px);
 }
 
 .Resizer {
@@ -372,20 +371,14 @@ select:-webkit-autofill:focus {
   opacity: 0.5 !important;
 }
 
-.ant-pro-basicLayout-content {
-  margin: 12px;
+.ant-layout-content.ant-pro-layout-content {
+  min-width: 0;
+  padding: 0;
+}
 
-  .ant-pro-page-container {
-    margin: -12px;
-  }
-
-  .ant-pro-page-container-warp .ant-page-header {
-    border-bottom: 1px solid #eee;
-  }
-
-  .ant-pro-page-container-children-content {
-    margin: 0;
-  }
+.ant-pro-page-container-warp-page-header {
+  background: @component-background;
+  border-bottom: 1px solid @border-color-base;
 }
 
 .ant-pro-global-header {

@@ -12,7 +12,7 @@ import {
   StopOutlined,
   UploadOutlined,
 } from '@ant-design/icons';
-import { PageContainer } from '@ant-design/pro-layout';
+import { PageContainer } from '@ant-design/pro-components/layout';
 import { useOutletContext } from '@umijs/max';
 import {
   Button,
@@ -32,7 +32,6 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { DndProvider, useDrag, useDrop } from 'react-dnd';
 import { HTML5Backend } from 'react-dnd-html5-backend';
 import intl from 'react-intl-universal';
-import { useVT } from 'virtualizedtableforantd4';
 import Copy from '../../components/copy';
 import EditNameModal from './editNameModal';
 import './index.less';
@@ -66,6 +65,56 @@ enum OperationPath {
 }
 
 const type = 'DragableBodyRow';
+
+const DragableBodyRow = React.forwardRef<HTMLDivElement, any>(
+  (props, forwardedRef) => {
+    const { index, moveRow, className, style, ...restProps } = props;
+    const [{ isOver, dropClassName }, drop] = useDrop({
+      accept: type,
+      collect: (monitor) => {
+        const { index: dragIndex } = (monitor.getItem() as any) || {};
+        if (dragIndex === index) {
+          return {};
+        }
+        return {
+          isOver: monitor.isOver(),
+          dropClassName:
+            dragIndex < index ? ' drop-over-downward' : ' drop-over-upward',
+        };
+      },
+      drop: (item: any) => {
+        moveRow(item.index, index);
+      },
+    });
+    const [, drag] = useDrag({
+      type,
+      item: { index },
+      collect: (monitor) => ({
+        isDragging: monitor.isDragging(),
+      }),
+    });
+
+    const attach = useCallback(
+      (node: HTMLDivElement | null) => {
+        drop(drag(node));
+        if (typeof forwardedRef === 'function') forwardedRef(node);
+        else if (forwardedRef) forwardedRef.current = node;
+      },
+      [drag, drop, forwardedRef],
+    );
+
+    return (
+      <div
+        ref={attach}
+        className={`${className}${isOver ? dropClassName : ''}`}
+        style={{ cursor: 'move', ...style }}
+        {...restProps}
+      />
+    );
+  },
+);
+
+const virtualRows = { body: { row: DragableBodyRow } };
 
 const Env = () => {
   const { headerStyle, isPhone, theme } = useOutletContext<SharedContext>();
@@ -456,62 +505,6 @@ const Env = () => {
     }
   };
 
-  const [vt, setVT] = useVT(
-    () => ({ scroll: { y: tableScrollHeight } }),
-    [tableScrollHeight],
-  );
-
-  const DragableBodyRow = React.forwardRef((props: any, ref) => {
-    const { index, moveRow, className, style, ...restProps } = props;
-    const [{ isOver, dropClassName }, drop] = useDrop({
-      accept: type,
-      collect: (monitor) => {
-        const { index: dragIndex } = (monitor.getItem() as any) || {};
-        if (dragIndex === index) {
-          return {};
-        }
-        return {
-          isOver: monitor.isOver(),
-          dropClassName:
-            dragIndex < index ? ' drop-over-downward' : ' drop-over-upward',
-        };
-      },
-      drop: (item: any) => {
-        moveRow(item.index, index);
-      },
-    });
-    const [, drag] = useDrag({
-      type,
-      item: { index },
-      collect: (monitor) => ({
-        isDragging: monitor.isDragging(),
-      }),
-    });
-
-    useEffect(() => {
-      drop(drag(ref));
-    }, [ref]);
-
-    return (
-      <tr
-        ref={ref}
-        className={`${className}${isOver ? dropClassName : ''}`}
-        style={{ cursor: 'move', ...style }}
-        {...restProps}
-      />
-    );
-  });
-
-  useEffect(
-    () =>
-      setVT({
-        body: {
-          row: DragableBodyRow,
-        },
-      }),
-    [],
-  );
-
   const moveRow = useCallback(
     (dragIndex: number, hoverIndex: number) => {
       if (dragIndex === hoverIndex) {
@@ -755,8 +748,9 @@ const Env = () => {
             dataSource={value}
             rowKey="id"
             size="middle"
-            scroll={{ x: 1200, y: tableScrollHeight }}
-            components={vt}
+            scroll={{ x: 1200, y: Math.max(1, tableScrollHeight) }}
+            virtual
+            components={virtualRows}
             loading={loading}
             onRow={(record: any, index: number | undefined) => {
               return {

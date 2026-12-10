@@ -11,6 +11,7 @@ import {
   Modal,
   Select,
   Checkbox,
+  Statistic,
 } from 'antd';
 import * as DarkReader from '@umijs/ssr-darkreader';
 import config from '@/utils/config';
@@ -20,7 +21,6 @@ import { SharedContext } from '@/layouts';
 import { saveAs } from 'file-saver';
 import './index.less';
 import { UploadOutlined } from '@ant-design/icons';
-import Countdown from 'antd/lib/statistic/Countdown';
 import useProgress from './progress';
 import pick from 'lodash/pick';
 import { disableBody } from '@/utils';
@@ -288,7 +288,8 @@ const Other = ({
               content: (
                 <span>
                   {intl.get('系统将在')}
-                  <Countdown
+                  <Statistic.Timer
+                    type="countdown"
                     className="inline-countdown"
                     format="ss"
                     value={Date.now() + 1000 * 30}

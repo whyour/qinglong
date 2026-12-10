@@ -25,7 +25,7 @@ import {
   MinusCircleOutlined,
 } from '@ant-design/icons';
 import config from '@/utils/config';
-import { PageContainer } from '@ant-design/pro-layout';
+import { PageContainer } from '@ant-design/pro-components/layout';
 import { request } from '@/utils/http';
 import DependenceModal from './modal';
 import { DndProvider, useDrag, useDrop } from 'react-dnd';

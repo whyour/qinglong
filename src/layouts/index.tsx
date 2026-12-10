@@ -7,7 +7,7 @@ import {
   MenuUnfoldOutlined,
   UserOutlined,
 } from '@ant-design/icons';
-import ProLayout, { PageLoading } from '@ant-design/pro-layout';
+import ProLayout, { PageLoading } from '@ant-design/pro-components/layout';
 import { history, Link, Outlet, useLocation } from '@umijs/max';
 import * as DarkReader from '@umijs/ssr-darkreader';
 import { Avatar, Badge, Dropdown, Image, MenuProps, Tooltip } from 'antd';
@@ -54,7 +54,7 @@ export default function () {
     () =>
       localStorage.getItem('qinglong_panel_title')?.trim() || intl.get('青龙'),
   );
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapsed, setCollapsed] = useState(ctx.isPhone);
   const [initLoading, setInitLoading] = useState<boolean>(true);
   const observeUpgrade =
     Boolean(user.username) &&
@@ -293,6 +293,8 @@ export default function () {
     <PageLoading />
   ) : (
     <ProLayout
+      location={location}
+      token={{ header: { heightLayoutHeader: 48 } }}
       selectedKeys={[location.pathname]}
       loading={loading}
       logo={
@@ -350,24 +352,33 @@ export default function () {
       }}
       onCollapse={setCollapsed}
       collapsed={collapsed}
-      rightContentRender={() =>
-        ctx.isPhone && (
-          <Dropdown menu={menu} placement="bottomRight" trigger={['click']}>
-            <span className="side-menu-user-wrapper">
-              <Avatar
-                shape="square"
-                size="small"
-                icon={<UserOutlined />}
-                src={
-                  user.avatar ? `${config.apiPrefix}static/${user.avatar}` : ''
-                }
-              />
-              <span className="side-menu-username" title={user.username}>
-                {user.username}
-              </span>
-            </span>
-          </Dropdown>
-        )
+      actionsRender={
+        ctx.isPhone
+          ? () => [
+              <Dropdown
+                key="user"
+                menu={menu}
+                placement="bottomRight"
+                trigger={['click']}
+              >
+                <span className="side-menu-user-wrapper">
+                  <Avatar
+                    shape="square"
+                    size="small"
+                    icon={<UserOutlined />}
+                    src={
+                      user.avatar
+                        ? `${config.apiPrefix}static/${user.avatar}`
+                        : ''
+                    }
+                  />
+                  <span className="side-menu-username" title={user.username}>
+                    {user.username}
+                  </span>
+                </span>
+              </Dropdown>,
+            ]
+          : undefined
       }
       collapsedButtonRender={(collapsed) => (
         <span

@@ -7,7 +7,7 @@ import {
   Loading3QuartersOutlined,
   CheckCircleOutlined,
 } from '@ant-design/icons';
-import { PageLoading } from '@ant-design/pro-layout';
+import { PageLoading } from '@ant-design/pro-components/layout';
 import Ansi from 'ansi-to-react';
 import WebSocketManager from '@/utils/websocket';
 import { Status } from './type';

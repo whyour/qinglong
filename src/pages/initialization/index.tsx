@@ -5,7 +5,6 @@ import config from '@/utils/config';
 import styles from './index.less';
 import { request } from '@/utils/http';
 
-const { Step } = Steps;
 const { Link } = Typography;
 
 const Initialization = () => {
@@ -164,11 +163,8 @@ const Initialization = () => {
           direction="vertical"
           size="small"
           className={styles['ant-steps']}
-        >
-          {steps.map((item) => (
-            <Step key={item.title} title={item.title} />
-          ))}
-        </Steps>
+          items={steps.map(({ title }) => ({ title }))}
+        />
         <div className={styles['steps-container']}>
           {steps[current].content}
         </div>

@@ -4,7 +4,7 @@ import { SharedContext } from '@/layouts';
 import config from '@/utils/config';
 import { request } from '@/utils/http';
 import { CloudDownloadOutlined, DeleteOutlined } from '@ant-design/icons';
-import { PageContainer } from '@ant-design/pro-layout';
+import { PageContainer } from '@ant-design/pro-components/layout';
 import Editor from '@monaco-editor/react';
 import CodeMirror from '@uiw/react-codemirror';
 import { useOutletContext } from '@umijs/max';

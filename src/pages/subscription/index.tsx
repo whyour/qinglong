@@ -28,7 +28,7 @@ import {
   PlayCircleOutlined,
 } from '@ant-design/icons';
 import config from '@/utils/config';
-import { PageContainer } from '@ant-design/pro-layout';
+import { PageContainer } from '@ant-design/pro-components/layout';
 import { request } from '@/utils/http';
 import SubscriptionModal from './modal';
 import { history, useOutletContext } from '@umijs/max';
@@ -564,27 +564,28 @@ const Subscription = () => {
         style: headerStyle,
       }}
     >
-      <Table
-        ref={tableRef}
-        columns={columns}
-        pagination={{
-          current: currentPage,
-          onChange: onPageChange,
-          pageSize: pageSize,
-          showSizeChanger: true,
-          simple: isPhone,
-          defaultPageSize: 20,
-          showTotal: (total: number, range: number[]) =>
-            intl.get('分页总数', { start: range[0], end: range[1], total }),
-          pageSizeOptions: [20, 100, 500, 1000] as any,
-        }}
-        dataSource={value}
-        rowKey="id"
-        size="middle"
-        scroll={{ x: 1000, y: tableScrollHeight }}
-        loading={loading}
-        rowClassName={getRowClassName}
-      />
+      <div ref={tableRef}>
+        <Table
+          columns={columns}
+          pagination={{
+            current: currentPage,
+            onChange: onPageChange,
+            pageSize: pageSize,
+            showSizeChanger: true,
+            simple: isPhone,
+            defaultPageSize: 20,
+            showTotal: (total: number, range: number[]) =>
+              intl.get('分页总数', { start: range[0], end: range[1], total }),
+            pageSizeOptions: [20, 100, 500, 1000] as any,
+          }}
+          dataSource={value}
+          rowKey="id"
+          size="middle"
+          scroll={{ x: 1000, y: tableScrollHeight }}
+          loading={loading}
+          rowClassName={getRowClassName}
+        />
+      </div>
       {isModalVisible && (
         <SubscriptionModal
           handleCancel={handleCancel}

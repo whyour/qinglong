@@ -63,7 +63,7 @@ async function fixture(isPhone = false) {
       message: { success() {} },
     },
     '@/utils/config': { apiPrefix: '/api/' },
-    '@ant-design/pro-layout': { PageContainer: 'PageContainer' },
+    '@ant-design/pro-components/layout': { PageContainer: 'PageContainer' },
     '@/utils/http': {
       request: {
         async get(url) {
