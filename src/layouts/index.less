@@ -520,13 +520,16 @@ body[data-mode='phone'] .side-menu-user-wrapper {
 }
 
 .ant-pro-global-header-logo {
-  a img {
-    // 移动端logo被拉伸
-    width: auto !important;
-  }
-
   .ant-image {
     display: inline-flex;
+    width: 32px;
+    height: 32px;
+  }
+
+  .ant-image img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
   }
 }
 

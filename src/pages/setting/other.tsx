@@ -113,11 +113,17 @@ const Other = ({
   };
 
   const getSystemConfig = () => {
+    const beforeRequest = new Map(Object.entries(systemConfig || {}));
     request
       .get(`${config.apiPrefix}system/config`)
       .then(({ code, data }) => {
         if (code === 200 && data.info) {
-          setSystemConfig(data.info);
+          setSystemConfig((current) => {
+            const edited = Object.entries(current || {}).filter(
+              ([key, value]) => value !== beforeRequest.get(key),
+            );
+            return { ...data.info, ...Object.fromEntries(edited) };
+          });
           setLimits({
             concurrency: data.effectiveCronConcurrency,
             cpus: data.availableCpus,

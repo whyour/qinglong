@@ -1,0 +1,5 @@
+Types: deb
+URIs: http://127.0.0.1:17641/debian
+Suites: bookworm
+Components: main
+Trusted: yes

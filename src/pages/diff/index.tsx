@@ -157,8 +157,8 @@ const Diff = () => {
           oldValue={originValue}
           newValue={currentValue}
           splitView={true}
-          leftTitle="config.sh"
-          rightTitle="config.sample.sh"
+          leftTitle={origin}
+          rightTitle={current}
           disableWordDiff={true}
         />
       ) : (
