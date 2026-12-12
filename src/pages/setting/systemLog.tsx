@@ -9,7 +9,7 @@ import {
 import { request } from '@/utils/http';
 import config from '@/utils/config';
 import { useRequest } from 'ahooks';
-import moment from 'moment';
+import dayjs from 'dayjs';
 import {
   systemLogDebugHighlightPlugin,
   systemLogErrorHighlightPlugin,
@@ -64,9 +64,9 @@ const SystemLog = ({ height, theme }: any) => {
         <RangePicker
           style={{ marginBottom: 12, marginRight: 12 }}
           disabledDate={(date) =>
-            date > moment() || date < moment().subtract(7, 'days')
+            date > dayjs() || date < dayjs().subtract(7, 'days')
           }
-          defaultValue={[moment(), moment()]}
+          defaultValue={[dayjs(), dayjs()]}
           onOpenChange={(v) => {
             panelVisiableRef.current = v ? ['', ''] : false;
           }}

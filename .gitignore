@@ -15,6 +15,7 @@
 .DS_Store
 
 # umi
+/.turbopack/
 /src/.umi
 /src/.umi-production
 /src/.umi-test

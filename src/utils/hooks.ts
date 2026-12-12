@@ -33,7 +33,7 @@ export const useCtx = () => {
       top: 0,
       left: 0,
       zIndex: 20,
-      marginTop: isPhone ? 0 : -48,
+      marginTop: 0,
       width: isPhone ? 'auto' : '100%',
       marginLeft: 0,
     } as any,

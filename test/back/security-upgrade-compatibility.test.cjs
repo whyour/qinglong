@@ -262,15 +262,13 @@ test('Dva Immer integration preserves draft updates and Redux-style replacement'
 
 test('ProLayout keeps route matching with the patched path-to-regexp API', () => {
   const layoutRequire = createRequire(
-    require.resolve('@ant-design/pro-layout'),
+    require.resolve('@ant-design/pro-components/layout'),
   );
-  const pathToRegexp = layoutRequire('path-to-regexp');
-  const keys = [];
-  const matcher = pathToRegexp('/scripts/:name?', keys, { end: true });
-  assert.equal(keys[0].name, 'name');
-  assert.ok(matcher.test('/scripts'));
-  assert.ok(matcher.test('/scripts/demo'));
-  assert.equal(matcher.test('/scripts/demo/extra'), false);
+  const { match } = layoutRequire('path-to-regexp');
+  const matcher = match('/scripts{/:name}', { end: true });
+  assert.ok(matcher('/scripts'));
+  assert.equal(matcher('/scripts/demo').params.name, 'demo');
+  assert.equal(matcher('/scripts/demo/extra'), false);
 });
 
 test('script uploads and finish cleanup reject paths outside the temporary directory', async (t) => {

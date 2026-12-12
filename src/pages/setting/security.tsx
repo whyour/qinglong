@@ -5,10 +5,9 @@ import { request } from '@/utils/http';
 import config from '@/utils/config';
 import { history } from '@umijs/max';
 import QRCode from 'qrcode.react';
-import { PageLoading } from '@ant-design/pro-layout';
+import { PageLoading } from '@ant-design/pro-components/layout';
 import { UploadOutlined, UserOutlined } from '@ant-design/icons';
 import ImgCrop from 'antd-img-crop';
-import 'antd/es/slider/style';
 
 const { Title, Link } = Typography;
 

@@ -86,7 +86,7 @@ test('narrow desktop windows retain the top navigation and user controls, and fo
   assert.equal(view.listeners.size, 1);
   const desktop = view.resize(1024);
   assert.equal(desktop.isPhone, false);
-  assert.equal(desktop.headerStyle.marginTop, -48);
+  assert.equal(desktop.headerStyle.marginTop, 0);
   assert.equal(view.attributes.get('data-mode'), 'desktop');
   const narrow = view.resize(767.5);
   assert.equal(narrow.isPhone, true);

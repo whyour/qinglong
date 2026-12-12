@@ -11,6 +11,7 @@ import {
   Modal,
   Select,
   Checkbox,
+  Statistic,
 } from 'antd';
 import * as DarkReader from '@umijs/ssr-darkreader';
 import config from '@/utils/config';
@@ -20,7 +21,6 @@ import { SharedContext } from '@/layouts';
 import { saveAs } from 'file-saver';
 import './index.less';
 import { UploadOutlined } from '@ant-design/icons';
-import Countdown from 'antd/lib/statistic/Countdown';
 import useProgress from './progress';
 import pick from 'lodash/pick';
 import { disableBody } from '@/utils';
@@ -113,11 +113,17 @@ const Other = ({
   };
 
   const getSystemConfig = () => {
+    const beforeRequest = new Map(Object.entries(systemConfig || {}));
     request
       .get(`${config.apiPrefix}system/config`)
       .then(({ code, data }) => {
         if (code === 200 && data.info) {
-          setSystemConfig(data.info);
+          setSystemConfig((current) => {
+            const edited = Object.entries(current || {}).filter(
+              ([key, value]) => value !== beforeRequest.get(key),
+            );
+            return { ...data.info, ...Object.fromEntries(edited) };
+          });
           setLimits({
             concurrency: data.effectiveCronConcurrency,
             cpus: data.availableCpus,
@@ -288,7 +294,8 @@ const Other = ({
               content: (
                 <span>
                   {intl.get('系统将在')}
-                  <Countdown
+                  <Statistic.Timer
+                    type="countdown"
                     className="inline-countdown"
                     format="ss"
                     value={Date.now() + 1000 * 30}

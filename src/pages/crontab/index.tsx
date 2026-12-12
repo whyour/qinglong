@@ -23,7 +23,7 @@ import {
   StopOutlined,
   UnorderedListOutlined,
 } from '@ant-design/icons';
-import { PageContainer } from '@ant-design/pro-layout';
+import { PageContainer } from '@ant-design/pro-components/layout';
 import { history, useOutletContext } from '@umijs/max';
 import {
   Button,
@@ -45,7 +45,6 @@ import dayjs from 'dayjs';
 import { omit } from 'lodash';
 import React, { useEffect, useRef, useState } from 'react';
 import intl from 'react-intl-universal';
-import { useVT } from 'virtualizedtableforantd4';
 import CronDetailModal from './detail';
 import './index.less';
 import CronLogModal from './logModal';
@@ -880,11 +879,6 @@ const Crontab = () => {
     setViewConf(view ? view : null);
   };
 
-  const [vt] = useVT(
-    () => ({ scroll: { y: tableScrollHeight } }),
-    [tableScrollHeight],
-  );
-
   return (
     <PageContainer
       className="ql-container-wrapper crontab-wrapper ql-container-wrapper-has-tab"
@@ -1022,12 +1016,12 @@ const Crontab = () => {
           dataSource={value}
           rowKey="id"
           size="middle"
-          scroll={{ x: 1200, y: tableScrollHeight }}
+          scroll={{ x: 1200, y: Math.max(1, tableScrollHeight) }}
           loading={loading}
           rowSelection={rowSelection}
           rowClassName={getRowClassName}
           onChange={onPageChange}
-          components={isPhone || pageConf.size < 50 ? undefined : vt}
+          virtual={!isPhone && pageConf.size >= 50}
         />
       </div>
       {logCron && (

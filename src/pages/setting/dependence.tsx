@@ -32,7 +32,7 @@ const Dependence = () => {
       .get(`${config.apiPrefix}system/config`)
       .then(({ code, data }) => {
         if (code === 200 && data.info) {
-          setSystemConfig(data.info);
+          setSystemConfig((draft) => ({ ...data.info, ...draft }));
         }
       })
       .catch((error: any) => {

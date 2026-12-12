@@ -1,14 +1,14 @@
 import intl from 'react-intl-universal';
 import React, { useEffect, useState } from 'react';
-import { Button, Input, Form, Typography, Steps } from 'antd';
+import { Button, Input, Form, Grid, Typography, Steps } from 'antd';
 import config from '@/utils/config';
 import styles from './index.less';
 import { request } from '@/utils/http';
 
-const { Step } = Steps;
 const { Link } = Typography;
 
 const Initialization = () => {
+  const wide = Grid.useBreakpoint().sm;
   const [loading, setLoading] = useState(false);
   const [current, setCurrent] = React.useState(0);
 
@@ -39,7 +39,7 @@ const Initialization = () => {
     {
       title: intl.get('欢迎使用'),
       content: (
-        <div className={styles.top} style={{ marginTop: 30 }}>
+        <div className={styles.top}>
           <div className={styles.header}>
             <span className={styles.title}>{intl.get('欢迎使用青龙')}</span>
             <span className={styles.desc}>
@@ -121,7 +121,7 @@ const Initialization = () => {
     {
       title: intl.get('完成安装'),
       content: (
-        <div className={styles.top} style={{ marginTop: 80 }}>
+        <div className={styles.top}>
           <div className={styles.header}>
             <span className={styles.title}>{intl.get('恭喜安装完成！')}</span>
             <Link href="https://github.com/whyour/qinglong" target="_blank">
@@ -161,14 +161,13 @@ const Initialization = () => {
       <div className={styles.main}>
         <Steps
           current={current}
-          direction="vertical"
+          orientation={wide ? 'vertical' : 'horizontal'}
+          titlePlacement={wide ? 'horizontal' : 'vertical'}
+          responsive={false}
           size="small"
-          className={styles['ant-steps']}
-        >
-          {steps.map((item) => (
-            <Step key={item.title} title={item.title} />
-          ))}
-        </Steps>
+          className={styles.steps}
+          items={steps.map(({ title }) => ({ title }))}
+        />
         <div className={styles['steps-container']}>
           {steps[current].content}
         </div>

@@ -2,7 +2,7 @@ import intl from 'react-intl-universal';
 import React, { useState, useEffect } from 'react';
 import { Button, message, Space, Switch, TreeSelect } from 'antd';
 import config from '@/utils/config';
-import { PageContainer } from '@ant-design/pro-layout';
+import { PageContainer } from '@ant-design/pro-components/layout';
 import { request } from '@/utils/http';
 import Editor from '@monaco-editor/react';
 import CodeMirror from '@uiw/react-codemirror';

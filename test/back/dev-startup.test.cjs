@@ -119,7 +119,7 @@ test('startup timing preserves results and failures with timing enabled or disab
   }
 });
 
-test('frontend gzip assets are enabled for production only', () => {
+test('Max uses utoopack and copies Monaco to its public URL in both modes', () => {
   const source = ts.transpileModule(fs.readFileSync('.umirc.ts', 'utf8'), {
     compilerOptions: {
       module: ts.ModuleKind.CommonJS,
@@ -128,26 +128,62 @@ test('frontend gzip assets are enabled for production only', () => {
   }).outputText;
   for (const mode of ['development', 'production']) {
     const module = { exports: {} };
-    class Compression {
-      constructor(options) {
-        this.options = options;
-      }
-    }
     new Function('require', 'module', 'exports', 'process', source)(
-      (name) =>
-        name === '@umijs/max'
-          ? { defineConfig: (config) => config }
-          : Compression,
+      (name) => {
+        assert.equal(name, '@umijs/max');
+        return { defineConfig: (config) => config };
+      },
       module,
       module.exports,
       { env: { NODE_ENV: mode } },
     );
-    const plugins = [];
-    module.exports.default.chainWebpack({
-      plugin: (name) => ({ use: (plugin) => plugins.push({ name, plugin }) }),
-    });
-    assert.equal(plugins.length, mode === 'production' ? 1 : 0);
-    if (mode === 'production')
-      assert.equal(plugins[0].plugin.options.algorithm, 'gzip');
+    const config = module.exports.default;
+    assert.deepEqual(config.utoopack, {});
+    assert.ok(config.plugins.includes('./scripts/utoopack-gzip.cjs'));
+    assert.ok(
+      config.copy.some(
+        ({ from, to }) =>
+          from === 'node_modules/monaco-editor/min/vs' &&
+          to === 'monaco-editor/min/vs',
+      ),
+    );
+  }
+});
+
+test('successful production builds gzip eligible JavaScript and CSS, including Monaco', async (t) => {
+  const output = fs.mkdtempSync(path.join(os.tmpdir(), 'ql-frontend-gzip-'));
+  t.after(() => fs.rmSync(output, { recursive: true, force: true }));
+  const relative = path.join('monaco-editor', 'min', 'vs', 'loader.js');
+  fs.mkdirSync(path.dirname(path.join(output, relative)), { recursive: true });
+  const data = Buffer.alloc(10240, 97);
+  const files = {
+    [relative]: data,
+    'style.css': data,
+    'small.js': data.subarray(1),
+    'noise.js': require('node:crypto').randomBytes(data.length),
+    'logo.svg': data,
+  };
+  for (const [name, contents] of Object.entries(files)) {
+    fs.writeFileSync(path.join(output, name), contents);
+  }
+
+  let complete;
+  require('../../scripts/utoopack-gzip.cjs')({
+    paths: { absOutputPath: output },
+    onBuildComplete: (fn) => {
+      complete = fn;
+    },
+  });
+  await complete({ err: new Error('build failed') });
+  for (const name of Object.keys(files)) {
+    assert.equal(fs.existsSync(path.join(output, name + '.gz')), false);
+  }
+  await complete({});
+  for (const name of [relative, 'style.css']) {
+    const compressed = fs.readFileSync(path.join(output, name + '.gz'));
+    assert.deepEqual(require('node:zlib').gunzipSync(compressed), data);
+  }
+  for (const name of ['small.js', 'noise.js', 'logo.svg']) {
+    assert.equal(fs.existsSync(path.join(output, name + '.gz')), false);
   }
 });

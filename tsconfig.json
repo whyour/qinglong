@@ -10,6 +10,9 @@
     "baseUrl": "./",
     "strict": true,
     "paths": {
+      "@ant-design/pro-components/layout": [
+        "node_modules/@ant-design/pro-components/es/layout"
+      ],
       "@/*": ["src/*"],
       "@@/*": ["src/.umi/*"]
     },

@@ -28,10 +28,11 @@ import {
   StopOutlined,
   BarChartOutlined,
 } from '@ant-design/icons';
-import { PageContainer } from '@ant-design/pro-layout';
+import { PageContainer } from '@ant-design/pro-components/layout';
 import { useOutletContext } from '@umijs/max';
 import { Area, Gauge } from '@ant-design/plots';
 import intl from 'react-intl-universal';
+import type { TooltipRef } from 'antd';
 import { SharedContext } from '@/layouts';
 import { request } from '@/utils/http';
 import config from '@/utils/config';
@@ -293,7 +294,7 @@ const Dashboard = () => {
   );
   const [helpOpen, setHelpOpen] = useState(false);
   const helpButton = useRef<HTMLButtonElement>(null);
-  const helpPopover = useRef<{ forcePopupAlign(): void }>(null);
+  const helpPopover = useRef<TooltipRef>(null);
   const [helpContent, setHelpContent] = useState<HTMLDivElement | null>(null);
   useLayoutEffect(() => {
     const button = helpButton.current;
@@ -324,7 +325,7 @@ const Dashboard = () => {
         0,
         Math.min(height * 0.65, space - chromeHeight - 8),
       )}px`;
-      helpPopover.current?.forcePopupAlign();
+      helpPopover.current?.forceAlign();
       alignArrow();
     };
     const onScroll = (event: Event) => {

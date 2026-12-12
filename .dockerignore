@@ -9,5 +9,6 @@ audit
 docs
 test
 src/.umi*
+.turbopack
 **/__pycache__
 **/*.log

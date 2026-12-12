@@ -11,8 +11,8 @@ const About = ({ systemInfo }: { systemInfo: SharedContext['systemInfo'] }) => {
   return (
     <div className={styles.container}>
       <img
-        alt="logo"
-        style={{ width: 140, marginRight: 20 }}
+        alt={intl.get('青龙')}
+        className={styles.logo}
         src="https://qn.whyour.cn/logo.png"
       />
       <div className={styles.right}>

@@ -1,11 +1,11 @@
 import intl from 'react-intl-universal';
 import { SettingOutlined, DashboardOutlined } from '@ant-design/icons';
 import IconFont from '@/components/iconfont';
-import { BasicLayoutProps } from '@ant-design/pro-layout';
+import { ProLayoutProps } from '@ant-design/pro-components/layout';
 
 export default {
   route: {
-    routes: [
+    children: [
       {
         name: intl.get('登录'),
         path: '/login',
@@ -91,4 +91,4 @@ export default {
   contentWidth: 'Fixed',
   splitMenus: false,
   siderWidth: 180,
-} as BasicLayoutProps;
+} as ProLayoutProps;

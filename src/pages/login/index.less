@@ -1,4 +1,4 @@
-@import '~antd/es/style/themes/default.less';
+@import '~@/styles/antd-tokens.less';
 
 .container {
   display: flex;
@@ -8,7 +8,13 @@
   height: calc(100vh - var(--vh-offset, 0px));
   overflow: auto;
   background: @layout-body-background;
-  padding-top: 70px;
+  padding: 24px 16px;
+  box-sizing: border-box;
+  justify-content: safe center;
+
+  > * {
+    flex-shrink: 0;
+  }
 }
 
 @media (min-width: @screen-md-min) {
@@ -99,4 +105,9 @@
 .extra {
   margin-top: 20px;
   width: 340px;
+  max-width: 100%;
+
+  &:empty {
+    display: none;
+  }
 }

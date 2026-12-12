@@ -2,7 +2,7 @@ import intl from 'react-intl-universal';
 import React, { useState, useEffect, useRef } from 'react';
 import config from '@/utils/config';
 import { request } from '@/utils/http';
-import { PageLoading } from '@ant-design/pro-layout';
+import { PageLoading } from '@ant-design/pro-components/layout';
 import { history, useOutletContext } from '@umijs/max';
 import './index.less';
 import { SharedContext } from '@/layouts';

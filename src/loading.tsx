@@ -1,4 +1,4 @@
-import { PageLoading } from '@ant-design/pro-layout';
+import { PageLoading } from '@ant-design/pro-components/layout';
 
 const NewPageLoading = () => {
   return <PageLoading delay={1}></PageLoading>;
