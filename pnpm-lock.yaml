@@ -283,8 +283,8 @@ devDependencies:
     specifier: 6.7.3
     version: 6.7.3(moment@2.31.0)(react-dom@18.3.1)(react@18.3.1)
   antd-img-crop:
-    specifier: ^4.23.0
-    version: 4.23.0(antd@6.7.3)(react-dom@18.3.1)(react@18.3.1)
+    specifier: ^4.30.0
+    version: 4.30.0(antd@6.7.3)(react-dom@18.3.1)(react@18.3.1)
   axios:
     specifier: ^1.4.0
     version: 1.20.0
@@ -7194,8 +7194,8 @@ packages:
       dayjs: 1.11.13
     dev: true
 
-  /antd-img-crop@4.23.0(antd@6.7.3)(react-dom@18.3.1)(react@18.3.1):
-    resolution: {integrity: sha512-JtQoUmR3GqXoG+hsYXRxCBC60AgUKbbvArbnd8/5UmmuyVcQzBnumfoQTdC9wczWQuxRIpkPwsdOge6CCeepqg==}
+  /antd-img-crop@4.30.0(antd@6.7.3)(react-dom@18.3.1)(react@18.3.1):
+    resolution: {integrity: sha512-fjpwyCNKtKr22AQcENBix5Y+P8ECM80Ivk/Yn7kF9D0XltYBGJHg+3yycxcGq7ATgnl7pgPYDvN2VzKleogCLQ==}
     peerDependencies:
       antd: '>=4.0.0'
       react: '>=16.8.0 || 18'
@@ -7211,7 +7211,7 @@ packages:
       antd: 6.7.3(moment@2.31.0)(react-dom@18.3.1)(react@18.3.1)
       react: 18.3.1
       react-dom: 18.3.1(react@18.3.1)
-      react-easy-crop: 5.2.0(react-dom@18.3.1)(react@18.3.1)
+      react-easy-crop: 5.5.7(react-dom@18.3.1)(react@18.3.1)
       tslib: 2.8.1
     dev: true
 
@@ -15239,8 +15239,8 @@ packages:
       react: 18.3.1
       scheduler: 0.23.2
 
-  /react-easy-crop@5.2.0(react-dom@18.3.1)(react@18.3.1):
-    resolution: {integrity: sha512-gjb7jN+WnwfgpbNUI2jSwyoIxF1sJ0PVSNVgEysAgF1rj8AqR75fqmdvqZ6PFVgEX3rT1G4HJELesiQXr2ZvAg==}
+  /react-easy-crop@5.5.7(react-dom@18.3.1)(react@18.3.1):
+    resolution: {integrity: sha512-kYo4NtMeXFQB7h1U+h5yhUkE46WQbQdq7if54uDlbMdZHdRgNehfvaFrXnFw5NR1PNoUOJIfTwLnWmEx/MaZnA==}
     peerDependencies:
       react: '>=16.4.0 || 18'
       react-dom: '>=16.4.0 || 18'

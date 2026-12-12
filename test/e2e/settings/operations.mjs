@@ -1,3 +1,4 @@
+import { checkAvatarCrop } from './avatar.mjs';
 import path from 'node:path';
 import os from 'node:os';
 import zlib from 'node:zlib';
@@ -247,35 +248,17 @@ export async function suite(env) {
       },
     );
     await set(
-      'security / crop and upload generated avatar, then reload image',
+      'security / cancel, zoom, rotate and persist the cropped avatar',
       async () => {
         await tab('安全设置');
-        const data = await p.evaluate(() => {
-          const c = document.createElement('canvas');
-          c.width = c.height = 96;
-          const g = c.getContext('2d');
-          g.fillStyle = '#2862ab';
-          g.fillRect(0, 0, 96, 96);
-          return c.toDataURL('image/png').split(',')[1];
+        await checkAvatarCrop({
+          page: p,
+          pane,
+          mobile,
+          activate,
+          reloadTab,
+          ack,
         });
-        await pane()
-          .locator('input[type=file]')
-          .setInputFiles({
-            name: 'test-avatar.png',
-            mimeType: 'image/png',
-            buffer: Buffer.from(data, 'base64'),
-          });
-        await dialog().waitFor();
-        await ack(() => activate(ok(dialog())), '/api/user/avatar', 'PUT');
-        await reloadTab('安全设置');
-        await p.waitForFunction(() =>
-          [...document.images].some(
-            (x) =>
-              x.src.includes('/api/static/') &&
-              x.complete &&
-              x.naturalWidth > 0,
-          ),
-        );
       },
     );
   }

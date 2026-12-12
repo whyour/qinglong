@@ -223,7 +223,7 @@
     "ahooks": "^3.7.8",
     "ansi-to-react": "^6.1.6",
     "antd": "6.7.3",
-    "antd-img-crop": "^4.23.0",
+    "antd-img-crop": "^4.30.0",
     "axios": "^1.4.0",
     "compression-webpack-plugin": "12.0.0",
     "concurrently": "^7.0.0",
