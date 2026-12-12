@@ -5,8 +5,12 @@ import { getPlatform, getToken } from '../config/util';
 
 // This allowlist is deliberately separate from the unauthenticated shadow API.
 const routes = new Map([
+  ['/api/apps', '/panel/v1/apps'],
+  ['/api/apps/', '/panel/v1/apps'],
   ['/api/user/ip-blacklist', '/panel/v1/user/ip-blacklist'],
   ['/api/user/ip-blacklist/', '/panel/v1/user/ip-blacklist'],
+  ['/api/user/notification', '/panel/v1/user/notification'],
+  ['/api/user/notification/', '/panel/v1/user/notification'],
   ['/api/user', '/panel/v1/user'],
   ['/api/user/', '/panel/v1/user'],
   ['/api/crons/views', '/panel/v1/crons/views'],
@@ -65,6 +69,11 @@ export function rustPanelReads(
         decided = true;
         reply.resume();
         return next();
+      }
+      if (read && status === 500) {
+        decided = true;
+        reply.resume();
+        return next(new Error('Rust panel database read failed'));
       }
       if (status === 401) {
         decided = true;

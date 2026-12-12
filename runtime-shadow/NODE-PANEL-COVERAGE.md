@@ -6,11 +6,11 @@
 
 | 入口 | Rust 已承担 | 继续由 Node 承担 |
 | --- | --- | --- |
-| 原生 TCP HTTP | `GET/HEAD /api/user`、`/api/user/ip-blacklist`、`/api/crons/views` 和公开的 `/api/env.js`。支持前缀、ETag、条件请求和中英文鉴权错误 | 完整 UI 静态站点、上传、下载流、健康探针及其余业务路径 |
-| 实验 Express 入口 | 通过私有 Unix socket 执行上述三条受保护读取，以及规范小写 `/api/` 非公开路径的 HS384 验签、时效、平台、Keyv 会话和撤销检查 | 公共路径、`/open` 应用令牌及范围策略、请求解析、其余业务处理器和写入 |
-| 登录与双因素登录 | 在私有 socket 上核验当前账号快照的密码，支持旧明文和 Node scrypt 散列。独立线程处理 KDF，并发上限为 1 | 初始化、节流、IP 封禁、双因素挑战与防重放、JWT 签发、密码升级、会话持久化、注销、登录审计、通知和长连接失效 |
+| 原生 TCP HTTP | `GET/HEAD /api/user`、`/api/user/ip-blacklist`、`/api/crons/views`、`/api/user/notification`、`/api/apps` 和公开的 `/api/env.js`。支持前缀、ETag、条件请求和中英文鉴权错误 | 完整 UI 静态站点、上传、下载流、健康探针及其余业务路径 |
+| 实验 Express 入口 | 通过私有 Unix socket 执行上述五条受保护读取，以及规范小写 `/api/` 非公开路径的 HS384 验签、时效、平台、Keyv 会话和撤销检查 | 公共路径、`/open` 应用令牌及范围策略、请求解析、其余业务处理器和写入 |
+| 登录与双因素登录 | 在私有 socket 上核验当前账号快照的密码，支持旧明文和 Node scrypt 散列。Rust 执行六位动态码校验、HS384 签发和常规单设备注销的撤销选择 | 初始化、节流、IP 封禁、双因素挑战、旧密钥解码、重放标记和会话持久化、密码升级、注销写入、登录审计、通知和长连接失效 |
 
-163 个注册方法与路径中，三个业务处理器可完全由 Rust 执行，160 个仍需要 Node。`env.js` 在路由模块之外。影子模式的 `crons/detail` 仅用于私有数据库对照。
+163 个注册方法与路径中，五个业务读取已通过原生成功样本对照，158 个接口仍需要 Node。`env.js` 在路由模块之外。影子模式的 `crons/detail` 仅用于私有数据库对照。
 
 `route-inventory.cjs` 枚举实际注册的 Express 路由。差分套件对其中 158 条受保护路径逐项核对未登录时的状态、正文和响应头，并另外验证有会话的读写、密码核验、双因素、退出后的撤销，以及 socket 中断返回 503。逐路由的未登录检查仅覆盖鉴权边界，各业务操作的成功响应和副作用仍需分别验收。
 
@@ -28,13 +28,13 @@
 | env | 14 | Node |
 | health | 1 | Node |
 | log | 7 | Node |
-| open | 6 | Node |
+| open | 6 | Rust 可接管 GET /api/apps，其余 Node |
 | retention | 3 | Node |
 | script | 15 | Node |
 | subscription | 12 | Node |
 | system | 26 | Node |
 | update | 3 | Node |
-| user | 16 | Rust 可接管用户资料和 IP 黑名单读取。登录和双因素登录使用 Rust 密码核验，其余处理和写入由 Node 完成 |
+| user | 16 | Rust 可接管用户资料、IP 黑名单和通知设置的读取。登录、双因素和注销共用 Rust 验证与现有 Node 写入队列 |
 
 ## 关停 Node 面板前的验收顺序
 

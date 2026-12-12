@@ -1,6 +1,6 @@
-use super::{Database, open, views};
+use super::{ApiResult, Database, PanelJson, open, record, views};
 use axum::{
-    Extension, Json, Router,
+    Extension, Router,
     extract::{Request, State},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
@@ -46,8 +46,10 @@ pub(super) fn router(db: Database, native: bool) -> Result<Router, Box<dyn Error
     };
     let prefix = if native { "/api" } else { "/panel/v1" };
     let mut routes = Router::new()
+        .route(&format!("{prefix}/apps"), get(apps))
         .route(&format!("{prefix}/user"), get(profile))
         .route(&format!("{prefix}/user/ip-blacklist"), get(blacklist))
+        .route(&format!("{prefix}/user/notification"), get(notification))
         .route(&format!("{prefix}/crons/views"), get(views));
     if !native {
         routes = routes.route(
@@ -198,7 +200,7 @@ async fn authenticate(
             })
         })
         .await;
-    let Ok(Json(record)) = result else {
+    let Ok(PanelJson(record)) = result else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let auth = &record["value"];
@@ -249,13 +251,75 @@ async fn authenticate(
     next.run(request).await
 }
 
-async fn profile(Extension(profile): Extension<Arc<Profile>>) -> Json<Value> {
-    Json(json!({"code":200, "data":profile.0}))
+async fn profile(Extension(profile): Extension<Arc<Profile>>) -> PanelJson {
+    PanelJson(json!({"code":200, "data":profile.0}))
 }
 
 #[derive(Clone)]
 struct BlockedIps(Vec<String>);
 
-async fn blacklist(Extension(ips): Extension<BlockedIps>) -> Json<Value> {
-    Json(json!({"code":200,"data":ips.0}))
+async fn blacklist(Extension(ips): Extension<BlockedIps>) -> PanelJson {
+    PanelJson(json!({"code":200,"data":ips.0}))
+}
+
+async fn notification(State(db): State<Database>) -> ApiResult {
+    db.read(|conn| {
+        let value = conn.query_row(
+            "SELECT info FROM Auths WHERE type = 'notification' LIMIT 1",
+            [],
+            |row| {
+                use rusqlite::types::ValueRef;
+                let raw = row.get_ref(0)?;
+                match raw {
+                    ValueRef::Null => Ok(Value::Null),
+                    ValueRef::Integer(n) => Ok(json!(n)),
+                    ValueRef::Real(n) if n.is_finite() => Ok(json!(n)),
+                    ValueRef::Real(_) => Err(rusqlite::Error::InvalidColumnType(
+                        0,
+                        "info".into(),
+                        raw.data_type(),
+                    )),
+                    ValueRef::Text(bytes) | ValueRef::Blob(bytes) => serde_json::from_slice(bytes)
+                        .map_err(|err| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                0,
+                                raw.data_type(),
+                                Box::new(err),
+                            )
+                        }),
+                }
+            },
+        )?;
+        // Sequelize returns already-decoded JSON, and the service applies info || {}.
+        let data = if value.is_null()
+            || value == false
+            || value.as_f64() == Some(0.)
+            || value.as_str() == Some("")
+        {
+            json!({})
+        } else {
+            value
+        };
+        Ok(json!({"code":200, "data":data}))
+    })
+    .await
+}
+
+async fn apps(State(db): State<Database>) -> ApiResult {
+    db.read(|conn| {
+        let mut statement = conn.prepare(
+            "SELECT id,name,scopes,client_id,client_secret,tokens,createdAt,updatedAt FROM Apps",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next()? {
+            let mut item = record(row)?;
+            if item["name"] != "system" {
+                item["tokens"] = json!([]);
+                items.push(item);
+            }
+        }
+        Ok(json!({"code":200,"data":items}))
+    })
+    .await
 }

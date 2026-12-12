@@ -1,13 +1,16 @@
+mod credentials;
 mod http;
 mod panel;
 mod password;
+mod response;
 use axum::{
-    Json, Router,
+    Router,
     extract::{Query, State},
     http::StatusCode,
     routing::get,
 };
 use chrono::{DateTime, NaiveDateTime};
+use response::PanelJson;
 use rusqlite::{
     Connection, OpenFlags, Row,
     types::{Type, ValueRef},
@@ -55,11 +58,12 @@ fn record(row: &Row<'_>) -> rusqlite::Result<Value> {
             (ValueRef::Integer(n), "saved" | "skip_if_pending") => Value::Bool(n != 0),
             (ValueRef::Integer(n), _) => json!(n),
             (ValueRef::Real(n), _) => json!(n),
-            (ValueRef::Text(_), "filters" | "sorts" | "labels" | "extra_schedules") => {
-                serde_json::from_str(raw.as_str()?).map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(index, Type::Text, Box::new(e))
-                })?
-            }
+            (
+                ValueRef::Text(_),
+                "filters" | "sorts" | "labels" | "extra_schedules" | "scopes" | "tokens",
+            ) => serde_json::from_str(raw.as_str()?).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(index, Type::Text, Box::new(e))
+            })?,
             (ValueRef::Text(_), "createdAt" | "updatedAt") => {
                 let s = raw.as_str()?;
                 // Sequelize's SQLite dialect appends its configured UTC offset to
@@ -90,7 +94,7 @@ fn record(row: &Row<'_>) -> rusqlite::Result<Value> {
     Ok(Value::Object(object))
 }
 
-type ApiResult = Result<Json<Value>, StatusCode>;
+type ApiResult = Result<PanelJson, StatusCode>;
 
 impl Database {
     async fn read<F>(&self, query: F) -> ApiResult
@@ -105,7 +109,7 @@ impl Database {
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
-            open(&path).and_then(query).map(Json)
+            open(&path).and_then(query).map(PanelJson)
         })
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
@@ -191,7 +195,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let socket = directory.path().join("api.sock");
     let listener = UnixListener::bind(&socket)?;
     let app = if panel_mode {
-        panel::router(database, false)?.merge(password::router())
+        panel::router(database, false)?
+            .merge(password::router())
+            .merge(credentials::router()?)
     } else {
         Router::new()
             .route("/api/crons/views", get(views))

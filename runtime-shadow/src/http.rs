@@ -140,7 +140,11 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
             };
             if matches!(
                 route,
-                "/api/user/" | "/api/crons/views/" | "/api/user/ip-blacklist/"
+                "/api/apps/"
+                    | "/api/user/"
+                    | "/api/crons/views/"
+                    | "/api/user/ip-blacklist/"
+                    | "/api/user/notification/"
             ) {
                 route = route.trim_end_matches('/');
             }
@@ -186,6 +190,18 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
                 res = (
                     StatusCode::UNAUTHORIZED,
                     Json(json!({"code":401,"message":msg})),
+                )
+                    .into_response();
+            }
+            if res.status() == StatusCode::INTERNAL_SERVER_ERROR {
+                let msg = if english(&state).await {
+                    "Unknown error"
+                } else {
+                    "未知错误"
+                };
+                res = (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"code":500,"message":msg})),
                 )
                     .into_response();
             }

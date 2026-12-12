@@ -20,13 +20,23 @@ runtime-shadow/target/release/qinglong-runtime-shadow --http "$QL_DATA_DIR/db/da
 runtime-shadow/target/release/qinglong-runtime-shadow --panel "$QL_DATA_DIR/db/database.sqlite"
 ```
 
-密码核验 IPC 仅挂在私有 socket。Node 在账号变更队列内提交本次请求的口令和已读取的密码快照，Rust 返回匹配状态。签发和写入由持有该快照的 Node 操作完成。Rust 中断时，依赖它的鉴权请求返回 503。
+密码核验、动态码校验、HS384 签发和设备令牌撤销选择只挂在私有 socket。Node 在账号写入队列内核对签名和撤销位置，再持久化原始记录。双因素重放标记随成功签发的会话一起写入。签发服务不可用或密钥不匹配时，登录返回 503，原挑战可重试。为兼容历史导入，超过 256 条设备记录或 32 KiB 私有请求的撤销选择仍由 Node 执行。
 
 安装仓库的 Node 依赖后可执行差分。使用另一份已安装依赖、位于 `f3364369f` 的工作树，设置 `QL_PANEL_BASELINE_ROOT` 指向该目录。测试会创建临时账号和 SQLite 数据。可以用 `QL_SHADOW_BIN` 指定已构建的二进制。
 
 ```sh
 TS_NODE_PROJECT=back/tsconfig.json node -r ts-node/register/transpile-only --test --test-concurrency=1 runtime-shadow/*.test.cjs
 ```
+
+## 逐接口验收
+
+将 `QL_PANEL_BASELINE_ROOT` 指向已按基线锁文件安装依赖的独立 develop 检出。以下命令启动独立 Node 基线进程、混合面板和回环 Rust 服务。所有断言通过后，会为基线的每条业务路由记录混合模式的匿名拒绝结果和原生 Rust 实测过的响应状态码。
+
+```sh
+node runtime-shadow/migration-gate.cjs /tmp/panel-routes.json --require-native
+```
+
+退出码 2 表示报告已生成，仍有路由缺少原生成功样本。测试本身失败时退出码为 1。完整切换还须单独验证写入、副作用、恢复、长连接和服务退出。
 
 ## 私有任务查询
 

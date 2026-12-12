@@ -4,7 +4,6 @@ const { randomBytes } = require('node:crypto');
 const { once } = require('node:events');
 const fs = require('node:fs/promises');
 const http = require('node:http');
-const { createRequire } = require('node:module');
 const path = require('node:path');
 const os = require('node:os');
 const readline = require('node:readline');
@@ -75,18 +74,9 @@ test(
     Container.set('logger', console);
     const servers = [];
     const addresses = {};
-    const reference =
-      process.env.QL_PANEL_BASELINE_ROOT &&
-      createRequire(
-        path.join(process.env.QL_PANEL_BASELINE_ROOT, 'package.json'),
-      );
-    if (reference) {
-      reference('typedi').Container.set('logger', console);
-      t.after(async () => {
-        await reference('./back/shared/store').keyvStore.disconnect();
-        await reference('./back/data').sequelize.close();
-      });
-    }
+    const referenceRoot =
+      process.env.QL_PANEL_BASELINE_ROOT || path.resolve(__dirname, '..');
+    let reference;
     let child;
     let exited;
     const stopRust = async () => {
@@ -96,6 +86,7 @@ test(
     };
     t.after(async () => {
       await stopRust();
+      await reference?.stop();
       await Promise.all(
         servers.map(
           (server) => new Promise((resolve) => server.close(resolve)),
@@ -157,20 +148,18 @@ test(
     assert.match(listen, /^127\.0\.0\.1:\d+$/);
     addresses.native = Number(listen.split(':')[1]);
     await setLang('zh');
-    for (const name of ['node', 'experiment']) {
-      if (name === 'experiment')
-        process.env.QL_EXPERIMENTAL_RUST_HTTP_SOCKET = socket;
-      const app = express();
-      const install =
-        name === 'node' && reference
-          ? reference('./back/loaders/express').default
-          : loader;
-      install({ app });
-      const server = app.listen(0, '127.0.0.1');
-      servers.push(server);
-      await once(server, 'listening');
-      addresses[name] = server.address().port;
-    }
+    reference = await require('./reference-panel.cjs')(referenceRoot);
+    addresses.node = reference.port;
+    process.env.QL_EXPERIMENTAL_RUST_HTTP_SOCKET = socket;
+    const app = express();
+    loader({ app });
+    const server = app.listen(0, '127.0.0.1');
+    servers.push(server);
+    await once(server, 'listening');
+    addresses.experiment = server.address().port;
+    let registered = [];
+    const denials = new Set();
+    const nativeResponses = new Map();
     const compare = async (pathname, headers, expected, method = 'GET') => {
       const [original, experiment] = await Promise.all(
         ['node', 'experiment'].map((name) =>
@@ -187,6 +176,8 @@ test(
         [
           '/api/user',
           '/api/user/ip-blacklist',
+          '/api/user/notification',
+          '/api/apps',
           '/api/crons/views',
           '/api/env.js',
         ].includes(route) &&
@@ -199,6 +190,9 @@ test(
           headers,
         );
         assert.deepEqual(direct, original, 'native ' + method + ' ' + pathname);
+        const key = method + ' ' + route;
+        if (!nativeResponses.has(key)) nativeResponses.set(key, new Set());
+        nativeResponses.get(key).add(direct.status);
       }
       return (
         original.body &&
@@ -295,8 +289,7 @@ test(
         await save({ token });
         for (const lang of ['zh', 'en']) {
           await setLang(lang);
-          if (reference)
-            await reference('./back/shared/i18n').setLang(lang, false);
+          await reference.language(lang);
           for (const header of [
             '',
             'Basic fixture',
@@ -369,6 +362,7 @@ test(
           { timeout: 30000 },
         );
         const rows = JSON.parse(await fs.readFile(inventory, 'utf8'));
+        registered = rows;
         const { apiWhiteList } = require('../back/config').default;
         const protectedRows = rows.filter(
           (row) => !apiWhiteList.includes(row.path),
@@ -384,6 +378,7 @@ test(
           );
           assert.equal(original.status, 401, row.method + ' ' + row.path);
           assert.deepEqual(candidate, original, row.method + ' ' + row.path);
+          denials.add(row.method + ' ' + row.path);
         }
         t.diagnostic(
           protectedRows.length +
@@ -483,6 +478,7 @@ test(
             JSON.parse((await send(port, 'login', credentials)).body).code,
             420,
           );
+          await require('./account-contract.cjs').freshSlot();
           const success = await send(port, 'two-factor/login', {
             ...credentials,
             code: authenticator.generate(seed),
@@ -519,6 +515,16 @@ test(
         await compare(who, issued, 401);
       },
     );
+    await require('./account-contract.cjs')(t, {
+      addresses,
+      compare,
+      request,
+      save,
+      user,
+      secret,
+      dir,
+      socket,
+    });
     await t.test(
       'private panel only exposes protected reads, socket loss fails closed',
       async () => {
@@ -558,12 +564,15 @@ test(
       'native reads survive after both Node HTTP listeners close',
       async () => {
         await save({ token });
+        await reference.stop();
         for (const server of servers.splice(0))
           await new Promise((resolve) => server.close(resolve));
         for (const url of [
           who,
           views,
           '/api/user/ip-blacklist',
+          '/api/user/notification',
+          '/api/apps',
           '/api/env.js',
         ]) {
           assert.equal(
@@ -579,5 +588,26 @@ test(
         );
       },
     );
+
+    if (process.env.QL_PANEL_ROUTE_OBSERVATIONS) {
+      assert.ok(
+        process.env.QL_PANEL_BASELINE_ROOT,
+        'An independent develop checkout is required',
+      );
+      const rows = registered.map(({ module, method, path }) => {
+        const key = method + ' ' + path;
+        return {
+          module,
+          method,
+          path,
+          hybridDenialMatched: denials.has(key),
+          nativeStatuses: [...(nativeResponses.get(key) || [])].sort(),
+        };
+      });
+      await fs.writeFile(
+        process.env.QL_PANEL_ROUTE_OBSERVATIONS,
+        JSON.stringify(rows),
+      );
+    }
   },
 );

@@ -2,7 +2,12 @@ import { Service, Inject } from 'typedi';
 import winston from 'winston';
 import { createRandomString } from '../config/util';
 import config from '../config';
-import jwt from 'jsonwebtoken';
+import {
+  issuePanelToken,
+  panelCredentialSocket,
+  selectPanelRevocations,
+  verifyPanelTotp,
+} from '../middlewares/rustPanelCredentials';
 import { authenticator } from '@otplib/preset-default';
 import {
   AuthDataType,
@@ -59,10 +64,18 @@ export default class UserService {
     },
     req: Request,
     needTwoFactor = true,
+    completedStep?: number,
   ): Promise<any> {
     let { username, password } = payloads;
     const content = await this.getAuthInfo();
+    const stepPatch =
+      completedStep === undefined ? {} : { lastTwoFactorStep: completedStep };
+    const recordDeniedStep = async () => {
+      if (completedStep !== undefined)
+        await this.updateAuthInfo(content, stepPatch);
+    };
     if (isDefaultAuthInfo(content)) {
+      await recordDeniedStep();
       return { code: 450, message: t('请先初始化') };
     }
     const timestamp = Date.now();
@@ -91,6 +104,7 @@ export default class UserService {
       ip &&
       blockedIps.some((blockedIp) => normalizeClientIp(blockedIp) === ip)
     ) {
+      await recordDeniedStep();
       await this.insertDb({
         type: AuthDataType.loginLog,
         info: {
@@ -107,6 +121,7 @@ export default class UserService {
 
     const waitTime = this.loginThrottle.retryAfter(ip, timestamp);
     if (waitTime > 0) {
+      await recordDeniedStep();
       return {
         code: 410,
         message: tf('失败次数过多，请%s秒后重试', waitTime),
@@ -130,14 +145,14 @@ export default class UserService {
     }
 
     if (passwordMatches) {
-      this.loginThrottle.reset(ip);
       const data = createRandomString(50, 100);
       const expiration = twoFactorActivated ? '60d' : '20d';
-      let token = jwt.sign({ data }, config.jwt.secret, {
-        expiresIn: config.jwt.expiresIn || expiration,
-        algorithm: 'HS384',
-      });
+      const token = await issuePanelToken(
+        data,
+        config.jwt.expiresIn || expiration,
+      );
 
+      this.loginThrottle.reset(ip);
       const tokenInfo: TokenInfo = {
         value: token,
         timestamp,
@@ -153,6 +168,7 @@ export default class UserService {
       );
 
       await this.updateAuthInfo(content, {
+        ...stepPatch,
         password: isPasswordHash(cPassword)
           ? cPassword
           : await hashPassword(password),
@@ -206,6 +222,7 @@ export default class UserService {
     } else {
       const failures = this.loginThrottle.fail(ip, timestamp);
       await this.updateAuthInfo(content, {
+        ...stepPatch,
         retries: failures,
         lastlogon: timestamp,
         lastip: ip,
@@ -260,29 +277,23 @@ export default class UserService {
 
     const authInfo = await this.getAuthInfo();
 
-    // Verify the token exists before attempting to remove it
-    const tokenExists = this.findTokenInList(
-      authInfo.tokens,
-      platform,
+    const tokens = this.normalizeTokens(authInfo.tokens);
+    const device = tokens[platform];
+    const { clearLegacy, remove } = await selectPanelRevocations(
+      authInfo.token,
+      (device || []).map((t) => t.value),
       tokenValue,
     );
-    if (!tokenExists && authInfo.token !== tokenValue) {
-      // Token not found, but don't throw error - user may have already logged out
+    if (!clearLegacy && !remove.size) {
       this.logger.info(
         `Logout attempted for non-existent token on platform: ${platform}`,
       );
       return;
     }
-
-    const updatedTokens = this.removeTokenFromList(
-      authInfo.tokens,
-      platform,
-      tokenValue,
-    );
-
+    if (device) tokens[platform] = device.filter((_, i) => !remove.has(i));
     await this.updateAuthInfo(authInfo, {
-      token: authInfo.token === tokenValue ? '' : authInfo.token,
-      tokens: updatedTokens,
+      token: clearLegacy ? '' : authInfo.token,
+      tokens,
     });
   }
 
@@ -410,10 +421,7 @@ export default class UserService {
   @serializeAuthMutation
   public async activeTwoFactor(code: string) {
     const authInfo = await this.getAuthInfo();
-    const isValid = authenticator.verify({
-      token: code,
-      secret: authInfo.twoFactorSecret,
-    });
+    const isValid = await verifyPanelTotp(code, authInfo.twoFactorSecret);
     if (isValid) {
       await this.updateAuthInfo(authInfo, {
         twoFactorActivated: true,
@@ -455,8 +463,13 @@ export default class UserService {
       username === authInfo.username &&
       (await verifyPanelPassword(password, authInfo.password)) &&
       authInfo.lastTwoFactorStep !== step &&
-      authenticator.verify({ token: code, secret: twoFactorSecret });
+      (await verifyPanelTotp(code, twoFactorSecret));
     if (isValid) {
+      if (panelCredentialSocket()) {
+        // Commit replay protection with the issued session. A failed IPC call leaves
+        // the challenge usable, while the account mutation queue serializes retries.
+        return this.authenticate({ username, password }, req, false, step);
+      }
       await this.updateAuthInfo(authInfo, { lastTwoFactorStep: step });
       return this.authenticate({ username, password }, req, false);
     } else {
@@ -623,36 +636,6 @@ export default class UserService {
     }
 
     return normalized;
-  }
-
-  private removeTokenFromList(
-    tokens: Record<string, string | TokenInfo[]>,
-    platform: string,
-    tokenValue: string,
-  ): Record<string, TokenInfo[]> {
-    const normalized = this.normalizeTokens(tokens);
-
-    if (normalized[platform]) {
-      normalized[platform] = normalized[platform].filter(
-        (t) => t.value !== tokenValue,
-      );
-    }
-
-    return normalized;
-  }
-
-  private findTokenInList(
-    tokens: Record<string, string | TokenInfo[]>,
-    platform: string,
-    tokenValue: string,
-  ): TokenInfo | undefined {
-    const normalized = this.normalizeTokens(tokens);
-
-    if (normalized[platform]) {
-      return normalized[platform].find((t) => t.value === tokenValue);
-    }
-
-    return undefined;
   }
 
   @serializeAuthMutation
