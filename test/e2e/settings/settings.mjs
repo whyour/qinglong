@@ -40,6 +40,7 @@ const ctx = await browser.newContext(
 const p = await ctx.newPage();
 p.setDefaultTimeout(12000);
 p.setDefaultNavigationTimeout(45000);
+let device;
 let hits = [],
   errors = [],
   results = [];
@@ -93,46 +94,84 @@ const ack = async (action, sub, method = 'PUT', expectedBody) => {
   assert.equal(result.code, 200, 'API ' + sub + ' got ' + result.code);
   return result.data;
 };
-async function tab(label) {
+const activate = (locator) => (mobile ? locator.tap() : locator.click());
+async function swipe(x, y, dx, dy) {
+  const cd = await ctx.newCDPSession(p);
+  try {
+    await cd.send('Input.dispatchTouchEvent', {
+      type: 'touchStart',
+      touchPoints: [{ x, y }],
+    });
+    for (let k = 1; k <= 7; k++) {
+      await cd.send('Input.dispatchTouchEvent', {
+        type: 'touchMove',
+        touchPoints: [{ x: x + (k * dx) / 7, y: y + (k * dy) / 7 }],
+      });
+      await p.waitForTimeout(36);
+    }
+    // Finish the drag slowly so inertia does not move the next tap target.
+    await cd.send('Input.dispatchTouchEvent', {
+      type: 'touchMove',
+      touchPoints: [{ x: x + dx + Math.sign(dx), y: y + dy + Math.sign(dy) }],
+    });
+    await cd.send('Input.dispatchTouchEvent', {
+      type: 'touchEnd',
+      touchPoints: [],
+    });
+  } finally {
+    await cd.detach();
+  }
+}
+async function touchTab(target) {
+  const clip = p.getByRole('tablist').locator('.ant-tabs-nav-wrap');
+  await clip.scrollIntoViewIfNeeded();
+  for (let i = 0; i < 15; i++) {
+    // rc-tabs disables transitions while its swipe is still moving the strip.
+    await clip
+      .locator('.ant-tabs-nav-list:not([style*="transition: none"])')
+      .waitFor();
+    const point = await target.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      const clip = el.closest('.ant-tabs-nav-wrap').getBoundingClientRect();
+      const left = Math.max(r.left, clip.left + 1);
+      const right = Math.min(r.right, clip.right - 1);
+      const x = (left + right) / 2;
+      const y = (r.top + r.bottom) / 2;
+      if (
+        right - left >= Math.min(16, r.width / 2) &&
+        el.contains(document.elementFromPoint(x, y))
+      ) {
+        return { x, y, travel: 0 };
+      }
+      const direction =
+        r.left + r.width / 2 > clip.left + clip.width / 2 ? 1 : -1;
+      return {
+        x: clip.left + clip.width * (direction > 0 ? 0.8 : 0.2),
+        y: clip.top + clip.height / 2,
+        travel: -direction * clip.width * 0.45,
+      };
+    });
+    if (!point.travel) {
+      await p.touchscreen.tap(point.x, point.y);
+      return;
+    }
+    await swipe(point.x, point.y, point.travel, 0);
+  }
+  throw Error(
+    'Could not bring settings tab into the touch viewport: ' +
+      (await target.textContent()),
+  );
+}
+async function tab(label, { waitForConfig = true } = {}) {
   const t = p.getByRole('tab', { name: label, exact: true });
   await t.waitFor({ state: 'attached' });
-  if (mobile) {
-    const clip = p.getByRole('tablist').locator('.ant-tabs-nav-wrap');
-    const c = await clip.boundingBox();
-    for (let i = 0; i < 15; i++) {
-      const b = await t.boundingBox();
-      const center = b.x + b.width / 2;
-      if (center >= c.x + 1 && center <= c.x + c.width - 1) break;
-      const dir = center > c.x + c.width ? 1 : -1;
-      const y = c.y + c.height / 2;
-      const x = c.x + (dir > 0 ? c.width * 0.8 : c.width * 0.2);
-      const cd = await ctx.newCDPSession(p);
-      await cd.send('Input.dispatchTouchEvent', {
-        type: 'touchStart',
-        touchPoints: [{ x, y }],
-      });
-      for (let k = 1; k <= 7; k++) {
-        await cd.send('Input.dispatchTouchEvent', {
-          type: 'touchMove',
-          touchPoints: [{ x: x - dir * k * c.width * 0.075, y }],
-        });
-        await p.waitForTimeout(22);
-      }
-      await cd.send('Input.dispatchTouchEvent', {
-        type: 'touchEnd',
-        touchPoints: [],
-      });
-      await cd.detach();
-      await p.waitForTimeout(270);
-    }
-  }
   const wasActive = (await t.getAttribute('aria-selected')) === 'true';
   const fetches = {
     其他设置: '/api/system/config',
     依赖设置: '/api/system/config',
   };
   const requested =
-    fetches[label] && !wasActive
+    waitForConfig && fetches[label] && !wasActive
       ? p.waitForResponse(
           (r) =>
             new URL(r.url()).pathname === fetches[label] &&
@@ -140,7 +179,10 @@ async function tab(label) {
           { timeout: 18000 },
         )
       : null;
-  await (mobile ? t.tap() : t.click());
+  if (!wasActive) {
+    if (mobile) await touchTab(t);
+    else await t.click();
+  }
   if (requested) {
     const r = await requested;
     await r.finished();
@@ -160,7 +202,7 @@ async function login(user, pass) {
   await p.goto(base + '/login', { waitUntil: 'domcontentloaded' });
   await p.getByPlaceholder('用户名', { exact: true }).fill(user);
   await p.getByPlaceholder('密码', { exact: true }).fill(pass);
-  await p.locator('button[type=submit]').click();
+  await activate(p.locator('button[type=submit]'));
   await p.waitForFunction(() => Boolean(localStorage.getItem('token')));
 }
 async function install() {
@@ -183,11 +225,11 @@ async function install() {
       .then((j) => !j.data.isInitialized)
   ) {
     await p.goto(base + '/initialization', { waitUntil: 'domcontentloaded' });
-    await button('开始安装').click();
+    await activate(button('开始安装'));
     await p.getByPlaceholder('用户名', { exact: true }).fill(ac.user);
     await p.getByPlaceholder('密码', { exact: true }).fill(ac.pass);
     await p.getByPlaceholder(/确认密码|重复密码/).fill(ac.pass);
-    await p.locator('button[type=submit]').click();
+    await activate(p.locator('button[type=submit]'));
     await p.waitForFunction(
       async () =>
         await fetch('/api/system')
@@ -293,11 +335,25 @@ async function inventory() {
 }
 try {
   const ac = await install();
+  if (mobile) {
+    device = await p.evaluate(() => ({
+      width: window.innerWidth,
+      touchPoints: navigator.maxTouchPoints,
+      coarsePointer: matchMedia('(pointer: coarse)').matches,
+    }));
+    assert.equal(device.width, devices['Pixel 7'].viewport.width);
+    assert(
+      device.touchPoints > 0 && device.coarsePointer,
+      'expected a touch viewport',
+    );
+  }
   if (name.includes('inventory')) await inventory();
   else {
     const { suite } = await import('./operations.mjs');
     await suite({
       name,
+      activate,
+      swipe,
       out,
       base,
       ac,
@@ -325,7 +381,7 @@ try {
 } finally {
   await fs.writeFile(
     path.join(out, name + '-result.json'),
-    JSON.stringify({ name, results, errors, hits }, null, 2),
+    JSON.stringify({ name, device, results, errors, hits }, null, 2),
   );
   await browser.close();
   if (errors.length || results.some((x) => !x.ok)) process.exitCode = 1;

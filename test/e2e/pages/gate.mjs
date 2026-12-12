@@ -145,6 +145,26 @@ async function login(pg, pass) {
 const cases = {};
 cases.initialization = async (pg, mob) => {
   await open(pg, 'initialization');
+  await visible(button(pg, '开始安装'));
+  const icons = pg.locator('.ant-steps-item-icon');
+  await pg
+    .locator(mob ? '.ant-steps-horizontal' : '.ant-steps-vertical')
+    .waitFor();
+  const positions = await icons.evaluateAll((nodes) =>
+    nodes.map((el) => {
+      const { x, y } = el.getBoundingClientRect();
+      return { x, y };
+    }),
+  );
+  assert.equal(positions.length, 3);
+  for (let i = 1; i < positions.length; i++) {
+    const axis = mob ? 'x' : 'y';
+    assert(
+      positions[i][axis] - positions[i - 1][axis] >= 56,
+      'initialization step spacing',
+    );
+  }
+  await ss(pg, 'initialization-overview-' + (mob ? 'mobile' : 'desktop'));
   await button(pg, '开始安装').click();
   await visible(pg.locator('form input[type=text]'));
   await ss(pg, mob ? 'initialization-mobile' : 'initialization-desktop');
@@ -162,6 +182,16 @@ cases.initialization = async (pg, mob) => {
 };
 cases.login = async (pg, mob) => {
   await open(pg, 'login');
+  await visible(pg.locator('form'));
+  const offset = await pg.evaluate(() => {
+    const top = document.querySelector('img').getBoundingClientRect().top;
+    const bottom = document
+      .querySelector('form')
+      .getBoundingClientRect().bottom;
+    return Math.abs((top + bottom) / 2 - innerHeight / 2) / innerHeight;
+  });
+  assert(offset < 0.1, 'login group should be centered in the viewport');
+  await ss(pg, 'login-overview-' + (mob ? 'mobile' : 'desktop'));
   await pg.getByPlaceholder('用户名', { exact: true }).fill('ui_routes');
   await pg
     .getByPlaceholder('密码', { exact: true })

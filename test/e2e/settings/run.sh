@@ -2,6 +2,14 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 : "${PANEL_IMAGE:?Set PANEL_IMAGE to the Ant Design 6 Qinglong image to test}"
+if [[ "$#" -eq 0 ]]; then
+  export E2E_OUTPUT_DIR="${E2E_OUTPUT_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/ql-settings-results.XXXXXXXX")}"
+  status=0
+  bash "$here/run.sh" desktop-inventory mobile-inventory desktop-ops mobile-actions || status=1
+  # A fresh panel keeps an earlier desktop save from satisfying the mobile reload assertions.
+  E2E_OUTPUT_DIR="$E2E_OUTPUT_DIR/mobile-ops" bash "$here/run.sh" mobile-ops || status=1
+  exit "$status"
+fi
 fixture_dir=$(mktemp -d "${TMPDIR:-/tmp}/ql-settings.XXXXXXXX")
 stamp=$(basename "$fixture_dir" | tr '[:upper:]' '[:lower:]')
 container="ql-e2e-${stamp//./-}"
@@ -21,7 +29,7 @@ printf 'Settings results: %s\n' "$E2E_OUTPUT_DIR"
 export E2E_STATE_DIR="$fixture_dir/account"
 mkdir -p "$E2E_OUTPUT_DIR"
 cleanup(){
-  docker container rm --force "$relay" "$container" >/dev/null 2>&1 || true
+  docker container rm --force --volumes "$relay" "$container" >/dev/null 2>&1 || true
   docker network rm "$relay_network" "$network" >/dev/null 2>&1 || true
   docker volume rm "$volume" >/dev/null 2>&1 || true
   rm -rf -- "$fixture_dir"
@@ -54,7 +62,6 @@ docker exec "$container" python3 /tmp/settings-seed.py
 docker cp "$here/fixture.cjs" "$container:/tmp/settings-fixture.cjs"
 docker exec -d "$container" node /tmp/settings-fixture.cjs
 docker exec "$container" sh -c 'n=0; until curl --noproxy "*" -fsS http://127.0.0.1:17641/ready >/dev/null; do n=$((n+1)); test "$n" -lt 30 || exit 1; sleep 1; done'
-if [[ "$#" -eq 0 ]]; then set -- desktop-inventory mobile-inventory desktop-ops mobile-actions; fi
 status=0
 for scope in "$@"; do
   node "$here/settings.mjs" "$scope" || status=1

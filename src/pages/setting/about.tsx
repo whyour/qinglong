@@ -11,7 +11,7 @@ const { Link } = Typography;
 const About = ({ systemInfo }: { systemInfo: SharedContext['systemInfo'] }) => {
   return (
     <div className={styles.container}>
-      <img alt="logo" style={{ width: 140, marginRight: 20 }} src={panelLogo} />
+      <img alt={intl.get('青龙')} className={styles.logo} src={panelLogo} />
       <div className={styles.right}>
         <span className={styles.title}>{intl.get('青龙')}</span>
         <span className={styles.desc}>

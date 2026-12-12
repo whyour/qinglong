@@ -6,6 +6,8 @@ import { execFileSync } from 'node:child_process';
 export async function suite(env) {
   const {
     p,
+    activate,
+    swipe,
     ctx,
     name,
     out,
@@ -38,7 +40,7 @@ export async function suite(env) {
   const ok = (d) =>
     d.getByRole('button', { name: /确\s*(定|认)|^OK$/i }).last();
   const select = async (c, s) => {
-    await c.click();
+    await activate(c);
     const visible = p
       .locator('[class*="select-item-option"]:not([class*="content"])')
       .filter({
@@ -47,8 +49,54 @@ export async function suite(env) {
         ),
       })
       .first();
-    await visible.click();
+    await activate(visible);
   };
+  const dismissPicker = () => activate(p.getByRole('tab', { selected: true }));
+  const selectedProvider = (label) =>
+    pane().getByTitle(label, { exact: true }).filter({ visible: true });
+  const dropdown = () => p.locator('.ant-select-dropdown:visible');
+  const options = () => dropdown().locator('.ant-select-item-option-content');
+  async function scrollProviders(direction) {
+    const holder = dropdown().locator('[class$="-holder"]');
+    const box = await holder.boundingBox();
+    const x = box.x + box.width / 2;
+    if (mobile) {
+      const y = box.y + box.height * (direction > 0 ? 0.75 : 0.25);
+      await swipe(x, y, 0, -direction * box.height * 0.16);
+    } else {
+      await holder.hover();
+      await p.mouse.wheel(0, direction * box.height * 0.4);
+    }
+    await p.waitForTimeout(200);
+  }
+  async function findProvider(label, direction) {
+    await options().first().waitFor();
+    const option = options().filter({ hasText: rex(label) });
+    const holder = dropdown().locator('[class$="-holder"]');
+    // Opening a virtual dropdown may restore its previous scroll offset.
+    // Search both ways and turn around at the real scroll boundaries.
+    for (const dir of [direction, -direction]) {
+      for (let i = 0; i < 32; i++) {
+        if (await option.count()) return option;
+        const atEdge = await holder.evaluate(
+          (el, dir) =>
+            dir < 0
+              ? el.scrollTop <= 1
+              : el.scrollTop + el.clientHeight >= el.scrollHeight - 1,
+          dir,
+        );
+        if (atEdge) break;
+        await scrollProviders(dir);
+      }
+    }
+    throw Error('Notification option did not appear: ' + label);
+  }
+  async function chooseProvider(combo, label, direction) {
+    await activate(combo);
+    await activate(await findProvider(label, direction));
+    await dropdown().waitFor({ state: 'hidden' });
+    await selectedProvider(label).waitFor();
+  }
   async function reloadTab(s) {
     await p.reload({ waitUntil: 'domcontentloaded' });
     await tab(s);
@@ -73,7 +121,7 @@ export async function suite(env) {
       .catch(async () => assert.equal(await loc.inputValue(), val));
   }
   const set = (title, fn) => step(title, fn);
-  if (name === 'race-probe' || name === 'desktop-ops') {
+  if (name === 'race-probe' || name.endsWith('-ops')) {
     for (const [pageName, fieldName, changed] of [
       ['其他设置', '面板标题', 'unsavedLocalFixture'],
       ['依赖设置', '代理', 'http://127.0.0.1:17641/draft'],
@@ -93,7 +141,7 @@ export async function suite(env) {
             await r.continue();
           });
           try {
-            await p.getByRole('tab', { name: pageName }).click();
+            await tab(pageName, { waitForConfig: false });
             await found;
             const input = field(fieldName).getByRole('textbox');
             await input.fill(changed);
@@ -130,7 +178,7 @@ export async function suite(env) {
       await p.getByPlaceholder('用户名', { exact: true }).fill(ac.user);
       const v = randomBytes(18).toString('hex') + 'Aa9';
       await p.getByPlaceholder('密码', { exact: true }).fill(v);
-      await ack(() => button('保存').click(), '/api/user');
+      await ack(() => activate(button('保存')), '/api/user');
       ac.pass = v;
       await fs.writeFile(account, JSON.stringify(ac), { mode: 0o600 });
       await p.waitForURL('**/login');
@@ -143,7 +191,7 @@ export async function suite(env) {
       async () => {
         await tab('安全设置');
         const init = await ack(
-          () => button('启用').click(),
+          () => activate(button('启用')),
           '/api/user/two-factor/init',
           'GET',
         );
@@ -166,7 +214,7 @@ export async function suite(env) {
         await p.getByPlaceholder('123456').fill(getCode());
         assert.equal(
           await ack(
-            () => button('完成设置').click(),
+            () => activate(button('完成设置')),
             '/api/user/two-factor/active',
           ),
           true,
@@ -176,7 +224,7 @@ export async function suite(env) {
           await p.goto(base + '/login', { waitUntil: 'domcontentloaded' });
           await p.getByPlaceholder('用户名', { exact: true }).fill(ac.user);
           await p.getByPlaceholder('密码', { exact: true }).fill(ac.pass);
-          await p.locator('button[type=submit]').click();
+          await activate(p.locator('button[type=submit]'));
           await ack(
             () => p.getByPlaceholder('6位数字').fill(getCode()),
             '/api/user/two-factor/login',
@@ -187,7 +235,7 @@ export async function suite(env) {
         } finally {
           if (await button('禁用').count())
             await ack(
-              () => button('禁用').click(),
+              () => activate(button('禁用')),
               '/api/user/two-factor/deactivate',
             );
         }
@@ -218,7 +266,7 @@ export async function suite(env) {
             buffer: Buffer.from(data, 'base64'),
           });
         await dialog().waitFor();
-        await ack(() => ok(dialog()).click(), '/api/user/avatar', 'PUT');
+        await ack(() => activate(ok(dialog())), '/api/user/avatar', 'PUT');
         await reloadTab('安全设置');
         await p.waitForFunction(() =>
           [...document.images].some(
@@ -236,38 +284,41 @@ export async function suite(env) {
       'app / validate reserved name, create, edit, rotate secret, delete and reload',
       async () => {
         await tab('应用设置');
-        await button('创建应用').click();
+        await activate(button('创建应用'));
         await dialog().getByPlaceholder('请输入应用名称').fill('system');
-        await ok(dialog()).click();
+        await activate(ok(dialog()));
         await txt(dialog(), '名称不能为保留关键字');
         await dialog().getByPlaceholder('请输入应用名称').fill(prefix);
         await select(dialog().getByRole('combobox'), '定时任务');
-        await p.keyboard.press('Escape');
+        await activate(dialog().getByPlaceholder('请输入应用名称'));
         const first = await ack(
-          () => ok(dialog()).click(),
+          () => activate(ok(dialog())),
           '/api/apps',
           'POST',
         );
         await reloadTab('应用设置');
         let row = p.getByRole('row').filter({ hasText: prefix });
         await row.waitFor();
-        await row.getByRole('img', { name: 'edit' }).click();
+        await activate(row.getByRole('img', { name: 'edit' }));
         await dialog()
           .getByPlaceholder('请输入应用名称')
           .fill(prefix + '-edit');
-        await ack(() => ok(dialog()).click(), '/api/apps');
+        await ack(() => activate(ok(dialog())), '/api/apps');
         await reloadTab('应用设置');
         row = p.getByRole('row').filter({ hasText: prefix + '-edit' });
-        await row.getByRole('img', { name: 'reload' }).click();
-        const rotated = await ack(() => ok(dialog()).click(), '/reset-secret');
+        await activate(row.getByRole('img', { name: 'reload' }));
+        const rotated = await ack(
+          () => activate(ok(dialog())),
+          '/reset-secret',
+        );
         assert(
           first.client_secret &&
             rotated.client_secret &&
             first.client_secret !== rotated.client_secret,
           'secret rotation',
         );
-        await row.getByRole('img', { name: 'delete' }).click();
-        await ack(() => ok(dialog()).click(), '/api/apps', 'DELETE');
+        await activate(row.getByRole('img', { name: 'delete' }));
+        await ack(() => activate(ok(dialog())), '/api/apps', 'DELETE');
         await reloadTab('应用设置');
         await row.waitFor({ state: 'hidden' });
       },
@@ -279,43 +330,25 @@ export async function suite(env) {
       async () => {
         await tab('通知设置');
         const c = pane().getByRole('combobox').first();
-        const active = () =>
-          c.evaluate(
-            (el) =>
-              document.getElementById(el.getAttribute('aria-activedescendant'))
-                ?.textContent,
-          );
-        const open = async () => {
-          await c.click();
-          await p.waitForFunction(() =>
-            document.querySelector('[role=combobox][aria-expanded=true]'),
-          );
-          await p.waitForTimeout(80);
-        };
-        await open();
-        const keys = [];
-        for (let k = 0; k < 32; k++) {
-          const key = await active();
-          if (key && keys.includes(key)) break;
-          if (key) keys.push(key);
-          await c.press('ArrowDown');
+        await activate(c);
+        const labels = new Set();
+        // The selected provider may open the virtual list at its last item.
+        await findProvider('Gotify', -1);
+        for (let n = 0; n < 32; n++) {
+          for (const label of await options().allTextContents())
+            labels.add(label);
+          if (labels.has('已关闭')) break;
+          await scrollProviders(1);
         }
-        await c.press('Escape');
-        assert.equal(keys.length, 26, 'provider count ' + keys.join(','));
-        for (const key of keys) {
-          await open();
-          for (let k = 0; k < 30 && (await active()) !== key; k++)
-            await c.press('ArrowDown');
-          assert.equal(await active(), key);
-          await c.press('Enter');
-          if (key !== 'closed')
-            await p.waitForFunction(
-              () =>
-                document.querySelectorAll('[role=tabpanel] label').length > 1,
-            );
-          else assert.equal(await pane().locator('label').count(), 1);
+        assert.equal(labels.size, 26, 'notification provider count');
+        await dismissPicker();
+        for (const label of labels) {
+          await chooseProvider(c, label, label === 'Gotify' ? -1 : 1);
+          if (label === '已关闭')
+            assert.equal(await pane().locator('label').count(), 1);
+          else await pane().locator('label').nth(1).waitFor();
         }
-        hits.push({ notificationProviders: keys });
+        hits.push({ notificationProviders: [...labels] });
       },
     );
     await set(
@@ -323,22 +356,9 @@ export async function suite(env) {
       async () => {
         await tab('通知设置');
         const c = pane().getByRole('combobox').first();
-        await c.click();
-        const options = await p
-          .locator('[class*="select-item-option-content"]')
-          .allTextContents();
-        await p.keyboard.press('Escape');
-        // Use native End for a virtual list whose last entry lies outside the initial range.
-        await c.click();
-        await p.keyboard.press('End');
-        let target = p.getByText('自定义通知', { exact: true }).last();
-        if (!(await target.count())) {
-          for (let k = 0; k < 32 && !(await target.count()); k++)
-            await p.keyboard.press('ArrowDown');
-        }
-        await target.click();
+        await chooseProvider(c, '自定义通知', -1);
         const wh = 'http://127.0.0.1:17641/notify?title=$title';
-        await button('保存').click();
+        await activate(button('保存'));
         await p
           .locator('[aria-invalid=true], [class*=form-item-explain-error]')
           .first()
@@ -349,10 +369,9 @@ export async function suite(env) {
           'text/plain',
         );
         await p.getByRole('textbox', { name: /webhookUrl/ }).fill(wh);
-        await ack(() => button('保存').click(), '/api/user/notification');
+        await ack(() => activate(button('保存')), '/api/user/notification');
         await reloadTab('通知设置');
         await mustValue(p.getByRole('textbox', { name: /webhookUrl/ }), wh);
-        hits.push({ providersInFirstWindow: options.length });
       },
     );
     await set(
@@ -370,26 +389,10 @@ export async function suite(env) {
     await set('notification / turn off delivery and reload', async () => {
       await tab('通知设置');
       const c = pane().getByRole('combobox').first();
-      await c.click();
-      await c.press('Home');
-      for (
-        let k = 0;
-        k < 28 &&
-        !(await p
-          .locator('[class*="select-item-option-content"]')
-          .filter({ hasText: '已关闭' })
-          .count());
-        k++
-      )
-        await c.press('ArrowUp');
-      await p
-        .locator('[class*="select-item-option-content"]')
-        .filter({ hasText: '已关闭' })
-        .first()
-        .click();
-      await ack(() => button('保存').click(), '/api/user/notification');
+      await chooseProvider(c, '已关闭', 1);
+      await ack(() => activate(button('保存')), '/api/user/notification');
       await reloadTab('通知设置');
-      await txt(pane(), '已关闭');
+      await selectedProvider('已关闭').waitFor();
     });
   }
   if (chosen('client'))
@@ -397,20 +400,20 @@ export async function suite(env) {
       'client IP / invalid empty CIDR, trusted CIDR persistence and real diagnostic',
       async () => {
         await tab('客户端 IP');
-        await pane().getByText('指定地址或网段', { exact: true }).click();
+        await activate(pane().getByText('指定地址或网段', { exact: true }));
         const t = pane().getByRole('textbox');
         await t.fill('');
-        await button('保存配置').click();
+        await activate(button('保存配置'));
         await txt(p, '请输入可信代理地址或网段');
         await t.fill('loopback,192.0.2.0/24');
         await ack(
-          () => button('保存配置').click(),
+          () => activate(button('保存配置')),
           '/api/system/client-ip/config',
         );
         await reloadTab('客户端 IP');
         await mustValue(t, 'loopback,192.0.2.0/24');
         await ack(
-          () => readyButton('重新诊断', pane()).click(),
+          () => activate(readyButton('重新诊断', pane())),
           '/api/system/client-ip/diagnose',
           'GET',
         );
@@ -440,12 +443,12 @@ export async function suite(env) {
               (x) =>
                 x.url().includes('/' + ep) && x.request().method() === 'PUT',
             ),
-            button('确认', f).click(),
+            activate(button('确认', f)),
           ]);
           assert(resp[0].ok());
         } else
           await ack(
-            () => button('确认', f).click(),
+            () => activate(button('确认', f)),
             '/api/system/config/' + ep,
           );
         await reloadTab('依赖设置');
@@ -466,7 +469,7 @@ export async function suite(env) {
               r.url().includes('/linux-mirror') &&
               r.request().method() === 'PUT',
           ),
-          button('确认', f).click(),
+          activate(button('确认', f)),
         ]);
         assert(r.ok());
         await pane()
@@ -484,7 +487,7 @@ export async function suite(env) {
         for (const type of ['node', 'python3']) {
           if (type === 'python3') await select(f.getByRole('combobox'), type);
           await ack(
-            () => readyButton('确认', f).click(),
+            () => activate(readyButton('确认', f)),
             '/api/system/config/dependence-clean',
             'PUT',
             { type },
@@ -504,7 +507,10 @@ export async function suite(env) {
         const f = field(l),
           i = f.getByRole(type);
         await i.fill(v);
-        await ack(() => button('确认', f).click(), '/api/system/config/' + ep);
+        await ack(
+          () => activate(button('确认', f)),
+          '/api/system/config/' + ep,
+        );
         await reloadTab('其他设置');
         await mustValue(i, v);
       });
@@ -517,7 +523,7 @@ export async function suite(env) {
         await i.nth(0).fill('30');
         await i.nth(1).fill('15');
         await ack(
-          () => button('保存设置').click(),
+          () => activate(button('保存设置')),
           '/api/system/storage-retention/config',
         );
         await reloadTab('其他设置');
@@ -526,13 +532,13 @@ export async function suite(env) {
         );
         assert.equal(await i.nth(1).inputValue(), '15');
         await ack(
-          () => button('预览清理').click(),
+          () => activate(button('预览清理')),
           '/api/system/storage-retention/preview',
           'POST',
         );
         await txt(dialog(), '将删除触发记录');
         await ack(
-          () => button('确认清理', dialog()).click(),
+          () => activate(button('确认清理', dialog())),
           '/api/system/storage-retention/cleanup',
           'POST',
         );
@@ -542,10 +548,13 @@ export async function suite(env) {
       await tab('其他设置');
       const f = field('时区'),
         c = f.getByRole('combobox');
-      await c.click();
+      await activate(c);
       await c.fill('UTC');
-      await p.getByText('UTC', { exact: true }).last().click();
-      await ack(() => button('确认', f).click(), '/api/system/config/timezone');
+      await activate(p.getByText('UTC', { exact: true }).last());
+      await ack(
+        () => activate(button('确认', f)),
+        '/api/system/config/timezone',
+      );
       await reloadTab('其他设置');
       await txt(f, 'UTC');
     });
@@ -568,14 +577,14 @@ export async function suite(env) {
         const key = (await fs.readFile(file, 'utf8')).trim();
         await i.fill(key);
         await ack(
-          () => button('确认', f).click(),
+          () => activate(button('确认', f)),
           '/api/system/config/global-ssh-key',
         );
         await reloadTab('其他设置');
         assert((await i.inputValue()).trim() === key, 'generated key mismatch');
         await i.fill('');
         await ack(
-          () => button('确认', f).click(),
+          () => activate(button('确认', f)),
           '/api/system/config/global-ssh-key',
         );
         await reloadTab('其他设置');
@@ -586,13 +595,13 @@ export async function suite(env) {
     });
     await set('other / persist browser theme', async () => {
       await tab('其他设置');
-      await pane().getByText('暗色', { exact: true }).click();
+      await activate(pane().getByText('暗色', { exact: true }));
       await reloadTab('其他设置');
       assert.equal(
         await pane().getByRole('radio', { name: '暗色' }).isChecked(),
         true,
       );
-      await pane().getByText('亮色', { exact: true }).click();
+      await activate(pane().getByText('亮色', { exact: true }));
       await reloadTab('其他设置');
       assert.equal(
         await pane().getByRole('radio', { name: '亮色' }).isChecked(),
@@ -603,11 +612,13 @@ export async function suite(env) {
       'other / backup download and restore upload to isolated confirmation',
       async () => {
         await tab('其他设置');
-        await button('备份').click();
-        await dialog().getByRole('checkbox', { name: '配置文件' }).check();
+        await activate(button('备份'));
+        const files = dialog().getByRole('checkbox', { name: '配置文件' });
+        if (!(await files.isChecked())) await activate(files);
+        assert(await files.isChecked());
         const [d] = await Promise.all([
           p.waitForEvent('download'),
-          button('开始备份', dialog()).click(),
+          activate(button('开始备份', dialog())),
         ]);
         const buf = await fs.readFile(await d.path());
         assert.equal(d.suggestedFilename(), 'data.tgz');
@@ -623,7 +634,7 @@ export async function suite(env) {
           }),
         ]);
         await txt(dialog(), '备份数据上传成功');
-        await button('取消', dialog()).click();
+        await activate(button('取消', dialog()));
       },
     );
     await set('other / local update manifest dialog and cancel', async () => {
@@ -642,9 +653,9 @@ export async function suite(env) {
           },
         });
       });
-      await button('检查更新').click();
+      await activate(button('检查更新'));
       await txt(dialog(), '2.99.0');
-      await button('以后再说', dialog()).click();
+      await activate(button('以后再说', dialog()));
       assert.equal(called, 1);
       await ctx.unroute('**/api/system/update-check*');
     });
@@ -655,7 +666,7 @@ export async function suite(env) {
         const c = pane().getByRole('combobox', { name: '语言' });
         await select(c, 'English');
         await p.getByRole('tab', { name: /Security/i }).waitFor();
-        await p.getByRole('tab', { name: /Other/i }).click();
+        await tab('Other Settings');
         await select(
           pane().getByRole('combobox', { name: /Language/i }),
           '简体中文',
@@ -685,12 +696,12 @@ export async function suite(env) {
           .getByRole('row')
           .filter({ hasText: '192.0.2.24' })
           .first();
-        await row.getByRole('button', { name: '加入黑名单' }).click();
+        await activate(row.getByRole('button', { name: '加入黑名单' }));
         const yes = p.getByRole('button', { name: /^确\s*(定|认)$/ }).last();
-        await ack(() => yes.click(), '/api/user/ip-blacklist');
+        await ack(() => activate(yes), '/api/user/ip-blacklist');
         await reloadTab('登录日志');
-        await row.getByRole('button', { name: '移出黑名单' }).click();
-        await ack(() => yes.click(), '/api/user/ip-blacklist', 'DELETE');
+        await activate(row.getByRole('button', { name: '移出黑名单' }));
+        await ack(() => activate(yes), '/api/user/ip-blacklist', 'DELETE');
         await reloadTab('登录日志');
         await row.getByRole('button', { name: '加入黑名单' }).waitFor();
       },
@@ -699,13 +710,13 @@ export async function suite(env) {
       'system log / date picker, editor navigation and clear synthetic logs',
       async () => {
         await tab('系统日志');
-        await button('vertical-align-top').click();
-        await button('vertical-align-bottom').click();
-        await p.getByRole('textbox', { name: '开始日期' }).click();
+        await activate(button('vertical-align-top'));
+        await activate(button('vertical-align-bottom'));
+        await activate(p.getByRole('textbox', { name: '开始日期' }));
         await p.locator('[class*="picker-panel"]').first().waitFor();
-        await p.keyboard.press('Escape');
+        await dismissPicker();
         await ack(
-          () => button('清空日志').click(),
+          () => activate(button('清空日志')),
           '/api/system/log',
           'DELETE',
         );
@@ -723,22 +734,16 @@ export async function suite(env) {
     await set('mobile / notification picker and select closed', async () => {
       await tab('通知设置');
       const c = pane().getByRole('combobox').first();
-      await c.tap();
-      await p.keyboard.press('End');
-      await p
-        .locator('[class*="select-item-option-content"]')
-        .filter({ hasText: '已关闭' })
-        .first()
-        .tap();
+      await chooseProvider(c, '已关闭', 1);
       await ack(() => button('保存').tap(), '/api/user/notification');
       await reloadTab('通知设置');
-      await txt(pane(), '已关闭');
+      await selectedProvider('已关闭').waitFor();
     });
     await set('mobile / date picker open and dismiss', async () => {
       await tab('系统日志');
       await pane().getByRole('textbox', { name: '开始日期' }).tap();
       await p.locator('[class*="picker-panel"]').first().waitFor();
-      await p.keyboard.press('Escape');
+      await dismissPicker();
     });
     await set('mobile / IP diagnose and modes', async () => {
       await tab('客户端 IP');
@@ -788,6 +793,22 @@ export async function suite(env) {
       async () => {
         await tab('关于');
         await txt(pane(), 'v2.25.0-rc.8');
+        const logo = await pane()
+          .getByRole('img', { name: '青龙' })
+          .evaluate(async (img) => {
+            await img.decode();
+            const { width, height } = img.getBoundingClientRect();
+            return {
+              width,
+              height,
+              ratio: img.naturalWidth / img.naturalHeight,
+            };
+          });
+        assert(
+          logo.width > 0 &&
+            Math.abs(logo.width / logo.height - logo.ratio) < 0.01,
+          'about logo aspect ratio',
+        );
         const a = await pane()
           .getByRole('link')
           .evaluateAll((es) =>

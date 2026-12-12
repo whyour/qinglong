@@ -8,7 +8,13 @@
   height: calc(100vh - var(--vh-offset, 0px));
   overflow: auto;
   background: @layout-body-background;
-  padding-top: 70px;
+  padding: 24px 16px;
+  box-sizing: border-box;
+  justify-content: safe center;
+
+  > * {
+    flex-shrink: 0;
+  }
 }
 
 @media (min-width: @screen-md-min) {
@@ -34,7 +40,6 @@
   width: 48px;
   display: block;
   margin-bottom: 24px;
-  margin-top: 20px;
 }
 
 .title {
@@ -44,35 +49,45 @@
 
 .desc {
   margin-top: 12px;
-  margin-bottom: 40px;
+  margin-bottom: 24px;
   color: @text-color-secondary;
   font-size: @font-size-base;
 }
 
 .main {
-  padding: 20px;
+  box-sizing: border-box;
+  display: grid;
+  grid-template-columns: 148px minmax(0, 1fr);
+  align-items: center;
+  gap: 28px;
+  width: min(100%, 600px);
+  min-height: 300px;
+  padding: 32px;
+  border: 1px solid #ebedef;
   border-radius: 6px;
   background-color: #f6f8fa;
-  border: 1px solid #ebedef;
-  display: flex;
-  max-width: 500px;
-  width: 90%;
-  height: 400px;
+}
 
-  .ant-steps {
-    width: 35%;
-    min-width: 110px;
-    display: flex;
-    align-items: center;
-    position: relative;
-    top: 6%;
-  }
-  .steps-container {
-    flex: 1;
-    overflow-y: auto;
+.steps {
+  // Give each connector room while keeping the last step aligned with its icon.
+  :global(.ant-steps-item:not(:last-child)) {
+    min-height: 72px;
   }
 }
 
-.extra {
-  margin-top: 20px;
+.steps-container {
+  min-width: 0;
+}
+
+@media (max-width: 575px) {
+  .main {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 28px;
+    min-height: 0;
+    padding: 24px 16px;
+  }
+
+  .steps :global(.ant-steps-item:not(:last-child)) {
+    min-height: 0;
+  }
 }
