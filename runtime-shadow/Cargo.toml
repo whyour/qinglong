@@ -5,6 +5,10 @@ edition = "2024"
 publish = false
 
 [dependencies]
+data-encoding = "2.9"
+percent-encoding = "2.3"
+flate2 = "1.1.5"
+form_urlencoded = "1.2"
 base64 = "0.22"
 ryu-js = "1.0.4"
 ring = "0.17"

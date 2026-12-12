@@ -515,6 +515,16 @@ test(
         await compare(who, issued, 401);
       },
     );
+    await require('./native-account-contract.cjs')(t, {
+      addresses,
+      request,
+      save,
+      sign,
+      now,
+      nativeResponses,
+      dir,
+      binary,
+    });
     await require('./account-contract.cjs')(t, {
       addresses,
       compare,
@@ -524,6 +534,15 @@ test(
       secret,
       dir,
       socket,
+    });
+    await require('./native-two-factor-contract.cjs')(t, {
+      addresses,
+      request,
+      save,
+      sign,
+      now,
+      nativeResponses,
+      user,
     });
     await t.test(
       'private panel only exposes protected reads, socket loss fails closed',

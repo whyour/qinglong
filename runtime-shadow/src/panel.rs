@@ -1,3 +1,5 @@
+#[path = "account.rs"]
+mod account;
 use super::{ApiResult, Database, PanelJson, open, record, views};
 use axum::{
     Extension, Router,
@@ -5,7 +7,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post, put},
 };
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
 use rusqlite::OptionalExtension;
@@ -51,15 +53,29 @@ pub(super) fn router(db: Database, native: bool) -> Result<Router, Box<dyn Error
         .route(&format!("{prefix}/user/ip-blacklist"), get(blacklist))
         .route(&format!("{prefix}/user/notification"), get(notification))
         .route(&format!("{prefix}/crons/views"), get(views));
-    if !native {
+    if native {
+        routes = routes
+            .route("/api/user", put(account::rotate))
+            .route("/api/user/logout", post(account::logout))
+            .route("/api/user/two-factor/init", get(account::enroll))
+            .route("/api/user/two-factor/active", put(account::activate))
+            .route("/api/user/two-factor/deactivate", put(account::deactivate));
+    } else {
         routes = routes.route(
             "/panel/v1/session",
             get(|| async { StatusCode::NO_CONTENT }),
         );
     }
-    Ok(routes
-        .route_layer(middleware::from_fn_with_state(sessions, authenticate))
-        .with_state(db))
+    let routes = routes.route_layer(middleware::from_fn_with_state(sessions, authenticate));
+    let routes = if native {
+        routes.layer(middleware::from_fn_with_state(
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            account::validate_body,
+        ))
+    } else {
+        routes
+    };
+    Ok(routes.with_state(db))
 }
 
 fn platform(headers: &HeaderMap) -> &'static str {
@@ -212,6 +228,22 @@ async fn authenticate(
         || !live(auth, token, device, instant)
     {
         return denied("invalid_token");
+    }
+    if matches!(
+        request.uri().path(),
+        "/api/user/logout"
+            | "/api/user/two-factor/deactivate"
+            | "/api/user/two-factor/init"
+            | "/api/user/two-factor/active"
+    ) || (request.uri().path() == "/api/user" && request.method() == axum::http::Method::PUT)
+    {
+        let session = account::Verified {
+            token: token.to_owned(),
+            device,
+            expires: jwt.claims["exp"].as_f64().expect("validated JWT expiry"),
+        };
+        request.extensions_mut().insert(session);
+        return next.run(request).await;
     }
     if request.uri().path().ends_with("/session") {
         return next.run(request).await;

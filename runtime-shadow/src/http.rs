@@ -145,6 +145,10 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
                     | "/api/crons/views/"
                     | "/api/user/ip-blacklist/"
                     | "/api/user/notification/"
+                    | "/api/user/logout/"
+                    | "/api/user/two-factor/init/"
+                    | "/api/user/two-factor/active/"
+                    | "/api/user/two-factor/deactivate/"
             ) {
                 route = route.trim_end_matches('/');
             }
@@ -173,6 +177,9 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
                 return StatusCode::BAD_REQUEST.into_response();
             };
             *request.uri_mut() = uri;
+            if request.method() == Method::PUT && request.uri().path() == "/api/user" {
+                request.extensions_mut().insert(english(&state).await);
+            }
             if head {
                 *request.method_mut() = Method::GET;
             }

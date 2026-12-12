@@ -1,16 +1,17 @@
 # Node 面板替换清单
 
-基线为 `origin/develop` 的 `f3364369f0742c811a75f9a4a72d22da7ec27327`。本表按显式 HTTP 方法和路径计数。15 个 Express 模块共注册 163 条，包含运行时成对注册的 dashboard successes 和 failures。Express 自动处理的 HEAD、挂在入口的静态文件、SockJS、gRPC 及映射到同一套处理器的 /open 别名单列。
+基线为 `origin/develop` 的 `eb86d3907f1218dbf5811b68cbba511747e1b30e`。本表按显式 HTTP 方法和路径计数。15 个 Express 模块共注册 163 条，包含运行时成对注册的 dashboard successes 和 failures。Express 自动处理的 HEAD、挂在入口的静态文件、SockJS、gRPC 及映射到同一套处理器的 /open 别名单列。
 
 ## 当前可执行的接口
 
 | 入口 | Rust 已承担 | 继续由 Node 承担 |
 | --- | --- | --- |
 | 原生 TCP HTTP | `GET/HEAD /api/user`、`/api/user/ip-blacklist`、`/api/crons/views`、`/api/user/notification`、`/api/apps` 和公开的 `/api/env.js`。支持前缀、ETag、条件请求和中英文鉴权错误 | 完整 UI 静态站点、上传、下载流、健康探针及其余业务路径 |
+| 原生账户写入 | `PUT /api/user` 更换用户名密码和清除所有会话，`POST /api/user/logout` 撤销当前设备匹配令牌，双因素 init/active/deactivate 分别完成绑定、激活和停用，状态变化时撤销会话。两份 SQLite 记录使用同一个附加数据库事务更新 | 混合部署的账户写入和已有实时连接的关闭仍由 Node 负责 |
 | 实验 Express 入口 | 通过私有 Unix socket 执行上述五条受保护读取，以及规范小写 `/api/` 非公开路径的 HS384 验签、时效、平台、Keyv 会话和撤销检查 | 公共路径、`/open` 应用令牌及范围策略、请求解析、其余业务处理器和写入 |
 | 登录与双因素登录 | 在私有 socket 上核验当前账号快照的密码，支持旧明文和 Node scrypt 散列。Rust 执行六位动态码校验、HS384 签发和常规单设备注销的撤销选择 | 初始化、节流、IP 封禁、双因素挑战、旧密钥解码、重放标记和会话持久化、密码升级、注销写入、登录审计、通知和长连接失效 |
 
-163 个注册方法与路径中，五个业务读取已通过原生成功样本对照，158 个接口仍需要 Node。`env.js` 在路由模块之外。影子模式的 `crons/detail` 仅用于私有数据库对照。
+163 个注册方法与路径中，五个查询和五个账户操作已接入原生 HTTP，逐条成功状态见差分报告。`env.js` 在路由模块之外。影子模式的 `crons/detail` 仅用于私有数据库对照。
 
 `route-inventory.cjs` 枚举实际注册的 Express 路由。差分套件对其中 158 条受保护路径逐项核对未登录时的状态、正文和响应头，并另外验证有会话的读写、密码核验、双因素、退出后的撤销，以及 socket 中断返回 503。逐路由的未登录检查仅覆盖鉴权边界，各业务操作的成功响应和副作用仍需分别验收。
 
@@ -34,7 +35,7 @@
 | subscription | 12 | Node |
 | system | 26 | Node |
 | update | 3 | Node |
-| user | 16 | Rust 可接管用户资料、IP 黑名单和通知设置的读取。登录、双因素和注销共用 Rust 验证与现有 Node 写入队列 |
+| user | 16 | Rust 可接管用户资料、IP 黑名单和通知设置的读取。独立 HTTP 可执行注销、修改用户名密码以及双因素绑定、激活、停用；混合模式使用 Node 写入队列 |
 
 ## 关停 Node 面板前的验收顺序
 

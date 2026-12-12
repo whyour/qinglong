@@ -42,19 +42,24 @@ struct Otp {
     counter: u64,
 }
 
-async fn verify(Json(input): Json<Otp>) -> StatusCode {
-    if input.code.len() != 6 || !input.code.bytes().all(|b| b.is_ascii_digit()) {
-        return StatusCode::UNAUTHORIZED;
+pub(crate) fn valid_code(code: &str, key: &[u8], counter: u64) -> bool {
+    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
     }
+
     // The otplib preset uses the current 30-second slot and a six-digit SHA-1 HOTP.
-    let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &input.key);
-    let tag = hmac::sign(&key, &input.counter.to_be_bytes());
+    let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
+    let tag = hmac::sign(&key, &counter.to_be_bytes());
     let digest = tag.as_ref();
     let offset = (digest[digest.len() - 1] & 15) as usize;
     let truncated =
         u32::from_be_bytes(digest[offset..offset + 4].try_into().unwrap()) & 0x7fff_ffff;
     let expected = format!("{:06}", truncated % 1_000_000);
-    if bool::from(expected.as_bytes().ct_eq(input.code.as_bytes())) {
+    bool::from(expected.as_bytes().ct_eq(code.as_bytes()))
+}
+
+async fn verify(Json(input): Json<Otp>) -> StatusCode {
+    if valid_code(&input.code, &input.key, input.counter) {
         StatusCode::NO_CONTENT
     } else {
         StatusCode::UNAUTHORIZED

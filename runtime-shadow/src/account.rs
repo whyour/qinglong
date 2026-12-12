@@ -1,0 +1,372 @@
+// Only mounted on the independent HTTP listener. The hybrid process continues
+// to serialize its own mutations in UserService.
+#[path = "account_input.rs"]
+mod input;
+use super::{Database, PanelJson, denied, live};
+use axum::{
+    Extension,
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+pub(super) use input::validate_body;
+use input::{Input, credentials};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use serde_json::{Value, json};
+use std::{
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Clone)]
+pub(super) struct Verified {
+    pub(super) token: String,
+    pub(super) device: &'static str,
+    pub(super) expires: f64,
+}
+
+enum Change {
+    Logout,
+    Enroll,
+    Activate(String),
+    Deactivate,
+    Rotate {
+        username: String,
+        password: String,
+        english: bool,
+    },
+}
+
+pub(super) async fn logout(
+    State(db): State<Database>,
+    Extension(session): Extension<Verified>,
+) -> Response {
+    mutate(db, session, Change::Logout).await
+}
+
+pub(super) async fn deactivate(
+    State(db): State<Database>,
+    Extension(session): Extension<Verified>,
+) -> Response {
+    mutate(db, session, Change::Deactivate).await
+}
+
+pub(super) async fn enroll(
+    State(db): State<Database>,
+    Extension(session): Extension<Verified>,
+) -> Response {
+    mutate(db, session, Change::Enroll).await
+}
+
+pub(super) async fn activate(
+    State(db): State<Database>,
+    Extension(session): Extension<Verified>,
+    Extension(input): Extension<Input>,
+) -> Response {
+    match input::activation_code(&input.0) {
+        Ok(code) => mutate(db, session, Change::Activate(code)).await,
+        Err(error) => error,
+    }
+}
+
+async fn mutate(db: Database, session: Verified, change: Change) -> Response {
+    let Ok(slot) = db.slots.clone().acquire_owned().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        persist(&db.path, &session, change)
+    })
+    .await
+    {
+        Ok(Ok(Some(body))) => PanelJson(body).into_response(),
+        Ok(Ok(None)) => denied("invalid_token"),
+        _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+// The Keyv json-buffer representation escapes leading colons and encodes Node
+// Buffers. Keep the original representation for Keyv and project the JSON that
+// Sequelize would write for the authConfig recovery copy.
+fn sequelize_json(value: &mut Value) -> rusqlite::Result<()> {
+    match value {
+        Value::String(s) => {
+            if let Some(text) = s.strip_prefix(":base64:") {
+                let data = STANDARD
+                    .decode(text)
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                *value = json!({"type":"Buffer", "data":data});
+            } else if s.starts_with(':') {
+                s.remove(0);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                sequelize_json(item)?;
+            }
+        }
+        Value::Object(fields) => {
+            for item in fields.values_mut() {
+                sequelize_json(item)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn persist(path: &Path, session: &Verified, change: Change) -> rusqlite::Result<Option<Value>> {
+    let mut db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.busy_timeout(Duration::from_secs(15))?;
+    let store = path.with_file_name("keyv.sqlite");
+    db.execute(
+        "ATTACH DATABASE ?1 AS cache",
+        [store
+            .to_str()
+            .ok_or(rusqlite::Error::InvalidPath(store.clone()))?],
+    )?;
+    db.execute_batch("PRAGMA main.synchronous=EXTRA; PRAGMA cache.synchronous=EXTRA;")?;
+    // SQLite's super-journal commits both disk files together, including after a
+    // process crash. Never silently perform a cross-file write in WAL mode.
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for query in ["PRAGMA main.journal_mode", "PRAGMA cache.journal_mode"] {
+        let mode: String = tx.query_row(query, [], |r| r.get(0))?;
+        if !matches!(mode.as_str(), "delete" | "truncate" | "persist") {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT value FROM cache.keyv WHERE key='keyv:authInfo'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let mut envelope: Value =
+        serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let ms = now.as_millis() as u64;
+    if now.as_secs_f64().floor() >= session.expires
+        || envelope["expires"].as_f64().is_some_and(|t| t < ms as f64)
+        || !live(
+            &envelope["value"],
+            &session.token,
+            session.device,
+            now.as_secs_f64(),
+        )
+    {
+        return Ok(None);
+    }
+    let auth = &mut envelope["value"];
+    let result = match change {
+        Change::Logout => {
+            let devices = auth["tokens"]
+                .as_object_mut()
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+            for (device, sessions) in devices {
+                if let Some(value) = sessions.as_str() {
+                    *sessions = if value.is_empty() {
+                        json!([])
+                    } else {
+                        json!([{"value":value, "timestamp":ms, "ip":"", "address":"", "platform":device}])
+                    };
+                } else if sessions.is_null() || *sessions == false || *sessions == 0 {
+                    *sessions = json!([]);
+                }
+                if device == session.device {
+                    let entries = sessions
+                        .as_array_mut()
+                        .ok_or(rusqlite::Error::InvalidQuery)?;
+                    entries.retain(|entry| entry["value"].as_str() != Some(session.token.as_str()));
+                }
+            }
+            if auth["token"].as_str() == Some(session.token.as_str()) {
+                auth["token"] = json!("");
+            }
+            json!({"code":200})
+        }
+        Change::Rotate {
+            username,
+            password,
+            english,
+        } => {
+            let username = if username.starts_with(':') {
+                format!(":{username}")
+            } else {
+                username
+            };
+            auth["username"] = json!(username);
+            auth["password"] = json!(password);
+            reset_sessions(auth);
+            json!({"code":200,"message":if english {"Update successful"} else {"更新成功"}})
+        }
+        Change::Enroll => {
+            use ring::rand::{SecureRandom, SystemRandom};
+            let active = &auth["twoFactorActivated"];
+            // Imported records may use numbers or strings for this flag.
+            if !active.is_null()
+                && active != false
+                && active.as_f64() != Some(0.)
+                && active.as_str() != Some("")
+            {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let username = auth["username"]
+                .as_str()
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+            let username = username.strip_prefix(':').unwrap_or(username);
+            let mut bytes = [0u8; 10];
+            SystemRandom::new()
+                .fill(&mut bytes)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let secret = data_encoding::BASE32_NOPAD.encode(&bytes);
+            const COMPONENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+                .remove(b'-')
+                .remove(b'_')
+                .remove(b'.')
+                .remove(b'!')
+                .remove(b'~')
+                .remove(b'*')
+                .remove(b'\'')
+                .remove(b'(')
+                .remove(b')');
+            let label = percent_encoding::utf8_percent_encode(username, COMPONENT);
+            let url = format!(
+                "otpauth://totp/qinglong:{label}?secret={secret}&period=30&digits=6&algorithm=SHA1&issuer=qinglong"
+            );
+            auth["twoFactorSecret"] = json!(secret);
+            json!({"code":200,"data":{"secret":secret,"url":url}})
+        }
+        Change::Activate(code) => {
+            let valid = auth["twoFactorSecret"]
+                .as_str()
+                .is_some_and(|seed| matches_seed(&code, seed, ms / 30000));
+            if !valid {
+                return Ok(Some(json!({"code":200,"data":false})));
+            }
+            auth["twoFactorActivated"] = json!(true);
+            reset_sessions(auth);
+            json!({"code":200,"data":true})
+        }
+        Change::Deactivate => {
+            auth["twoFactorActivated"] = json!(false);
+            auth["twoFactorSecret"] = json!("");
+            reset_sessions(auth);
+            json!({"code":200, "data":true})
+        }
+    };
+    let mut info = auth.clone();
+    sequelize_json(&mut info)?;
+    envelope["expires"] = Value::Null;
+    tx.execute(
+        "UPDATE cache.keyv SET value=?1 WHERE key='keyv:authInfo'",
+        [envelope.to_string()],
+    )?;
+    let time = "strftime('%Y-%m-%d %H:%M:%f +00:00','now')";
+    let id: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM main.Auths WHERE type='authConfig' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match id {
+        Some(id) => tx.execute(&format!("UPDATE main.Auths SET info=?1,updatedAt={time} WHERE id=?2"), params![info.to_string(), id])?,
+        None => tx.execute(&format!("INSERT INTO main.Auths(type,info,createdAt,updatedAt) VALUES('authConfig',?1,{time},{time})"), [info.to_string()])?,
+    };
+    tx.commit()?;
+    Ok(Some(result))
+}
+
+// otplib's SHA-1 preset pads a short *hex string* by repeating its decoded
+// bytes. Node-generated seeds and imported padded or lowercase RFC 4648 seeds
+// can therefore be checked by the same authenticator after switching runtimes.
+fn matches_seed(code: &str, seed: &str, counter: u64) -> bool {
+    let text = seed.trim_end_matches('=').to_ascii_uppercase();
+    let Ok(mut bytes) = data_encoding::BASE32_NOPAD.decode(text.as_bytes()) else {
+        return false;
+    };
+    if bytes.is_empty() {
+        return false;
+    }
+    let hex_len = 2 * bytes.len();
+    if hex_len < 20 {
+        bytes = bytes.repeat(20 - hex_len);
+        bytes.truncate(20);
+    }
+    crate::credentials::valid_code(code, &bytes, counter)
+}
+
+fn reset_sessions(auth: &mut Value) {
+    auth["token"] = json!("");
+    auth["tokens"] = json!({});
+    auth["isTwoFactorChecking"] = json!(false);
+    auth["twoFactorExpiresAt"] = json!(0);
+}
+
+pub(super) async fn rotate(
+    State(db): State<Database>,
+    Extension(session): Extension<Verified>,
+    Extension(english): Extension<bool>,
+    Extension(input): Extension<Input>,
+) -> Response {
+    let (username, password) = match credentials(&input.0) {
+        Ok(pair) => pair,
+        Err(response) => return response,
+    };
+    if std::env::var("DeployEnv").as_deref() == Ok("demo") {
+        return PanelJson(
+            json!({"code":450,"message":if english {"Unknown error"} else {"未知错误"}}),
+        )
+        .into_response();
+    }
+    if password == "admin" {
+        return PanelJson(json!({"code":400,"message":if english {"Password cannot be admin"} else {"密码不能设置为admin"}})).into_response();
+    }
+    // Perform the expensive KDF off the HTTP loop, outside the SQLite writer
+    // transaction. Recheck the caller's live session after the writer lock.
+    let Ok(slot) = db.slots.clone().acquire_owned().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let hash = tokio::task::spawn_blocking(move || {
+        use ring::rand::{SecureRandom, SystemRandom};
+        use scrypt::{Params, scrypt};
+        let _slot = slot;
+        let mut salt = [0u8; 16];
+        SystemRandom::new().fill(&mut salt).ok()?;
+        let hex = |buf: &[u8]| buf.iter().map(|n| format!("{n:02x}")).collect::<String>();
+        let salt = hex(&salt);
+        let mut key = [0u8; 64];
+        scrypt(
+            password.as_bytes(),
+            salt.as_bytes(),
+            &Params::new(14, 8, 1, 64).ok()?,
+            &mut key,
+        )
+        .ok()?;
+        Some(format!("scrypt${salt}${}", hex(&key)))
+    })
+    .await;
+    let Ok(Some(password)) = hash else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    mutate(
+        db,
+        session,
+        Change::Rotate {
+            username,
+            password,
+            english,
+        },
+    )
+    .await
+}
