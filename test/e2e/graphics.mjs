@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 
-// Only the panel's three public, read-only assets need external access.
+// Only the panel's public, read-only assets need external access.
 const panelAssets = new Set([
   'https://at.alicdn.com/t/c/font_3354854_lc939gab1iq.js',
   'https://qn.whyour.cn/logo.png',
+  'https://qn.whyour.cn/favicon.svg',
   'https://gw.alipayobjects.com/zos/rmsportal/TVYTbAXWheQpRcWDaDMu.svg',
 ]);
 
