@@ -7,7 +7,7 @@
   height: 100vh;
   height: calc(100vh - var(--vh-offset, 0px));
   overflow: auto;
-  background: @layout-body-background;
+  background: @ql-layout-body-background;
   padding: 24px 16px;
   box-sizing: border-box;
   justify-content: safe center;
@@ -50,8 +50,8 @@
 .desc {
   margin-top: 12px;
   margin-bottom: 24px;
-  color: @text-color-secondary;
-  font-size: @font-size-base;
+  color: @ql-text-color-secondary;
+  font-size: @ql-font-size-base;
 }
 
 .main {
@@ -63,9 +63,9 @@
   width: min(100%, 600px);
   min-height: 300px;
   padding: 32px;
-  border: 1px solid #ebedef;
+  border: 1px solid @ql-border-color-base;
   border-radius: 6px;
-  background-color: #f6f8fa;
+  background-color: @ql-component-background;
 }
 
 .steps {

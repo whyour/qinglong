@@ -38,7 +38,7 @@
   }
 
   .ant-modal-body {
-    background: #eee;
+    background: @ql-layout-body-background;
     padding: 12px;
     max-height: calc(80vh - 57px);
     max-height: calc(80vh - var(--vh-offset, 57px));
@@ -88,7 +88,7 @@
     flex: auto;
 
     .cron-detail-info-title {
-      color: #888;
+      color: @ql-text-color-secondary;
     }
 
     .cron-detail-info-value {
@@ -100,9 +100,20 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 24px;
+    gap: 8px;
+    > :first-child {
+      overflow: hidden;
+    }
+
+    .ant-typography {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
 
     .operations {
+      flex-shrink: 0;
       display: flex;
       align-items: center;
 
@@ -116,7 +127,7 @@
 .log-item {
   cursor: pointer;
   &:hover {
-    background: #f2f2f2;
+    background: var(--ant-color-fill-quaternary);
   }
 }
 
@@ -217,7 +228,7 @@ body[data-mode='desktop'] {
 }
 
 .cron.pinned-cron > td {
-  background: #f2f2f2;
+  background: var(--ant-color-fill-quaternary);
 }
 
 .trigger-history {
@@ -252,7 +263,7 @@ body[data-mode='desktop'] {
   .trigger-history-timing {
     summary {
       width: fit-content;
-      color: @primary-color;
+      color: @ql-primary-color;
       cursor: pointer;
       padding: 3px 0;
     }

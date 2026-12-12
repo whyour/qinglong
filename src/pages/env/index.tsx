@@ -130,6 +130,7 @@ const Env = () => {
       title: intl.get('名称'),
       dataIndex: 'name',
       key: 'name',
+      width: 192,
       sorter: (a: any, b: any) => a.name.localeCompare(b.name),
       render: (text: string, record: any) => {
         return (
@@ -146,7 +147,6 @@ const Env = () => {
       title: intl.get('值'),
       dataIndex: 'value',
       key: 'value',
-      width: '35%',
       render: (text: string, record: any) => {
         return (
           <div style={{ display: 'flex', alignItems: 'center' }}>
@@ -162,6 +162,7 @@ const Env = () => {
       title: intl.get('备注'),
       dataIndex: 'remarks',
       key: 'remarks',
+      width: 144,
       render: (text: string, record: any) => {
         return (
           <Tooltip title={text} placement="topLeft">
@@ -174,6 +175,7 @@ const Env = () => {
       title: intl.get('标签'),
       dataIndex: 'labels',
       key: 'labels',
+      width: 120,
       render: (labels: string[] | null) => {
         const envLabels = Array.isArray(labels) ? labels : [];
         return (
@@ -255,6 +257,7 @@ const Env = () => {
     {
       title: intl.get('操作'),
       key: 'action',
+      fixed: isPhone ? undefined : 'end',
       width: 160,
       render: (text: string, record: any, index: number) => {
         const isPc = !isPhone;
@@ -533,6 +536,8 @@ const Env = () => {
   };
 
   const rowSelection = {
+    fixed: true,
+    columnWidth: 40,
     selectedRowKeys: selectedRowIds,
     onChange: onSelectChange,
   };
@@ -748,7 +753,7 @@ const Env = () => {
             dataSource={value}
             rowKey="id"
             size="middle"
-            scroll={{ x: 1200, y: Math.max(1, tableScrollHeight) }}
+            scroll={{ x: 1320, y: Math.max(1, tableScrollHeight) }}
             virtual
             components={virtualRows}
             loading={loading}

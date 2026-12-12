@@ -30,7 +30,7 @@ const columns = [
   {
     title: intl.get('通知来源'),
     key: 'source',
-    width: 220,
+    width: 128,
     render: (_: unknown, record: NotifyLogItem) => (
       <span>
         {intl.get(record.source === 'script' ? '脚本通知' : '系统通知')}
@@ -41,7 +41,7 @@ const columns = [
   },
   {
     title: intl.get('序号'),
-    width: 90,
+    width: 64,
     render: (text: string, record: any, index: number) => {
       return index + 1;
     },
@@ -59,7 +59,7 @@ const columns = [
     title: intl.get('标题'),
     dataIndex: 'title',
     key: 'title',
-    width: 200,
+    width: 150,
   },
   {
     title: intl.get('内容'),
@@ -74,13 +74,13 @@ const columns = [
     title: intl.get('推送渠道'),
     dataIndex: 'notifyType',
     key: 'notifyType',
-    width: 120,
+    width: 96,
   },
   {
     title: intl.get('发送状态'),
     dataIndex: 'status',
     key: 'status',
-    width: 140,
+    width: 92,
     render: (text: string, record: NotifyLogItem) => {
       const statusKey = record.status ?? 1;
       return (
@@ -108,7 +108,7 @@ const NotifyLog = ({
         dataSource={data}
         rowKey="id"
         size="middle"
-        scroll={{ x: 1240, y: height }}
+        scroll={{ x: 880, y: height }}
       />
     </>
   );

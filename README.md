@@ -128,7 +128,6 @@ pnpm start
 - [Ant Design](https://ant.design)
 - [Ant Design Pro](https://pro.ant.design/)
 - [Umijs](https://umijs.org)
-- [darkreader](https://github.com/darkreader/darkreader)
 - [admin-server](https://github.com/sunpu007/admin-server)
 
 ## 名称来源

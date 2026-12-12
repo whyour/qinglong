@@ -16,7 +16,6 @@ import {
   Table,
   Tabs,
   Tag,
-  Spin,
   Empty,
 } from 'antd';
 import {
@@ -30,6 +29,7 @@ import {
 } from '@ant-design/icons';
 import { PageContainer } from '@ant-design/pro-components/layout';
 import { useOutletContext } from '@umijs/max';
+import PageLoading from '@/loading';
 import { Area, Gauge } from '@ant-design/plots';
 import intl from 'react-intl-universal';
 import type { TooltipRef } from 'antd';
@@ -450,8 +450,7 @@ const Dashboard = () => {
     showTotal: (total: number) => intl.get('总条数', { total }),
   };
 
-  if (loading)
-    return <Spin size="large" style={{ display: 'block', marginTop: 100 }} />;
+  if (loading) return <PageLoading />;
 
   const anomalyMetric = (
     source: AnomalySelection['source'],
@@ -763,6 +762,9 @@ const Dashboard = () => {
       ),
     });
   }
+
+  const memoryLabel =
+    system && `${intl.get('内存')}：${system.memUsagePercent}%`;
 
   const activeSource =
     sources.find((source) => source.key === selectedSource) ??
@@ -1230,6 +1232,7 @@ const Dashboard = () => {
               <Row gutter={[16, 16]} align="middle">
                 <Col span={12}>
                   <Gauge
+                    theme={isDark ? 'dark' : 'light'}
                     height={300}
                     data={{
                       target: Number(system.memUsagePercent),
@@ -1238,9 +1241,7 @@ const Dashboard = () => {
                     }}
                     style={{
                       textY: '70%',
-                      textContent: (target: number, total: number) => {
-                        return `${intl.get('内存')}：${target}%`;
-                      },
+                      textContent: () => memoryLabel,
                     }}
                   />
                 </Col>

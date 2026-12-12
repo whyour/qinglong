@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useSyncExternalStore } from 'react';
 
 export const useCtx = () => {
   // Match ProLayout's xs/sm breakpoint, including narrow desktop windows.
@@ -41,39 +41,30 @@ export const useCtx = () => {
   };
 };
 
-export const useTheme = () => {
-  const [theme, setTheme] = useState<'vs' | 'vs-dark'>();
+const themeChangeEvent = 'qinglong-theme-change';
 
-  const reloadTheme = () => {
-    const media = window.matchMedia('(prefers-color-scheme: dark)');
-    const storageTheme = localStorage.getItem('qinglong_dark_theme');
-    const isDark =
-      (media.matches && storageTheme !== 'light') || storageTheme === 'dark';
-    setTheme(isDark ? 'vs-dark' : 'vs');
+function currentTheme() {
+  const preference = localStorage.getItem('qinglong_dark_theme');
+  const dark =
+    preference === 'dark' ||
+    (preference !== 'light' &&
+      window.matchMedia('(prefers-color-scheme: dark)').matches);
+  return dark ? 'vs-dark' : 'vs';
+}
+
+function subscribeTheme(update: () => void) {
+  const media = window.matchMedia('(prefers-color-scheme: dark)');
+  media.addListener(update);
+  window.addEventListener(themeChangeEvent, update);
+  window.addEventListener('storage', update);
+  return () => {
+    media.removeListener(update);
+    window.removeEventListener(themeChangeEvent, update);
+    window.removeEventListener('storage', update);
   };
+}
 
-  useEffect(() => {
-    const media = window.matchMedia('(prefers-color-scheme: dark)');
-    const storageTheme = localStorage.getItem('qinglong_dark_theme');
-    const isDark =
-      (media.matches && storageTheme !== 'light') || storageTheme === 'dark';
-    setTheme(isDark ? 'vs-dark' : 'vs');
-
-    const cb = (e: any) => {
-      if (storageTheme === 'auto' || !storageTheme) {
-        if (e.matches) {
-          setTheme('vs-dark');
-        } else {
-          setTheme('vs');
-        }
-      }
-    };
-    if (typeof media.addEventListener === 'function') {
-      media.addEventListener('change', cb);
-    } else if (typeof media.addListener === 'function') {
-      media.addListener(cb);
-    }
-  }, []);
-
-  return { theme, reloadTheme };
-};
+export const useTheme = () => ({
+  theme: useSyncExternalStore(subscribeTheme, currentTheme),
+  reloadTheme: () => window.dispatchEvent(new Event(themeChangeEvent)),
+});

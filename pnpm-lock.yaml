@@ -273,9 +273,6 @@ devDependencies:
   '@umijs/max':
     specifier: ^4.7.34
     version: 4.7.34(@types/node@17.0.45)(@types/react-dom@18.3.1)(@types/react@18.3.12)(prettier@2.8.8)(react-dom@18.3.1)(react@18.3.1)(sass@1.54.0)(sockjs-client@1.6.1)(styled-jsx@5.1.7)(typescript@5.2.2)
-  '@umijs/ssr-darkreader':
-    specifier: ^4.9.45
-    version: 4.9.45
   ahooks:
     specifier: ^3.7.8
     version: 3.8.1(react@18.3.1)
@@ -6755,10 +6752,6 @@ packages:
       react-router-dom: 6.3.0(react-dom@18.3.1)(react@18.3.1)
     transitivePeerDependencies:
       - supports-color
-    dev: true
-
-  /@umijs/ssr-darkreader@4.9.45:
-    resolution: {integrity: sha512-XlcwzSYQ/SRZpHdwIyMDS4FOGX5kP4U/2g2mykyn/iPQTK4xTiQAyBu6UnnDnn7d5P8s7Atzh1C7H0ETNOypJg==}
     dev: true
 
   /@umijs/test@4.7.34:
