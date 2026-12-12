@@ -3,6 +3,7 @@ import winston from 'winston';
 import { createRandomString } from '../config/util';
 import config from '../config';
 import {
+  PanelLoginThrottle,
   issuePanelToken,
   panelCredentialSocket,
   selectPanelRevocations,
@@ -35,11 +36,10 @@ import { isDefaultAuthInfo } from '../shared/auth';
 import { hashPassword, isPasswordHash } from '../shared/password';
 import { verifyPanelPassword } from '../middlewares/rustPanelPassword';
 import { serializeAuthMutation } from '../shared/authMutation';
-import { LoginThrottle } from '../shared/loginThrottle';
 
 @Service()
 export default class UserService {
-  private loginThrottle = new LoginThrottle();
+  private loginThrottle = new PanelLoginThrottle();
   @Inject((type) => NotificationService)
   private notificationService!: NotificationService;
 
@@ -119,7 +119,7 @@ export default class UserService {
       return { code: 403, message: t('该 IP 已被列入黑名单') };
     }
 
-    const waitTime = this.loginThrottle.retryAfter(ip, timestamp);
+    const waitTime = await this.loginThrottle.retryAfter(ip, timestamp);
     if (waitTime > 0) {
       await recordDeniedStep();
       return {
@@ -152,7 +152,7 @@ export default class UserService {
         config.jwt.expiresIn || expiration,
       );
 
-      this.loginThrottle.reset(ip);
+      await this.loginThrottle.reset(ip);
       const tokenInfo: TokenInfo = {
         value: token,
         timestamp,
@@ -220,7 +220,7 @@ export default class UserService {
         },
       };
     } else {
-      const failures = this.loginThrottle.fail(ip, timestamp);
+      const failures = await this.loginThrottle.fail(ip, timestamp);
       await this.updateAuthInfo(content, {
         ...stepPatch,
         retries: failures,
@@ -256,7 +256,7 @@ export default class UserService {
       });
       this.getLoginLog();
       if (failures > 3) {
-        const waitTime = this.loginThrottle.retryAfter(ip, timestamp);
+        const waitTime = await this.loginThrottle.retryAfter(ip, timestamp);
         return {
           code: 410,
           message: tf('失败次数过多，请%s秒后重试', waitTime),
@@ -447,7 +447,7 @@ export default class UserService {
     const { isTwoFactorChecking, twoFactorSecret } = authInfo;
     const now = Date.now();
     const source = getClientIp(req);
-    if (this.loginThrottle.retryAfter(source, now) > 0) {
+    if ((await this.loginThrottle.retryAfter(source, now)) > 0) {
       return { code: 410, message: t('失败次数过多，请稍后重试') };
     }
     if (
@@ -484,7 +484,7 @@ export default class UserService {
           .join(' ');
       }
       await this.updateAuthInfo(authInfo, {
-        retries: this.loginThrottle.fail(source, now),
+        retries: await this.loginThrottle.fail(source, now),
         lastlogon: now,
         lastip: ip,
         lastaddr: address,
@@ -670,9 +670,12 @@ export default class UserService {
         twoFactorExpiresAt: 0,
       });
     }
+    const clearThrottle =
+      retries === 0 || password !== undefined || username !== undefined;
+    const remoteThrottle = clearThrottle && panelCredentialSocket();
+    // A broken IPC link must not report a failed reset after committing new credentials.
+    if (remoteThrottle) await this.loginThrottle.clear();
     await this.updateAuthInfo(authInfo, payload);
-    if (retries === 0 || password !== undefined || username !== undefined) {
-      this.loginThrottle.clear();
-    }
+    if (clearThrottle && !remoteThrottle) await this.loginThrottle.clear();
   }
 }

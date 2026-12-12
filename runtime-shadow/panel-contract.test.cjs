@@ -515,6 +515,18 @@ test(
         await compare(who, issued, 401);
       },
     );
+    await require('./login-policy-contract.cjs')(t, {
+      addresses,
+      request,
+      save,
+      sign,
+      now,
+      nativeResponses,
+      socket,
+      user,
+      reference,
+      setLang,
+    });
     await require('./native-account-contract.cjs')(t, {
       addresses,
       request,

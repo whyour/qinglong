@@ -1,3 +1,4 @@
+import { LoginThrottle } from '../shared/loginThrottle';
 import http from 'node:http';
 import { createHash } from 'node:crypto';
 import jwt from 'jsonwebtoken';
@@ -169,4 +170,57 @@ export async function selectPanelRevocations(
   )
     throw unavailable();
   return { clearLegacy: selection.clearLegacy, remove };
+}
+
+type ThrottleRequest =
+  | { op: 'retryAfter' | 'fail'; source: string; now: number }
+  | { op: 'reset'; source: string }
+  | { op: 'clear' };
+
+// The Node and Rust panel modes each have one owner of the source history.
+// An unavailable Rust owner must never grant a fresh local retry budget.
+export class PanelLoginThrottle {
+  private local = new LoginThrottle();
+
+  private async apply(request: ThrottleRequest): Promise<number> {
+    const socket = panelCredentialSocket();
+    if (!socket) {
+      switch (request.op) {
+        case 'retryAfter':
+          return this.local.retryAfter(request.source, request.now);
+        case 'fail':
+          return this.local.fail(request.source, request.now);
+        case 'reset':
+          this.local.reset(request.source);
+          return 0;
+        case 'clear':
+          this.local.clear();
+          return 0;
+      }
+    }
+    const response = await post(socket, '/panel/v1/login/throttle', request);
+    if (response.status !== 200 || !/^(0|[1-9]\d*)$/.test(response.body))
+      throw unavailable();
+    const value = Number(response.body);
+    if (
+      !Number.isSafeInteger(value) ||
+      (request.op === 'fail' && (value < 1 || value > 6)) ||
+      ((request.op === 'clear' || request.op === 'reset') && value !== 0)
+    )
+      throw unavailable();
+    return value;
+  }
+
+  retryAfter(source: string, now: number) {
+    return this.apply({ op: 'retryAfter', source, now });
+  }
+  fail(source: string, now: number) {
+    return this.apply({ op: 'fail', source, now });
+  }
+  reset(source: string) {
+    return this.apply({ op: 'reset', source });
+  }
+  clear() {
+    return this.apply({ op: 'clear' });
+  }
 }

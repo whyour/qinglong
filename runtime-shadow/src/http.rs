@@ -177,7 +177,11 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
                 return StatusCode::BAD_REQUEST.into_response();
             };
             *request.uri_mut() = uri;
-            if request.method() == Method::PUT && request.uri().path() == "/api/user" {
+            if (request.method() == Method::PUT
+                && matches!(request.uri().path(), "/api/user" | "/api/user/init"))
+                || (matches!(*request.method(), Method::PUT | Method::DELETE)
+                    && request.uri().path() == "/api/user/ip-blacklist")
+            {
                 request.extensions_mut().insert(english(&state).await);
             }
             if head {

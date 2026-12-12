@@ -1,5 +1,7 @@
 #[path = "account.rs"]
 mod account;
+#[path = "initialization.rs"]
+mod initialization;
 use super::{ApiResult, Database, PanelJson, open, record, views};
 use axum::{
     Extension, Router,
@@ -42,7 +44,7 @@ pub(super) fn router(db: Database, native: bool) -> Result<Router, Box<dyn Error
     };
     open(&store.path)?.prepare("SELECT value FROM keyv WHERE key=?1")?;
     let sessions = Sessions {
-        db: store,
+        db: store.clone(),
         key: Arc::new(DecodingKey::from_secret(secret.as_bytes())),
         validation: Arc::new(validation),
     };
@@ -55,7 +57,18 @@ pub(super) fn router(db: Database, native: bool) -> Result<Router, Box<dyn Error
         .route(&format!("{prefix}/crons/views"), get(views));
     if native {
         routes = routes
+            .route(
+                "/api/user/init",
+                put(account::initialize).route_layer(middleware::from_fn_with_state(
+                    initialization::Gate::new(store),
+                    initialization::gate,
+                )),
+            )
             .route("/api/user", put(account::rotate))
+            .route(
+                "/api/user/ip-blacklist",
+                put(account::change_blocklist).delete(account::change_blocklist),
+            )
             .route("/api/user/logout", post(account::logout))
             .route("/api/user/two-factor/init", get(account::enroll))
             .route("/api/user/two-factor/active", put(account::activate))
@@ -151,6 +164,34 @@ async fn authenticate(
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
+    if request.uri().path() == "/api/user/init" && request.method() == axum::http::Method::PUT {
+        // Public credential endpoints skip express-jwt. An explicitly supplied
+        // Bearer token still goes through the live-session check.
+        let supplied = header.strip_prefix("Bearer ").unwrap_or("");
+        if header != "Bearer" && supplied.is_empty() {
+            return next.run(request).await;
+        }
+        if header == "Bearer" {
+            return denied("invalid_token");
+        }
+        let token = supplied
+            .replacen("mobile-", "", 1)
+            .replacen("desktop-", "", 1);
+        if token.is_empty() {
+            return next.run(request).await;
+        }
+        let Ok(value) = format!("Bearer {token}").parse() else {
+            return denied("invalid_token");
+        };
+        request
+            .headers_mut()
+            .insert(axum::http::header::AUTHORIZATION, value);
+    }
+    let header = request
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     if header.is_empty() {
         return denied("credentials_required");
     }
@@ -194,7 +235,7 @@ async fn authenticate(
     if token.contains("mobile-") || token.contains("desktop-") {
         return denied("invalid_token");
     }
-    let device = platform(headers);
+    let device = platform(request.headers());
     let result = sessions
         .db
         .read(|conn| {
@@ -236,6 +277,11 @@ async fn authenticate(
             | "/api/user/two-factor/init"
             | "/api/user/two-factor/active"
     ) || (request.uri().path() == "/api/user" && request.method() == axum::http::Method::PUT)
+        || (request.uri().path() == "/api/user/ip-blacklist"
+            && matches!(
+                *request.method(),
+                axum::http::Method::PUT | axum::http::Method::DELETE
+            ))
     {
         let session = account::Verified {
             token: token.to_owned(),
@@ -245,22 +291,16 @@ async fn authenticate(
         request.extensions_mut().insert(session);
         return next.run(request).await;
     }
-    if request.uri().path().ends_with("/session") {
+    if request.uri().path().ends_with("/session") || request.uri().path() == "/api/user/init" {
         return next.run(request).await;
     }
     if request.uri().path().ends_with("/ip-blacklist") {
         let mut ips = Vec::new();
         if let Some(items) = auth["blockedIps"].as_array() {
             for item in items.iter().filter_map(Value::as_str) {
-                let lower = item.strip_prefix(':').unwrap_or(item).trim().to_lowercase();
-                let ip = lower
-                    .strip_prefix('[')
-                    .and_then(|s| s.strip_suffix(']'))
-                    .unwrap_or(&lower);
-                let ip = ip.split('%').next().unwrap_or("");
-                let ip = ip.strip_prefix("::ffff:").unwrap_or(ip);
-                if !ip.is_empty() && !ips.iter().any(|v| v == ip) {
-                    ips.push(ip.to_owned());
+                let ip = normalize_ip(item.strip_prefix(':').unwrap_or(item));
+                if !ip.is_empty() && !ips.contains(&ip) {
+                    ips.push(ip);
                 }
             }
         }
@@ -285,6 +325,16 @@ async fn authenticate(
 
 async fn profile(Extension(profile): Extension<Arc<Profile>>) -> PanelJson {
     PanelJson(json!({"code":200, "data":profile.0}))
+}
+
+fn normalize_ip(value: &str) -> String {
+    let lower = value.trim().to_lowercase();
+    let ip = lower
+        .strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .unwrap_or(&lower);
+    let ip = ip.split('%').next().unwrap_or("");
+    ip.strip_prefix("::ffff:").unwrap_or(ip).to_owned()
 }
 
 #[derive(Clone)]

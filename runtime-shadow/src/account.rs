@@ -28,6 +28,11 @@ pub(super) struct Verified {
 
 enum Change {
     Logout,
+    Blocklist {
+        ip: String,
+        add: bool,
+        english: bool,
+    },
     Enroll,
     Activate(String),
     Deactivate,
@@ -36,6 +41,30 @@ enum Change {
         password: String,
         english: bool,
     },
+}
+
+pub(super) async fn change_blocklist(
+    State(db): State<Database>,
+    Extension(session): Extension<Verified>,
+    Extension(english): Extension<bool>,
+    method: axum::http::Method,
+    Extension(input): Extension<Input>,
+) -> Response {
+    match input::ip_address(&input.0) {
+        Ok(ip) => {
+            mutate(
+                db,
+                session,
+                Change::Blocklist {
+                    ip,
+                    add: method == axum::http::Method::PUT,
+                    english,
+                },
+            )
+            .await
+        }
+        Err(response) => response,
+    }
 }
 
 pub(super) async fn logout(
@@ -70,13 +99,26 @@ pub(super) async fn activate(
     }
 }
 
+enum Operation {
+    Signed(Verified, Change),
+    Initialize {
+        username: String,
+        hash: String,
+        english: bool,
+    },
+}
+
 async fn mutate(db: Database, session: Verified, change: Change) -> Response {
+    write(db, Operation::Signed(session, change)).await
+}
+
+async fn write(db: Database, op: Operation) -> Response {
     let Ok(slot) = db.slots.clone().acquire_owned().await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     match tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        persist(&db.path, &session, change)
+        persist(&db.path, op)
     })
     .await
     {
@@ -116,7 +158,7 @@ fn sequelize_json(value: &mut Value) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn persist(path: &Path, session: &Verified, change: Change) -> rusqlite::Result<Option<Value>> {
+fn persist(path: &Path, op: Operation) -> rusqlite::Result<Option<Value>> {
     let mut db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -147,7 +189,12 @@ fn persist(path: &Path, session: &Verified, change: Change) -> rusqlite::Result<
         )
         .optional()?;
     let Some(raw) = raw else {
-        return Ok(None);
+        return Ok(match op {
+            Operation::Initialize { english, .. } => {
+                Some(super::initialization::unavailable(english))
+            }
+            Operation::Signed(..) => None,
+        });
     };
     let mut envelope: Value =
         serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
@@ -155,20 +202,94 @@ fn persist(path: &Path, session: &Verified, change: Change) -> rusqlite::Result<
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     let ms = now.as_millis() as u64;
-    if now.as_secs_f64().floor() >= session.expires
-        || envelope["expires"].as_f64().is_some_and(|t| t < ms as f64)
-        || !live(
-            &envelope["value"],
-            &session.token,
-            session.device,
-            now.as_secs_f64(),
-        )
-    {
-        return Ok(None);
-    }
+    let expired = envelope["expires"].as_f64().is_some_and(|t| t < ms as f64);
+    let (session, change) = match op {
+        Operation::Signed(session, change) => {
+            if expired
+                || now.as_secs_f64().floor() >= session.expires
+                || !live(
+                    &envelope["value"],
+                    &session.token,
+                    session.device,
+                    now.as_secs_f64(),
+                )
+            {
+                return Ok(None);
+            }
+            (Some(session), change)
+        }
+        Operation::Initialize {
+            username,
+            hash,
+            english,
+        } => {
+            if expired || !super::initialization::default_account(&envelope["value"]) {
+                return Ok(Some(super::initialization::unavailable(english)));
+            }
+            (
+                None,
+                Change::Rotate {
+                    username,
+                    password: hash,
+                    english,
+                },
+            )
+        }
+    };
     let auth = &mut envelope["value"];
     let result = match change {
+        Change::Blocklist { ip, add, english } => {
+            let mut entries = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let target = super::normalize_ip(&ip);
+            if let Some(items) = auth["blockedIps"].as_array() {
+                for value in items {
+                    // The store escapes leading colons in strings; falsy legacy items
+                    // normalize to the empty string. Reject unexpected objects before writing.
+                    let raw = match value.as_str() {
+                        Some(s) => s.strip_prefix(':').unwrap_or(s),
+                        None if value.is_null() || value == false || value.as_f64() == Some(0.) => {
+                            ""
+                        }
+                        None => return Err(rusqlite::Error::InvalidQuery),
+                    };
+                    let value = super::normalize_ip(raw);
+                    if !value.is_empty()
+                        && ((add && seen.insert(value.clone())) || (!add && value != target))
+                    {
+                        entries.push(value);
+                    }
+                }
+            } else if !auth["blockedIps"].is_null()
+                && auth["blockedIps"] != false
+                && auth["blockedIps"].as_str() != Some("")
+                && auth["blockedIps"].as_f64() != Some(0.)
+            {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            if add && seen.insert(target.clone()) {
+                entries.push(target);
+            }
+            auth["blockedIps"] = json!(
+                entries
+                    .iter()
+                    .map(|s| if s.starts_with(':') {
+                        format!(":{s}")
+                    } else {
+                        s.clone()
+                    })
+                    .collect::<Vec<_>>()
+            );
+            let msg = match (add, english) {
+                (true, true) => "IP address added to the blacklist",
+                (true, false) => "已加入 IP 黑名单",
+                (false, true) => "IP address removed from the blacklist",
+                (false, false) => "已移出 IP 黑名单",
+            };
+            json!({"code":200,"data":entries,"message":msg})
+        }
         Change::Logout => {
+            let session = session.as_ref().ok_or(rusqlite::Error::InvalidQuery)?;
             let devices = auth["tokens"]
                 .as_object_mut()
                 .ok_or(rusqlite::Error::InvalidQuery)?;
@@ -329,6 +450,28 @@ pub(super) async fn rotate(
         )
         .into_response();
     }
+    update_credentials(db, Some(session), username, password, english).await
+}
+
+pub(super) async fn initialize(
+    State(db): State<Database>,
+    Extension(english): Extension<bool>,
+    Extension(input): Extension<Input>,
+) -> Response {
+    let (username, password) = match credentials(&input.0) {
+        Ok(pair) => pair,
+        Err(response) => return response,
+    };
+    update_credentials(db, None, username, password, english).await
+}
+
+async fn update_credentials(
+    db: Database,
+    session: Option<Verified>,
+    username: String,
+    password: String,
+    english: bool,
+) -> Response {
     if password == "admin" {
         return PanelJson(json!({"code":400,"message":if english {"Password cannot be admin"} else {"密码不能设置为admin"}})).into_response();
     }
@@ -359,14 +502,20 @@ pub(super) async fn rotate(
     let Ok(Some(password)) = hash else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    mutate(
-        db,
-        session,
-        Change::Rotate {
+    let op = match session {
+        Some(session) => Operation::Signed(
+            session,
+            Change::Rotate {
+                username,
+                password,
+                english,
+            },
+        ),
+        None => Operation::Initialize {
             username,
-            password,
+            hash: password,
             english,
         },
-    )
-    .await
+    };
+    write(db, op).await
 }

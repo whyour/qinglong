@@ -10,6 +10,40 @@ pub(super) fn credentials(body: &Value) -> Result<(String, String), Response> {
     Ok((username, password))
 }
 
+pub(super) fn ip_address(body: &Value) -> Result<String, Response> {
+    let [ip] = required_fields(body, ["ip"], None)?;
+    Ok(ip)
+}
+
+// Joi accepts three decimal digits per IPv4 octet, including leading zeroes.
+// Normalize only for the syntax check; Node stores the caller's textual address.
+fn valid_ip(ip: &str) -> bool {
+    if ip.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    let (prefix, dotted) = ip
+        .rsplit_once(':')
+        .map_or(("", ip), |(p, tail)| (&ip[..p.len() + 1], tail));
+    if dotted.len() > 15 || ip.len() > 45 {
+        return false;
+    }
+    let mut octets = Vec::new();
+    for part in dotted.split('.') {
+        if part.is_empty() || part.len() > 3 || !part.bytes().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        let Ok(n) = part.parse::<u8>() else {
+            return false;
+        };
+        octets.push(n.to_string());
+    }
+    octets.len() == 4
+        && (prefix.is_empty()
+            || format!("{}{}", prefix, octets.join("."))
+                .parse::<std::net::Ipv6Addr>()
+                .is_ok())
+}
+
 pub(super) fn activation_code(body: &Value) -> Result<String, Response> {
     let [code] = required_fields(body, ["code"], None)?;
     Ok(code)
@@ -57,6 +91,14 @@ fn required_fields<const N: usize>(
                 format!("{prefix} length must be less than or equal to 1024 characters long"),
             ));
         }
+        if key == "ip" && !valid_ip(s) {
+            return Err(error(
+                key,
+                format!(
+                    "{prefix} must be a valid ip address of one of the following versions [ipv4, ipv6] with a forbidden CIDR"
+                ),
+            ));
+        }
         Ok(s.to_owned())
     };
     let mut values = std::array::from_fn(|_| String::new());
@@ -90,14 +132,18 @@ pub(crate) async fn validate_body(
         body::{Body, to_bytes},
         http::{Method, header},
     };
-    let write = matches!(
-        (request.method(), request.uri().path()),
-        (&Method::POST, "/api/user/logout")
-            | (
-                &Method::PUT,
-                "/api/user/two-factor/deactivate" | "/api/user/two-factor/active" | "/api/user"
-            )
-    );
+    let setup = request.method() == Method::PUT && request.uri().path() == "/api/user/init";
+    let limit = if setup { 16 * 1024 } else { BODY_LIMIT };
+    let write = setup
+        || matches!(
+            (request.method(), request.uri().path()),
+            (&Method::POST, "/api/user/logout")
+                | (&Method::PUT | &Method::DELETE, "/api/user/ip-blacklist")
+                | (
+                    &Method::PUT,
+                    "/api/user/two-factor/deactivate" | "/api/user/two-factor/active" | "/api/user"
+                )
+        );
     if !write {
         return next.run(request).await;
     }
@@ -136,14 +182,14 @@ pub(crate) async fn validate_body(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let (mut parts, body) = request.into_parts();
-    let Ok(raw) = to_bytes(body, BODY_LIMIT).await else {
+    let Ok(raw) = to_bytes(body, limit).await else {
         return parse_error(StatusCode::PAYLOAD_TOO_LARGE, "request entity too large");
     };
     // Decompression and JSON parsing may process 50 MiB. Keep them off the
     // single-threaded HTTP loop and admit one such allocation at a time.
     let parsed = tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        parse_body(&raw, &encoding, &charset, json_body)
+        parse_body(&raw, &encoding, &charset, json_body, limit, !setup)
     })
     .await;
     let value = match parsed {
@@ -163,6 +209,8 @@ fn parse_body(
     encoding: &str,
     charset: &str,
     json_body: bool,
+    limit: usize,
+    extended: bool,
 ) -> Result<Value, Response> {
     use std::io::Read;
     let mut decoded = Vec::new();
@@ -174,17 +222,14 @@ fn parse_body(
             } else {
                 Box::new(flate2::read::ZlibDecoder::new(raw))
             };
-            match reader
-                .take((BODY_LIMIT + 1) as u64)
-                .read_to_end(&mut decoded)
-            {
+            match reader.take((limit + 1) as u64).read_to_end(&mut decoded) {
                 Err(_) => {
                     return Err(parse_error(
                         StatusCode::BAD_REQUEST,
                         "incorrect header check",
                     ));
                 }
-                Ok(n) if n > BODY_LIMIT => {
+                Ok(n) if n > limit => {
                     return Err(parse_error(
                         StatusCode::PAYLOAD_TOO_LARGE,
                         "request entity too large",
@@ -237,7 +282,7 @@ fn parse_body(
             if k == "__proto__" {
                 continue;
             }
-            let nested = k.find('[').filter(|_| k.ends_with(']'));
+            let nested = k.find('[').filter(|_| extended && k.ends_with(']'));
             let name = nested.map_or(k.as_ref(), |p| &k[..p]);
             if fields.contains_key(name) || nested.is_some() {
                 fields.insert(name.to_owned(), json!([]));

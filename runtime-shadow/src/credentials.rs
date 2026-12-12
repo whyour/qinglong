@@ -1,3 +1,5 @@
+#[path = "throttle.rs"]
+mod throttle;
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, State},
@@ -104,6 +106,7 @@ pub(super) fn router() -> Result<Router, Box<dyn Error>> {
         .route("/panel/v1/session/issue", post(issue))
         .route("/panel/v1/session/revoke", post(revoke))
         .route("/panel/v1/totp/check", post(verify))
-        .layer(DefaultBodyLimit::max(32 * 1024))
-        .with_state(key))
+        .with_state(key)
+        .merge(throttle::router())
+        .layer(DefaultBodyLimit::max(32 * 1024)))
 }
