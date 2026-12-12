@@ -10,7 +10,7 @@ const TTL_MS: i64 = 15 * 60 * 1000;
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
-enum Operation {
+pub(crate) enum Operation {
     RetryAfter { source: String, now: i64 },
     Fail { source: String, now: i64 },
     Reset { source: String },
@@ -24,7 +24,7 @@ struct Entry {
 }
 
 #[derive(Default)]
-struct LoginThrottle {
+pub(crate) struct LoginThrottle {
     sources: HashMap<String, Entry>,
     // Age is insertion order, including reinsertion of a source on failure.
     // Equal timestamps and backwards clock adjustments must not change eviction.
@@ -50,7 +50,7 @@ impl LoginThrottle {
         self.sources.get(source)
     }
 
-    fn apply(&mut self, op: Operation) -> i64 {
+    pub(crate) fn apply(&mut self, op: Operation) -> i64 {
         match op {
             Operation::RetryAfter { source, now } => {
                 let Some(entry) = self.entry(&source, now) else {

@@ -99,10 +99,7 @@ module.exports = async (
           results.push({ denial, response, state });
         }
         assert.deepEqual(results[1], results[0]);
-        nativeResponses.set(
-          method + ' ' + route,
-          new Set([results[1].denial.status, results[1].response.status]),
-        );
+        nativeResponses.confirm(method + ' ' + route, results[1].response);
       },
     );
   }
@@ -137,7 +134,9 @@ module.exports = async (
         assert.ok(
           reference.status === 400 || JSON.parse(reference.body).code === 400,
         );
-        assert.deepEqual(await send(addresses.native, body), reference);
+        const native = await send(addresses.native, body);
+        assert.deepEqual(native, reference);
+        nativeResponses.record('PUT ' + route, native);
         assert.equal((await shareStore.getAuthInfo()).token, desktop);
       }
       const result = [];
@@ -197,7 +196,7 @@ module.exports = async (
         JSON.stringify(payload),
       );
       assert.equal(JSON.parse(login.body).code, 420); // existing 2FA is preserved
-      nativeResponses.set('PUT ' + route, new Set([200, 400]));
+      nativeResponses.confirm('PUT ' + route, result[1].response);
     },
   );
   await t.test(

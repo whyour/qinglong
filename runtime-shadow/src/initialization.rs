@@ -116,6 +116,11 @@ impl Windows {
             *count = count.saturating_add(1);
             return Some((*count, *until));
         }
+        // At capacity keep existing rate limits intact. New sources must wait
+        // for an expiry instead of evicting active counters or growing forever.
+        if self.entries.len() >= 10_000 || source.len() > 128 {
+            return None;
+        }
         let until = now + 900_000;
         self.expiry.push_back((source.clone(), until));
         self.entries.insert(source, (1, until));
@@ -147,41 +152,56 @@ pub(super) fn default_account(auth: &Value) -> bool {
     auth["username"] == "admin" && auth["password"] == "admin"
 }
 
+#[derive(Clone)]
+pub(super) struct ClientIp(pub(super) String);
+pub(crate) fn is_credential_request(request: &Request) -> bool {
+    use axum::http::Method;
+    matches!(
+        (request.method(), request.uri().path()),
+        (
+            &Method::PUT,
+            "/api/user/init" | "/api/user/two-factor/login"
+        ) | (&Method::POST, "/api/user/login")
+    )
+}
+
 pub(super) async fn gate(
     State(state): State<Gate>,
     Extension(en): Extension<bool>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    let eligible = state
-        .store
-        .read(move |db| {
-            let raw: Option<String> = db
-                .query_row(
-                    "SELECT value FROM keyv WHERE key='keyv:authInfo'",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let Some(raw) = raw else {
-                return Ok(json!(false));
-            };
-            let record: Value =
-                serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
-            Ok(json!(
-                !record["expires"].as_f64().is_some_and(|n| n < now as f64)
-                    && default_account(&record["value"])
-            ))
-        })
-        .await;
-    match eligible {
-        Ok(PanelJson(v)) if v == true => {}
-        Ok(_) => return PanelJson(unavailable(en)).into_response(),
-        Err(s) => return s.into_response(),
+    if request.uri().path() == "/api/user/init" {
+        let eligible = state
+            .store
+            .read(move |db| {
+                let raw: Option<String> = db
+                    .query_row(
+                        "SELECT value FROM keyv WHERE key='keyv:authInfo'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let Some(raw) = raw else {
+                    return Ok(json!(false));
+                };
+                let record: Value =
+                    serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+                Ok(json!(
+                    !record["expires"].as_f64().is_some_and(|n| n < now as f64)
+                        && default_account(&record["value"])
+                ))
+            })
+            .await;
+        match eligible {
+            Ok(PanelJson(v)) if v == true => {}
+            Ok(_) => return PanelJson(unavailable(en)).into_response(),
+            Err(s) => return s.into_response(),
+        }
     }
     let Some(trust) = state.trust.as_ref() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -210,6 +230,14 @@ pub(super) async fn gate(
         }
         source = ip.to_owned();
     }
+    let limit = if request.uri().path() == "/api/user/login" {
+        100u32
+    } else {
+        20u32
+    };
+    request
+        .extensions_mut()
+        .insert(ClientIp(super::normalize_ip(&source)));
     let Some((count, until)) = state
         .windows
         .lock()
@@ -218,7 +246,7 @@ pub(super) async fn gate(
     else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let mut response = if count > 20 {
+    let mut response = if count > limit {
         (
             StatusCode::TOO_MANY_REQUESTS,
             [("content-type", "text/html; charset=utf-8")],
@@ -231,21 +259,34 @@ pub(super) async fn gate(
     let h = response.headers_mut();
     h.insert(
         HeaderName::from_static("x-ratelimit-limit"),
-        HeaderValue::from_static("20"),
+        HeaderValue::from(limit),
     );
     h.insert(
         HeaderName::from_static("x-ratelimit-remaining"),
-        HeaderValue::from(20u32.saturating_sub(count)),
+        HeaderValue::from(limit.saturating_sub(count)),
     );
     h.insert(
         HeaderName::from_static("x-ratelimit-reset"),
         HeaderValue::from(until.div_ceil(1000)),
     );
-    if count > 20 {
+    if count > limit {
         h.insert(
             HeaderName::from_static("retry-after"),
             HeaderValue::from(until.saturating_sub(now).div_ceil(1000)),
         );
     }
     response
+}
+
+#[test]
+fn rate_window_has_bounded_memory_and_keeps_active_counters() {
+    let mut windows = Windows::default();
+    for i in 0..10_000 {
+        assert_eq!(windows.hit(i.to_string(), 0), Some((1, 900_000)));
+    }
+    assert_eq!(windows.hit("next".into(), 1), None);
+    assert_eq!(windows.hit("0".into(), 10), Some((2, 900_000)));
+    assert_eq!(windows.hit("next".into(), 900_000), Some((1, 1_800_000)));
+    assert_eq!(windows.entries.len(), 1);
+    assert_eq!(windows.hit("x".repeat(129), 900_001), None);
 }

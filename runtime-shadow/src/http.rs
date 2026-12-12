@@ -143,8 +143,12 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
                 "/api/apps/"
                     | "/api/user/"
                     | "/api/crons/views/"
+                    | "/open/crons/views/"
+                    | "/open/system/notify-log/"
                     | "/api/user/ip-blacklist/"
                     | "/api/user/notification/"
+                    | "/api/user/login-log/"
+                    | "/api/system/notify-log/"
                     | "/api/user/logout/"
                     | "/api/user/two-factor/init/"
                     | "/api/user/two-factor/active/"
@@ -177,8 +181,8 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
                 return StatusCode::BAD_REQUEST.into_response();
             };
             *request.uri_mut() = uri;
-            if (request.method() == Method::PUT
-                && matches!(request.uri().path(), "/api/user" | "/api/user/init"))
+            if panel::initialization::is_credential_request(&request)
+                || (request.method() == Method::PUT && request.uri().path() == "/api/user")
                 || (matches!(*request.method(), Method::PUT | Method::DELETE)
                     && request.uri().path() == "/api/user/ip-blacklist")
             {

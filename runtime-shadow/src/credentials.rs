@@ -1,5 +1,5 @@
 #[path = "throttle.rs"]
-mod throttle;
+pub(crate) mod throttle;
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, State},

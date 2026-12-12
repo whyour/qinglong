@@ -28,7 +28,7 @@ module.exports = async (
   const call = (port, path, method, body, headers = {}) =>
     request(port, path, method, { ...json, ...headers }, JSON.stringify(body));
   const remember = (method, path, res) =>
-    nativeResponses.set(method + ' ' + path, new Set([res.status]));
+    nativeResponses.confirm(method + ' ' + path, res);
   const recovery = async () =>
     (await SystemModel.findOne({ where: { type: 'authConfig' } })).info;
 

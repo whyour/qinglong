@@ -1,3 +1,9 @@
+#[path = "audit.rs"]
+mod audit;
+#[path = "login.rs"]
+mod login;
+pub(super) use audit::{login_history, notification_history};
+pub(super) use login::{LoginState, login};
 // Only mounted on the independent HTTP listener. The hybrid process continues
 // to serialize its own mutations in UserService.
 #[path = "account_input.rs"]
@@ -18,6 +24,10 @@ use std::{
     path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+// Share a single scrypt slot across initialization, password changes and
+// both login paths. Waiters must not reserve a connection or a writer lock.
+static PASSWORD_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 #[derive(Clone)]
 pub(super) struct Verified {
@@ -158,8 +168,8 @@ fn sequelize_json(value: &mut Value) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn persist(path: &Path, op: Operation) -> rusqlite::Result<Option<Value>> {
-    let mut db = Connection::open_with_flags(
+fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
+    let db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
@@ -172,6 +182,10 @@ fn persist(path: &Path, op: Operation) -> rusqlite::Result<Option<Value>> {
             .ok_or(rusqlite::Error::InvalidPath(store.clone()))?],
     )?;
     db.execute_batch("PRAGMA main.synchronous=EXTRA; PRAGMA cache.synchronous=EXTRA;")?;
+    Ok(db)
+}
+
+fn begin(db: &mut Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
     // SQLite's super-journal commits both disk files together, including after a
     // process crash. Never silently perform a cross-file write in WAL mode.
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -181,6 +195,12 @@ fn persist(path: &Path, op: Operation) -> rusqlite::Result<Option<Value>> {
             return Err(rusqlite::Error::InvalidQuery);
         }
     }
+    Ok(tx)
+}
+
+fn persist(path: &Path, op: Operation) -> rusqlite::Result<Option<Value>> {
+    let mut db = open_writer(path)?;
+    let tx = begin(&mut db)?;
     let raw: Option<String> = tx
         .query_row(
             "SELECT value FROM cache.keyv WHERE key='keyv:authInfo'",
@@ -294,15 +314,7 @@ fn persist(path: &Path, op: Operation) -> rusqlite::Result<Option<Value>> {
                 .as_object_mut()
                 .ok_or(rusqlite::Error::InvalidQuery)?;
             for (device, sessions) in devices {
-                if let Some(value) = sessions.as_str() {
-                    *sessions = if value.is_empty() {
-                        json!([])
-                    } else {
-                        json!([{"value":value, "timestamp":ms, "ip":"", "address":"", "platform":device}])
-                    };
-                } else if sessions.is_null() || *sessions == false || *sessions == 0 {
-                    *sessions = json!([]);
-                }
+                normalize_device(device, sessions, ms);
                 if device == session.device {
                     let entries = sessions
                         .as_array_mut()
@@ -385,11 +397,17 @@ fn persist(path: &Path, op: Operation) -> rusqlite::Result<Option<Value>> {
             json!({"code":200, "data":true})
         }
     };
-    let mut info = auth.clone();
+    save_account(&tx, &mut envelope)?;
+    tx.commit()?;
+    Ok(Some(result))
+}
+
+fn save_account(tx: &Connection, envelope: &mut Value) -> rusqlite::Result<()> {
+    let mut info = envelope["value"].clone();
     sequelize_json(&mut info)?;
     envelope["expires"] = Value::Null;
     tx.execute(
-        "UPDATE cache.keyv SET value=?1 WHERE key='keyv:authInfo'",
+        "INSERT INTO cache.keyv(key,value) VALUES('keyv:authInfo',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         [envelope.to_string()],
     )?;
     let time = "strftime('%Y-%m-%d %H:%M:%f +00:00','now')";
@@ -404,8 +422,7 @@ fn persist(path: &Path, op: Operation) -> rusqlite::Result<Option<Value>> {
         Some(id) => tx.execute(&format!("UPDATE main.Auths SET info=?1,updatedAt={time} WHERE id=?2"), params![info.to_string(), id])?,
         None => tx.execute(&format!("INSERT INTO main.Auths(type,info,createdAt,updatedAt) VALUES('authConfig',?1,{time},{time})"), [info.to_string()])?,
     };
-    tx.commit()?;
-    Ok(Some(result))
+    Ok(())
 }
 
 // otplib's SHA-1 preset pads a short *hex string* by repeating its decoded
@@ -477,26 +494,12 @@ async fn update_credentials(
     }
     // Perform the expensive KDF off the HTTP loop, outside the SQLite writer
     // transaction. Recheck the caller's live session after the writer lock.
-    let Ok(slot) = db.slots.clone().acquire_owned().await else {
+    let Ok(slot) = PASSWORD_SLOT.acquire().await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let hash = tokio::task::spawn_blocking(move || {
-        use ring::rand::{SecureRandom, SystemRandom};
-        use scrypt::{Params, scrypt};
         let _slot = slot;
-        let mut salt = [0u8; 16];
-        SystemRandom::new().fill(&mut salt).ok()?;
-        let hex = |buf: &[u8]| buf.iter().map(|n| format!("{n:02x}")).collect::<String>();
-        let salt = hex(&salt);
-        let mut key = [0u8; 64];
-        scrypt(
-            password.as_bytes(),
-            salt.as_bytes(),
-            &Params::new(14, 8, 1, 64).ok()?,
-            &mut key,
-        )
-        .ok()?;
-        Some(format!("scrypt${salt}${}", hex(&key)))
+        hash_password(&password)
     })
     .await;
     let Ok(Some(password)) = hash else {
@@ -518,4 +521,34 @@ async fn update_credentials(
         },
     };
     write(db, op).await
+}
+
+fn normalize_device(device: &str, sessions: &mut Value, ms: u64) {
+    if let Some(value) = sessions.as_str() {
+        *sessions = if value.is_empty() {
+            json!([])
+        } else {
+            json!([{"value":value, "timestamp":ms, "ip":"", "address":"", "platform":device}])
+        };
+    } else if sessions.is_null() || *sessions == false || *sessions == 0 {
+        *sessions = json!([]);
+    }
+}
+
+fn hash_password(password: &str) -> Option<String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    use scrypt::{Params, scrypt};
+    let mut salt = [0u8; 16];
+    SystemRandom::new().fill(&mut salt).ok()?;
+    let hex = |buf: &[u8]| buf.iter().map(|n| format!("{n:02x}")).collect::<String>();
+    let salt = hex(&salt);
+    let mut key = [0u8; 64];
+    scrypt(
+        password.as_bytes(),
+        salt.as_bytes(),
+        &Params::new(14, 8, 1, 64).ok()?,
+        &mut key,
+    )
+    .ok()?;
+    Some(format!("scrypt${salt}${}", hex(&key)))
 }

@@ -32,11 +32,17 @@ TS_NODE_PROJECT=back/tsconfig.json node -r ts-node/register/transpile-only --tes
 
 公开的 `PUT /api/user/init` 只允许默认账户完成首次设置。请求体上限为 16 KiB，按客户端来源执行每 15 分钟 20 次的限制，数据库写锁内再次检查账户状态。并发初始化只有一个请求能设置密码。来源解析支持 `QL_TRUST_PROXY` 的布尔值、跳数、loopback、linklocal、uniquelocal、标准 IP 地址和 CIDR。无法识别的代理配置在首次设置时返回 503。
 
-原生 `PUT/DELETE /api/user/ip-blacklist` 可增删黑名单。成功响应后可切回 develop；Node 登录读取相同的封禁记录。公开密码登录和双因素登录的 HTTP 请求仍由 Node 接收，Rust 在混合模式中承担上述鉴权步骤。
+原生 `PUT/DELETE /api/user/ip-blacklist` 可增删黑名单。成功响应后可切回 develop，Node 登录读取相同的封禁记录。
+
+独立 HTTP 支持 `POST /api/user/login` 和 `PUT /api/user/two-factor/login`。两个入口分别限制每个来源 15 分钟内 100 次和 20 次请求，共享失败退避。每个入口最多记录一万个活跃来源，容量满时新来源返回 503。窗口和退避均为进程内状态。初始化、改密和登录共用一个密码计算名额。验证后在写锁内重新获取凭据、黑名单和挑战，使用同一事务写入会话、动态码使用记录、恢复副本和登录日志。默认会话期限为普通登录 20 天、双因素登录 60 天，可用 `JWT_EXPIRES_IN` 覆盖。
+
+地址查询使用项目 ip2region 的两个离线数据文件。默认目录为 `$QL_DIR/node_modules/ip2region/data`，部署在其他位置时设置 `QL_IP_REGION_DIR`。读取失败会产生空地址。未配置通知渠道时保留原版发送失败的审计记录。已配置渠道时原生登录返回 503，须留在 Node 入口。登录日志和通知日志分别保留最近 100 条和 200 条。
+
+`GET/HEAD /open/crons/views` 接受 crons 和 crons:read 权限。`GET/HEAD /open/system/notify-log` 的应用访问仅限内置 system 应用且须有 system 权限。每次请求检查 Keyv 内实际令牌、有效期和权限。其余开放路径仍在 Node。
 
 ## 逐接口验收
 
-将 `QL_PANEL_BASELINE_ROOT` 指向已按基线锁文件安装依赖的独立 develop 检出。以下命令启动独立 Node 基线进程、混合面板和回环 Rust 服务。所有断言通过后，会为基线的每条业务路由记录混合模式的匿名拒绝结果和原生 Rust 实测过的响应状态码。
+将 `QL_PANEL_BASELINE_ROOT` 指向已按基线锁文件安装依赖的独立 develop 检出。以下命令启动独立 Node 基线进程、混合面板和回环 Rust 服务。所有断言通过后，会为基线的每条业务路由记录混合与原生的匿名拒绝结果、原生响应状态码和通过断言的业务成功样本。原生验收要求 HTTP 200、业务码 200、结果非 false，且受保护路径必须与基线的未登录响应一致。账户写入另行核对 SQLite 副本和会话效果。
 
 ```sh
 node runtime-shadow/migration-gate.cjs /tmp/panel-routes.json --require-native

@@ -54,13 +54,17 @@ try {
     new Set(routes.map((r) => r.method + ' ' + r.path)).size !== routes.length
   )
     throw new Error('Invalid baseline inventory');
-  const nativeSuccess = routes.filter((r) =>
-    r.nativeStatuses.some((n) => n >= 200 && n < 300),
+  const nativeSuccess = routes.filter(
+    (r) =>
+      r.nativeBusinessSuccess === true &&
+      r.nativeStatuses.includes(200) &&
+      (!r.hybridDenialMatched || r.nativeDenialMatched === true),
   ).length;
   const summary = {
     registered: routes.length,
     nativeSuccess,
     pendingNativeSuccess: routes.length - nativeSuccess,
+    nativeDenials: routes.filter((r) => r.nativeDenialMatched).length,
     hybridDenials: routes.filter((r) => r.hybridDenialMatched).length,
   };
   fs.writeFileSync(output, JSON.stringify({ summary, routes }, null, 2) + '\n');

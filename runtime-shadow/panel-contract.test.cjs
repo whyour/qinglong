@@ -61,6 +61,11 @@ test(
       QlBaseUrl: '/panel',
     });
     delete process.env.QL_EXPERIMENTAL_RUST_HTTP_SOCKET;
+    delete process.env.JWT_EXPIRES_IN;
+    process.env.QL_IP_REGION_DIR ||= path.resolve(
+      path.dirname(require.resolve('ip2region')),
+      '../../data',
+    );
     await fs.mkdir(path.join(dir, 'db'));
     await fs.writeFile(path.join(dir, '.env'), '');
     require('reflect-metadata');
@@ -159,7 +164,25 @@ test(
     addresses.experiment = server.address().port;
     let registered = [];
     const denials = new Set();
-    const nativeResponses = new Map();
+    const nativeSuccess = new Set();
+    const nativeDenials = new Set();
+    const observations = new Map();
+    // Call only after the response and, for writes, the persisted effects
+    // have been checked. HTTP 200 alone includes failed login and OTP attempts.
+    const nativeResponses = {
+      record(key, res) {
+        if (!observations.has(key)) observations.set(key, new Set());
+        observations.get(key).add(res.status);
+      },
+      confirm(key, res) {
+        this.record(key, res);
+        assert.equal(res.status, 200, key);
+        const body = JSON.parse(res.body);
+        assert.equal(body.code, 200, key);
+        assert.notEqual(body.data, false, key);
+        nativeSuccess.add(key);
+      },
+    };
     const compare = async (pathname, headers, expected, method = 'GET') => {
       const [original, experiment] = await Promise.all(
         ['node', 'experiment'].map((name) =>
@@ -191,8 +214,13 @@ test(
         );
         assert.deepEqual(direct, original, 'native ' + method + ' ' + pathname);
         const key = method + ' ' + route;
-        if (!nativeResponses.has(key)) nativeResponses.set(key, new Set());
-        nativeResponses.get(key).add(direct.status);
+        if (
+          method === 'GET' &&
+          direct.status === 200 &&
+          route !== '/api/env.js'
+        )
+          nativeResponses.confirm(key, direct);
+        else nativeResponses.record(key, direct);
       }
       return (
         original.body &&
@@ -441,6 +469,53 @@ test(
       },
     );
     await t.test(
+      'native open reads enforce namespace, built-in system, live expiry, revocation and panel fallback',
+      async () => {
+        const value = randomBytes(32).toString('hex');
+        const headers = { authorization: 'Bearer ' + value };
+        const views = '/open/crons/views';
+        const notify = '/open/system/notify-log';
+        const check = async (path, header, expected, method = 'GET') => {
+          const original = await request(addresses.node, path, method, header);
+          assert.equal(original.status, expected, path);
+          assert.deepEqual(
+            await request(addresses.native, path, method, header),
+            original,
+            path,
+          );
+        };
+        const configure = (name, scopes, expiration = now + 3600) =>
+          shareStore.updateApps([
+            { name, scopes, tokens: [{ value, expiration }] },
+          ]);
+        await save({ token });
+        try {
+          await configure('reader', ['crons:read']);
+          await check(views, headers, 200);
+          await check('/panel' + views + '/', headers, 200, 'HEAD');
+          await check(views, { authorization: 'Bearer desktop-' + value }, 200);
+          await check(views, {}, 401);
+          await check(views, auth, 200);
+          await check(notify, headers, 401);
+          await check('/api/crons/views', headers, 401);
+          await configure('ordinary', ['crons', 'system']);
+          await check(views, headers, 200);
+          await check(notify, headers, 401);
+          await configure('system', ['system']);
+          await check(notify, headers, 200);
+          await check(views, headers, 401);
+          await configure('reader', ['crons:read'], now - 30);
+          await check(views, headers, 401);
+          await shareStore.updateApps([]);
+          await check(views, headers, 401);
+          await save({ tokens: {} });
+          await check(views, auth, 401);
+        } finally {
+          await shareStore.updateApps([]);
+        }
+      },
+    );
+    await t.test(
       'credential verification preserves legacy and scrypt formats and the two-factor challenge',
       async () => {
         const { hashPassword } = require('../back/shared/password');
@@ -556,6 +631,32 @@ test(
       nativeResponses,
       user,
     });
+    await require('./native-login-contract.cjs')(t, {
+      addresses,
+      request,
+      save,
+      user,
+      nativeResponses,
+      secret,
+      setLang,
+      reference,
+    });
+    await t.test(
+      'all migrated protected methods deny unauthenticated requests directly on the native listener',
+      async () => {
+        for (const { method, path } of registered) {
+          const key = method + ' ' + path;
+          if (!denials.has(key) || !nativeSuccess.has(key)) continue;
+          const url = path.replace(/:\w+/g, '1');
+          const original = await request(addresses.node, url, method);
+          const native = await request(addresses.native, url, method);
+          assert.equal(original.status, 401, key);
+          assert.deepEqual(native, original, key);
+          nativeResponses.record(key, native);
+          nativeDenials.add(key);
+        }
+      },
+    );
     await t.test(
       'private panel only exposes protected reads, socket loss fails closed',
       async () => {
@@ -620,6 +721,160 @@ test(
       },
     );
 
+    await t.test(
+      'native login refuses mixed WAL without changing the legacy session or either journal mode',
+      async () => {
+        await save({ token });
+        const current = await shareStore.getAuthInfo();
+        const before = await sequelize.query(
+          "SELECT info FROM Auths WHERE type='authConfig'",
+        );
+        const mode = async (suffix) => {
+          const [rows] = await sequelize.query('PRAGMA journal_mode' + suffix);
+          return rows[0].journal_mode;
+        };
+        const original = await mode('');
+        assert.ok(['delete', 'persist', 'truncate'].includes(original));
+        try {
+          assert.equal(await mode('=WAL'), 'wal');
+          const result = await request(
+            addresses.native,
+            '/api/user/login',
+            'POST',
+            { 'content-type': 'application/json' },
+            JSON.stringify({
+              username: user.username,
+              password: user.password,
+            }),
+          );
+          assert.equal(result.status, 500);
+          assert.equal(await mode(''), 'wal');
+          assert.deepEqual(await shareStore.getAuthInfo(), current);
+          const [after] = await sequelize.query(
+            "SELECT info FROM Auths WHERE type='authConfig'",
+          );
+          assert.deepEqual(after, before[0]);
+        } finally {
+          assert.equal(await mode('=' + original), original);
+        }
+      },
+    );
+    await t.test(
+      'native login survives SIGKILL, retains OTP replay state and hands the session and revocation back to develop',
+      async (t) => {
+        // Both Node HTTP listeners and the private Rust socket are already down.
+        const { authenticator } = require('@otplib/preset-default');
+        const seed = authenticator.generateSecret();
+        const creds = { username: user.username, password: user.password };
+        const headers = {
+          'content-type': 'application/json',
+          'user-agent': 'X11',
+          'x-forwarded-for': '192.0.2.93',
+        };
+        const submit = async (port, code) => {
+          const res = await request(
+            port,
+            '/api/user/' + (code ? 'two-factor/login' : 'login'),
+            code ? 'PUT' : 'POST',
+            headers,
+            JSON.stringify({ ...creds, code }),
+          );
+          assert.equal(res.status, 200);
+          return JSON.parse(res.body);
+        };
+        await save({ twoFactorActivated: true, twoFactorSecret: seed });
+        assert.equal((await submit(addresses.native)).code, 420);
+        await require('./account-contract.cjs').freshSlot();
+        const code = authenticator.generate(seed);
+        const challenge = await shareStore.getAuthInfo();
+        await sequelize.query(
+          "CREATE TRIGGER reject_otp BEFORE INSERT ON Auths WHEN NEW.type='loginLog' BEGIN SELECT RAISE(ABORT,'fixture'); END",
+        );
+        try {
+          const refused = await request(
+            addresses.native,
+            '/api/user/two-factor/login',
+            'PUT',
+            headers,
+            JSON.stringify({ ...creds, code }),
+          );
+          assert.equal(refused.status, 500);
+          assert.deepEqual(await shareStore.getAuthInfo(), challenge);
+          const [backup] = await sequelize.query(
+            "SELECT info FROM Auths WHERE type='authConfig'",
+          );
+          assert.deepEqual(JSON.parse(backup[0].info), challenge);
+        } finally {
+          await sequelize.query('DROP TRIGGER reject_otp');
+        }
+        const result = await submit(addresses.native, code);
+        assert.equal(result.code, 200);
+        const signed = {
+          authorization: 'Bearer ' + result.data.token,
+          'user-agent': 'X11',
+        };
+        assert.equal(
+          (await request(addresses.native, who, 'GET', signed)).status,
+          200,
+        );
+        const before = await shareStore.getAuthInfo();
+        native.kill('SIGKILL');
+        const [, signal] = await nativeExit;
+        assert.equal(signal, 'SIGKILL');
+        const restarted = spawn(
+          binary,
+          ['--http', path.join(dir, 'db/database.sqlite'), '0'],
+          {
+            stdio: ['ignore', 'pipe', 'inherit'],
+          },
+        );
+        const exited = once(restarted, 'exit');
+        t.after(async () => {
+          if (restarted.exitCode === null && !restarted.signalCode)
+            restarted.kill('SIGTERM');
+          await exited;
+        });
+        const lines = readline.createInterface({ input: restarted.stdout });
+        const [address] = await Promise.race([
+          once(lines, 'line'),
+          exited.then(() => {
+            throw Error('native restart failed');
+          }),
+        ]);
+        const port = Number(address.split(':')[1]);
+        assert.equal((await request(port, who, 'GET', signed)).status, 200);
+        assert.deepEqual(await shareStore.getAuthInfo(), before);
+        assert.equal((await submit(port, code)).code, 450);
+        assert.equal((await submit(port)).code, 420);
+        assert.equal((await submit(port, code)).code, 430);
+        const after = await shareStore.getAuthInfo();
+        assert.equal(after.lastTwoFactorStep, before.lastTwoFactorStep);
+        assert.equal(after.tokens.desktop.length, 1);
+        assert.equal(
+          (await request(port, '/api/user/login-log', 'GET', signed)).status,
+          200,
+        );
+        restarted.kill('SIGTERM');
+        await exited;
+        reference = await require('./reference-panel.cjs')(referenceRoot);
+        assert.equal(
+          (await request(reference.port, who, 'GET', signed)).status,
+          200,
+        );
+        const logout = await request(
+          reference.port,
+          '/api/user/logout',
+          'POST',
+          signed,
+        );
+        assert.equal(JSON.parse(logout.body).code, 200);
+        assert.equal(
+          (await request(reference.port, who, 'GET', signed)).status,
+          401,
+        );
+      },
+    );
+
     if (process.env.QL_PANEL_ROUTE_OBSERVATIONS) {
       assert.ok(
         process.env.QL_PANEL_BASELINE_ROOT,
@@ -632,7 +887,9 @@ test(
           method,
           path,
           hybridDenialMatched: denials.has(key),
-          nativeStatuses: [...(nativeResponses.get(key) || [])].sort(),
+          nativeStatuses: [...(observations.get(key) || [])].sort(),
+          nativeBusinessSuccess: nativeSuccess.has(key),
+          nativeDenialMatched: nativeDenials.has(key),
         };
       });
       await fs.writeFile(

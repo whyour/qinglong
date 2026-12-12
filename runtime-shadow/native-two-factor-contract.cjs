@@ -117,9 +117,9 @@ module.exports = async (
         );
         assert.equal((await state()).twoFactorSecret, data.secret);
         if (enroller === addresses.native)
-          nativeResponses.set('GET ' + enrollment, new Set([res.status]));
+          nativeResponses.confirm('GET ' + enrollment, res);
         if (activator === addresses.native)
-          nativeResponses.set('PUT ' + activation, new Set([success.status]));
+          nativeResponses.confirm('PUT ' + activation, success);
       }
     },
   );

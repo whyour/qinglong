@@ -1,7 +1,9 @@
 #[path = "account.rs"]
 mod account;
 #[path = "initialization.rs"]
-mod initialization;
+pub(crate) mod initialization;
+#[path = "open_read.rs"]
+mod open_read;
 use super::{ApiResult, Database, PanelJson, open, record, views};
 use axum::{
     Extension, Router,
@@ -56,11 +58,33 @@ pub(super) fn router(db: Database, native: bool) -> Result<Router, Box<dyn Error
         .route(&format!("{prefix}/user/notification"), get(notification))
         .route(&format!("{prefix}/crons/views"), get(views));
     if native {
+        let login = account::LoginState::create(&secret);
         routes = routes
+            .route(
+                "/api/user/login",
+                post(account::login).route_layer(middleware::from_fn_with_state(
+                    initialization::Gate::new(store.clone()),
+                    initialization::gate,
+                )),
+            )
+            .route(
+                "/api/user/two-factor/login",
+                put(account::login).route_layer(middleware::from_fn_with_state(
+                    initialization::Gate::new(store.clone()),
+                    initialization::gate,
+                )),
+            )
+            .route("/open/crons/views", get(views))
+            .route(
+                "/open/system/notify-log",
+                get(account::notification_history),
+            )
+            .route("/api/user/login-log", get(account::login_history))
+            .route("/api/system/notify-log", get(account::notification_history))
             .route(
                 "/api/user/init",
                 put(account::initialize).route_layer(middleware::from_fn_with_state(
-                    initialization::Gate::new(store),
+                    initialization::Gate::new(store.clone()),
                     initialization::gate,
                 )),
             )
@@ -72,7 +96,8 @@ pub(super) fn router(db: Database, native: bool) -> Result<Router, Box<dyn Error
             .route("/api/user/logout", post(account::logout))
             .route("/api/user/two-factor/init", get(account::enroll))
             .route("/api/user/two-factor/active", put(account::activate))
-            .route("/api/user/two-factor/deactivate", put(account::deactivate));
+            .route("/api/user/two-factor/deactivate", put(account::deactivate))
+            .layer(Extension(login));
     } else {
         routes = routes.route(
             "/panel/v1/session",
@@ -159,12 +184,20 @@ async fn authenticate(
     mut request: Request,
     next: Next,
 ) -> Response {
+    if request.uri().path().starts_with("/open/") {
+        match open_read::authorize(&sessions.db, &mut request).await {
+            open_read::Access::Granted => return next.run(request).await,
+            open_read::Access::Denied(response) => return response,
+            open_read::Access::Session => {}
+        }
+    }
     let headers = request.headers();
     let header = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if request.uri().path() == "/api/user/init" && request.method() == axum::http::Method::PUT {
+    let public = initialization::is_credential_request(&request);
+    if public {
         // Public credential endpoints skip express-jwt. An explicitly supplied
         // Bearer token still goes through the live-session check.
         let supplied = header.strip_prefix("Bearer ").unwrap_or("");
@@ -291,7 +324,7 @@ async fn authenticate(
         request.extensions_mut().insert(session);
         return next.run(request).await;
     }
-    if request.uri().path().ends_with("/session") || request.uri().path() == "/api/user/init" {
+    if request.uri().path().ends_with("/session") || public {
         return next.run(request).await;
     }
     if request.uri().path().ends_with("/ip-blacklist") {

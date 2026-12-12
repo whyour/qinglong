@@ -49,7 +49,7 @@ pub(super) fn activation_code(body: &Value) -> Result<String, Response> {
     Ok(code)
 }
 
-fn required_fields<const N: usize>(
+pub(super) fn required_fields<const N: usize>(
     body: &Value,
     names: [&str; N],
     maximum: Option<usize>,
@@ -85,7 +85,7 @@ fn required_fields<const N: usize>(
         if s.is_empty() {
             return Err(error(key, format!("{prefix} is not allowed to be empty")));
         }
-        if maximum.is_some_and(|max| s.encode_utf16().count() > max) {
+        if key != "code" && maximum.is_some_and(|max| s.encode_utf16().count() > max) {
             return Err(error(
                 key,
                 format!("{prefix} length must be less than or equal to 1024 characters long"),
@@ -132,7 +132,7 @@ pub(crate) async fn validate_body(
         body::{Body, to_bytes},
         http::{Method, header},
     };
-    let setup = request.method() == Method::PUT && request.uri().path() == "/api/user/init";
+    let setup = super::super::initialization::is_credential_request(&request);
     let limit = if setup { 16 * 1024 } else { BODY_LIMIT };
     let write = setup
         || matches!(

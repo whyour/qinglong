@@ -16,19 +16,9 @@ struct Credential {
     stored: String,
 }
 
-fn matches(input: Credential) -> bool {
-    let password = input.password.as_bytes();
-    let stored = input.stored.as_str();
-    let hash = stored
-        .strip_prefix("scrypt$")
-        .and_then(|s| s.split_once('$'));
-    let lowercase_hex = |s: &str| {
-        s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    };
-    let Some((salt, hash)) = hash
-        .filter(|(s, h)| s.len() == 32 && h.len() == 128 && lowercase_hex(s) && lowercase_hex(h))
-    else {
+pub(crate) fn matches(password: &str, stored: &str) -> bool {
+    let password = password.as_bytes();
+    let Some((salt, hash)) = hash_parts(stored) else {
         return bool::from(password.ct_eq(stored.as_bytes()));
     };
     // Node passes the hexadecimal salt as UTF-8 and uses crypto.scrypt defaults.
@@ -48,7 +38,7 @@ async fn verify(State(slots): State<Arc<Semaphore>>, Json(input): Json<Credentia
     };
     match tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        matches(input)
+        matches(&input.password, &input.stored)
     })
     .await
     {
@@ -65,4 +55,19 @@ pub(super) fn router() -> Router {
         .route("/panel/v1/password/check", post(verify))
         .layer(DefaultBodyLimit::max(32 * 1024))
         .with_state(Arc::new(Semaphore::new(1)))
+}
+
+fn hash_parts(stored: &str) -> Option<(&str, &str)> {
+    let hash = stored
+        .strip_prefix("scrypt$")
+        .and_then(|s| s.split_once('$'));
+    let lowercase_hex = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    hash.filter(|(s, h)| s.len() == 32 && h.len() == 128 && lowercase_hex(s) && lowercase_hex(h))
+}
+
+pub(crate) fn is_hash(stored: &str) -> bool {
+    hash_parts(stored).is_some()
 }

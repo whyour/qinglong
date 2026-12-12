@@ -1,0 +1,93 @@
+//! Only attached to explicit GET handlers. An app credential is never
+//! published as a panel session, even if the same handler serves both paths.
+use super::{Database, PanelJson, denied};
+use axum::{
+    extract::Request,
+    http::{HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+};
+use rusqlite::OptionalExtension;
+use serde_json::json;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub(super) enum Access {
+    Granted,
+    Session,
+    Denied(Response),
+}
+
+pub(super) async fn authorize(db: &Database, request: &mut Request) -> Access {
+    let Some(token) = request
+        .headers()
+        .get("authorization")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+    else {
+        return Access::Denied(denied("credentials_required"));
+    };
+    let token = token.replacen("mobile-", "", 1).replacen("desktop-", "", 1);
+    if token.is_empty() {
+        return Access::Denied(denied("credentials_required"));
+    }
+    let Ok(PanelJson(envelope)) = db
+        .read(|conn| {
+            let raw: Option<String> = conn
+                .query_row("SELECT value FROM keyv WHERE key='keyv:apps'", [], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            match raw {
+                Some(s) => serde_json::from_str(&s).map_err(|_| rusqlite::Error::InvalidQuery),
+                None => Ok(json!(null)),
+            }
+        })
+        .await
+    else {
+        return Access::Denied(StatusCode::SERVICE_UNAVAILABLE.into_response());
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    if !envelope["expires"]
+        .as_f64()
+        .is_some_and(|v| v < now.as_millis() as f64)
+    {
+        for app in envelope["value"].as_array().into_iter().flatten() {
+            let Some(credential) = app["tokens"]
+                .as_array()
+                .and_then(|list| list.iter().find(|v| v["value"] == token))
+            else {
+                continue;
+            };
+            let has = |name: &str| {
+                app["scopes"]
+                    .as_array()
+                    .is_some_and(|s| s.iter().any(|v| v == name))
+            };
+            let allowed = match request.uri().path() {
+                "/open/crons/views" => has("crons") || has("crons:read"),
+                "/open/system/notify-log" => has("system") && app["name"] == "system",
+                _ => false,
+            };
+            if !allowed {
+                return Access::Denied(denied("credentials_bad_scheme"));
+            }
+            if !credential["expiration"]
+                .as_f64()
+                .is_some_and(|exp| exp >= now.as_secs_f64().round())
+            {
+                return Access::Denied(denied("invalid_token"));
+            }
+            return Access::Granted;
+        }
+    }
+    // The existing CLI and browser may also send a current panel JWT to
+    // /open. Only unrecognized app tokens reach the normal JWT verifier.
+    let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}")) else {
+        return Access::Denied(denied("invalid_token"));
+    };
+    request
+        .headers_mut()
+        .insert(axum::http::header::AUTHORIZATION, value);
+    Access::Session
+}
