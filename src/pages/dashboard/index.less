@@ -1,5 +1,11 @@
 @import '~@/styles/antd-tokens.less';
 
+.dashboard-wrapper
+  .ant-pro-grid-content
+  .ant-pro-page-container-children-container {
+  padding-bottom: max(24px, env(safe-area-inset-bottom));
+}
+
 .schedule-overview {
   margin-top: 16px;
   container-type: inline-size;
@@ -166,7 +172,7 @@
   padding: 0;
   border: 0;
   background: transparent;
-  color: var(--ant-primary-color, @primary-color);
+  color: var(--ant-primary-color, @ql-primary-color);
   font: inherit;
   cursor: pointer;
   &:hover,

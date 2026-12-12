@@ -7,7 +7,7 @@
   height: 100vh;
   height: calc(100vh - var(--vh-offset, 0px));
   overflow: auto;
-  background: @layout-body-background;
+  background: @ql-layout-body-background;
   padding: 24px 16px;
   box-sizing: border-box;
   justify-content: safe center;
@@ -51,15 +51,15 @@
 .desc {
   margin-top: 12px;
   margin-bottom: 40px;
-  color: @text-color-secondary;
-  font-size: @font-size-base;
+  color: @ql-text-color-secondary;
+  font-size: @ql-font-size-base;
 }
 
 .main {
   padding: 20px;
   border-radius: 6px;
-  background-color: #f6f8fa;
-  border: 1px solid #ebedef;
+  background-color: @ql-component-background;
+  border: 1px solid @ql-border-color-base;
   width: 340px;
 
   @media screen and (max-width: @screen-sm) {
@@ -83,7 +83,7 @@
     transition: color 0.3s;
 
     &:hover {
-      color: @primary-color;
+      color: @ql-primary-color;
     }
   }
 
@@ -97,8 +97,8 @@
   }
 
   .prefixIcon {
-    color: @primary-color;
-    font-size: @font-size-base;
+    color: @ql-primary-color;
+    font-size: @ql-font-size-base;
   }
 }
 

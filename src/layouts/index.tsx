@@ -7,10 +7,20 @@ import {
   MenuUnfoldOutlined,
   UserOutlined,
 } from '@ant-design/icons';
-import ProLayout, { PageLoading } from '@ant-design/pro-components/layout';
+import PageLoading from '@/loading';
+import ProLayout from '@ant-design/pro-components/layout';
 import { history, Link, Outlet, useLocation } from '@umijs/max';
-import * as DarkReader from '@umijs/ssr-darkreader';
-import { Avatar, Badge, Dropdown, Image, MenuProps, Tooltip } from 'antd';
+import {
+  App,
+  ConfigProvider,
+  theme as antTheme,
+  Avatar,
+  Badge,
+  Dropdown,
+  Image,
+  MenuProps,
+  Tooltip,
+} from 'antd';
 import React, { useEffect, useState } from 'react';
 import intl from 'react-intl-universal';
 import vhCheck from 'vh-check';
@@ -43,7 +53,38 @@ interface TSystemInfo {
   changeLogLink: string;
 }
 
-export default function () {
+function PanelTheme({ children }: React.PropsWithChildren) {
+  const { theme } = useTheme();
+  return (
+    <ConfigProvider
+      theme={{
+        cssVar: {
+          key: theme === 'vs-dark' ? 'ql-theme-dark' : 'ql-theme-light',
+        },
+        algorithm:
+          theme === 'vs-dark'
+            ? antTheme.darkAlgorithm
+            : antTheme.defaultAlgorithm,
+      }}
+    >
+      <App>{children}</App>
+    </ConfigProvider>
+  );
+}
+
+ConfigProvider.config({
+  holderRender: (children) => <PanelTheme>{children}</PanelTheme>,
+});
+
+export default function Layout() {
+  return (
+    <PanelTheme>
+      <PanelLayout />
+    </PanelTheme>
+  );
+}
+
+function PanelLayout() {
   const location = useLocation();
   const ctx = useCtx();
   const { theme, reloadTheme } = useTheme();
@@ -59,14 +100,6 @@ export default function () {
   const observeUpgrade =
     Boolean(user.username) &&
     !['/login', '/initialization'].includes(location.pathname);
-  const {
-    enable: enableDarkMode,
-    disable: disableDarkMode,
-    exportGeneratedCSS: collectCSS,
-    setFetchMethod,
-    auto: followSystemColorScheme,
-  } = DarkReader || {};
-
   const logout = () => {
     request.post(`${config.apiPrefix}user/logout`).then(() => {
       localStorage.removeItem(config.authKey);
@@ -202,26 +235,6 @@ export default function () {
 
   useEffect(() => {
     vhCheck();
-
-    const _theme = localStorage.getItem('qinglong_dark_theme') || 'auto';
-    if (typeof window === 'undefined') return;
-    if (typeof window.matchMedia === 'undefined') return;
-    if (!DarkReader) {
-      return () => null;
-    }
-    setFetchMethod(fetch);
-
-    if (_theme === 'dark') {
-      enableDarkMode({});
-    } else if (_theme === 'light') {
-      disableDarkMode();
-    } else {
-      followSystemColorScheme({});
-    }
-
-    return () => {
-      disableDarkMode();
-    };
   }, []);
 
   useEffect(() => {
@@ -294,7 +307,23 @@ export default function () {
   ) : (
     <ProLayout
       location={location}
-      token={{ header: { heightLayoutHeader: 48 } }}
+      token={{
+        bgLayout: 'var(--ql-sidebar-bg)',
+        header: {
+          heightLayoutHeader: 48,
+          colorBgHeader: 'var(--ql-content-bg)',
+        },
+        sider: {
+          colorMenuBackground: 'var(--ql-sidebar-bg)',
+          colorTextMenu: 'var(--ql-nav-text)',
+          colorTextMenuItemHover: 'var(--ql-nav-hover-text)',
+          colorTextMenuSelected: 'var(--ql-nav-selected-text)',
+          colorBgMenuItemHover: 'var(--ql-nav-hover-bg)',
+          colorBgMenuItemActive: 'var(--ql-nav-pressed-bg)',
+          colorBgMenuItemSelected: 'var(--ql-nav-selected-bg)',
+        },
+      }}
+      menuProps={{ theme: 'light' }}
       selectedKeys={[location.pathname]}
       loading={loading}
       logo={
@@ -416,6 +445,7 @@ export default function () {
         </span>
       )}
       {...defaultProps}
+      navTheme={theme === 'vs-dark' ? 'realDark' : 'light'}
     >
       <Outlet
         context={{

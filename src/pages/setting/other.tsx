@@ -13,7 +13,6 @@ import {
   Checkbox,
   Statistic,
 } from 'antd';
-import * as DarkReader from '@umijs/ssr-darkreader';
 import config from '@/utils/config';
 import { request } from '@/utils/http';
 import CheckUpdate from './checkUpdate';
@@ -78,26 +77,8 @@ const Other = ({
   );
   const [compactDatabase, setCompactDatabase] = useState(false);
 
-  const {
-    enable: enableDarkMode,
-    disable: disableDarkMode,
-    exportGeneratedCSS: collectCSS,
-    setFetchMethod,
-    auto: followSystemColorScheme,
-  } = DarkReader || {};
-
   const themeChange = (e: any) => {
-    const _theme = e.target.value;
     localStorage.setItem('qinglong_dark_theme', e.target.value);
-    setFetchMethod(fetch);
-
-    if (_theme === 'dark') {
-      enableDarkMode({});
-    } else if (_theme === 'light') {
-      disableDarkMode();
-    } else {
-      followSystemColorScheme({});
-    }
     reloadTheme();
   };
 

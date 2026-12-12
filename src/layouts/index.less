@@ -16,6 +16,15 @@
 }
 
 body {
+  --ql-sidebar-bg: #f6f8fa;
+  --ql-content-bg: #ffffff;
+  --ql-nav-text: #475569;
+  --ql-nav-hover-text: #1e293b;
+  --ql-nav-hover-bg: #e9edf2;
+  --ql-nav-pressed-bg: #d9e2ec;
+  --ql-nav-selected-bg: #e1edff;
+  --ql-nav-selected-text: #174ea6;
+
   margin: 0;
   width: 100%;
   // 禁止手机页面下拉刷新
@@ -33,8 +42,27 @@ body {
   -webkit-overflow-scrolling: touch;
 }
 
-.ant-modal-header {
-  padding-right: 54px;
+.ant-modal .ant-modal-close:focus-visible {
+  outline: none;
+
+  @media (forced-colors: active) {
+    outline: 2px solid Highlight;
+  }
+}
+
+.ant-modal-container:has(> .ant-modal-close) > .ant-modal-header {
+  display: flex;
+  align-items: center;
+  min-height: calc(
+    var(--ant-font-size-heading-5) * var(--ant-line-height-heading-5)
+  );
+  margin-block-start: calc(var(--ant-padding) - var(--ant-padding-md));
+  padding-inline-end: var(--ant-control-height);
+
+  > .ant-modal-title {
+    flex: 1;
+    min-width: 0;
+  }
 }
 
 .ant-modal-body {
@@ -59,7 +87,7 @@ body {
 
     .log-container {
       width: 100%;
-      padding: 24px;
+      padding-block: 8px;
       overflow-y: auto;
       code,
       span {
@@ -107,7 +135,7 @@ body {
   .ant-pro-page-container-children-container {
     overflow: auto;
     height: 100%;
-    background-color: @component-background;
+    background-color: @ql-component-background;
     padding: 12px;
   }
 }
@@ -165,14 +193,14 @@ body {
   gap: 8px;
   min-height: 34px;
   padding: 4px 8px;
-  border: 1px solid @border-color-base;
+  border: 1px solid @ql-border-color-base;
   border-radius: 6px;
-  background: @component-background;
+  background: @ql-component-background;
   white-space: nowrap;
 }
 
 .editor-wrap-label {
-  color: @text-color-secondary;
+  color: @ql-text-color-secondary;
   font-size: 12px;
 }
 
@@ -281,7 +309,7 @@ body[data-mode='phone'] {
 }
 
 .Resizer {
-  background: @component-background;
+  background: @ql-component-background;
   opacity: 0.8;
   z-index: 100;
   -moz-box-sizing: border-box;
@@ -358,9 +386,9 @@ select:-webkit-autofill:hover,
 select:-webkit-autofill:focus {
   box-shadow: none;
   transition: background-color 5000s ease-in-out 0s;
-  -webkit-text-fill-color: @text-color;
-  caret-color: @text-color;
-  color: @text-color;
+  -webkit-text-fill-color: @ql-text-color;
+  caret-color: @ql-text-color;
+  color: @ql-text-color;
 }
 
 ::placeholder {
@@ -376,9 +404,27 @@ select:-webkit-autofill:focus {
   padding: 0;
 }
 
-.ant-pro-page-container-warp-page-header {
-  background: @component-background;
-  border-bottom: 1px solid @border-color-base;
+.ql-container-wrapper
+  .ant-pro-page-container-warp-page-header
+  .ant-page-header-heading {
+  padding-block-start: 0;
+  align-items: center;
+  min-height: 40px;
+
+  body[data-mode='desktop'] & {
+    min-height: 56px;
+  }
+}
+
+.ql-container-wrapper .ant-page-header-heading-extra {
+  display: flex;
+  align-items: center;
+}
+
+.ql-container-wrapper.ant-pro-page-container
+  .ant-pro-page-container-warp-page-header {
+  background: var(--ql-content-bg);
+  border-bottom: 1px solid @ql-border-color-base;
 }
 
 .ant-pro-global-header {
@@ -394,17 +440,40 @@ select:-webkit-autofill:focus {
   margin: 0;
 }
 
+.ant-pro-sider .ant-menu .ant-menu-item {
+  .ant-menu-title-content a,
+  .ant-menu-title-content a:hover,
+  .ant-menu-title-content a:active {
+    color: inherit;
+  }
+
+  &.ant-menu-item-selected {
+    font-weight: 600;
+  }
+
+  &:focus-visible,
+  &:has(a:focus-visible) {
+    outline: 2px solid var(--ql-nav-selected-text) !important;
+    outline-offset: -2px;
+  }
+}
+
 .side-menu-container {
+  padding-block: 8px max(12px, env(safe-area-inset-bottom));
   display: flex;
   width: 100%;
   min-width: 0;
   gap: 8px;
   justify-content: space-between;
   align-items: center;
-  color: @text-color;
+  color: @ql-text-color;
 
   .side-menu-collapse-button {
     flex-shrink: 0;
+
+    &:only-child {
+      margin-inline: auto;
+    }
 
     &:hover {
       color: #1890ff;
@@ -584,7 +653,7 @@ body[data-mode='phone'] header {
 
 .ant-design-pro .ant-pro-sider.ant-layout-sider.ant-pro-sider-fixed {
   box-shadow: none;
-  border-right: 1px solid #eee;
+  border-inline-end: 1px solid var(--ant-color-border-secondary);
 }
 
 .ant-table.ant-table-middle .ant-table-title,
@@ -597,6 +666,15 @@ body[data-mode='phone'] header {
 }
 
 body[data-dark='true'] {
+  --ql-sidebar-bg: #191d23;
+  --ql-content-bg: #141414;
+  --ql-nav-text: #bdc7d4;
+  --ql-nav-hover-text: #edf2f7;
+  --ql-nav-hover-bg: #252c35;
+  --ql-nav-pressed-bg: #333e4c;
+  --ql-nav-selected-bg: #213654;
+  --ql-nav-selected-text: #a4caff;
+
   .brand-version {
     color: #a6adb4;
   }
@@ -700,7 +778,7 @@ body[data-dark='true'] {
   }
 }
 
-.ant-tabs-content-holder {
+.ant-tabs-body-holder {
   flex: 1;
   overflow-y: auto;
 }
