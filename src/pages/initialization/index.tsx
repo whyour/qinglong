@@ -1,3 +1,4 @@
+import panelLogo from '@/assets/panel-logo.png';
 import intl from 'react-intl-universal';
 import React, { useEffect, useState } from 'react';
 import { Button, Input, Form, Typography, Steps } from 'antd';
@@ -149,11 +150,7 @@ const Initialization = () => {
     <div className={styles.container}>
       <div className={styles.top}>
         <div className={styles.header}>
-          <img
-            alt="logo"
-            className={styles.logo}
-            src="https://qn.whyour.cn/logo.png"
-          />
+          <img alt="logo" className={styles.logo} src={panelLogo} />
           <span className={styles.title}>{intl.get('初始化配置')}</span>
         </div>
       </div>

@@ -1,3 +1,4 @@
+import { assertVisibleGraphics } from '../graphics.mjs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -96,7 +97,7 @@ async function tab(label) {
   const t = p.getByRole('tab', { name: label, exact: true });
   await t.waitFor({ state: 'attached' });
   if (mobile) {
-    const clip = p.locator('[role=tablist]').first();
+    const clip = p.getByRole('tablist').locator('.ant-tabs-nav-wrap');
     const c = await clip.boundingBox();
     for (let i = 0; i < 15; i++) {
       const b = await t.boundingBox();
@@ -150,8 +151,10 @@ async function tab(label) {
         ),
     );
   }
-  await pane().waitFor();
-  assert.equal(await t.getAttribute('aria-selected'), 'true');
+  await p
+    .getByRole('tab', { name: label, exact: true, selected: true })
+    .waitFor();
+  await p.getByRole('tabpanel', { name: label, exact: true }).waitFor();
 }
 async function login(user, pass) {
   await p.goto(base + '/login', { waitUntil: 'domcontentloaded' });
@@ -272,10 +275,10 @@ async function inventory() {
           '$1[redacted]',
         ),
       );
-      if (mobile || [0, 8, 9].includes(tabs.indexOf(s)))
-        await p.screenshot({
-          path: path.join(out, name + '-' + tabs.indexOf(s) + '.png'),
-        });
+      await assertVisibleGraphics(p);
+      await p.screenshot({
+        path: path.join(out, name + '-' + tabs.indexOf(s) + '.png'),
+      });
       const g = await p.evaluate(() => ({
         vw: innerWidth,
         doc: document.documentElement.scrollWidth,

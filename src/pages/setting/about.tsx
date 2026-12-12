@@ -1,3 +1,4 @@
+import panelLogo from '@/assets/panel-logo.png';
 import intl from 'react-intl-universal';
 import React, { useEffect, useState } from 'react';
 import { Typography, Input, Form, Button, message, Descriptions } from 'antd';
@@ -10,11 +11,7 @@ const { Link } = Typography;
 const About = ({ systemInfo }: { systemInfo: SharedContext['systemInfo'] }) => {
   return (
     <div className={styles.container}>
-      <img
-        alt="logo"
-        style={{ width: 140, marginRight: 20 }}
-        src="https://qn.whyour.cn/logo.png"
-      />
+      <img alt="logo" style={{ width: 140, marginRight: 20 }} src={panelLogo} />
       <div className={styles.right}>
         <span className={styles.title}>{intl.get('青龙')}</span>
         <span className={styles.desc}>

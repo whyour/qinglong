@@ -1,3 +1,4 @@
+import { assertVisibleGraphics } from '../graphics.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -83,11 +84,6 @@ async function ctx(mobile = false, auth = true) {
       url.startsWith('blob:')
     )
       return route.continue();
-    if (route.request().resourceType() === 'image')
-      return route.fulfill({
-        contentType: 'image/svg+xml',
-        body: '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="240"><circle cx="120" cy="120" r="100" fill="#228b55"/></svg>',
-      });
     return route.abort();
   });
   return c;
@@ -98,11 +94,13 @@ const newPage = async (c) => {
   pg.setDefaultNavigationTimeout(60000);
   return pg;
 };
-const ss = (pg, n) =>
-  pg.screenshot({
+const ss = async (pg, n) => {
+  await assertVisibleGraphics(pg);
+  return pg.screenshot({
     path: path.join(root, 'screens', n + '.png'),
     animations: 'disabled',
   });
+};
 const button = (pg, name) =>
   pg.getByRole('button', { name, exact: true }).first();
 const text = (pg, name) => pg.getByText(name, { exact: true }).first();
@@ -213,6 +211,27 @@ cases.navigation = async (pg, mob) => {
         .first();
       await toggle.click();
     }
+    if (route === 'crontab') {
+      const menuIcons = pg.locator('.ant-menu:visible [data-ql-icon]:visible');
+      assert.deepEqual(
+        (
+          await menuIcons.evaluateAll((nodes) =>
+            nodes.map((n) => n.dataset.qlIcon),
+          )
+        ).sort(),
+        [
+          'ql-icon-config',
+          'ql-icon-crontab',
+          'ql-icon-dependence',
+          'ql-icon-diff',
+          'ql-icon-env',
+          'ql-icon-log',
+          'ql-icon-script',
+          'ql-icon-subs',
+        ],
+      );
+      await ss(pg, 'navigation-menu-' + (mob ? 'mobile' : 'desktop'));
+    }
     await href.click();
     await pg.waitForURL((u) => u.pathname === '/' + route);
     await pg.waitForFunction(
@@ -307,13 +326,31 @@ for (const name of sections) {
     const mode = mobile ? 'mobile' : 'desktop';
     try {
       const data = await cases[name](pg, mobile);
+      if (
+        [
+          'crontab',
+          'subscription',
+          'env',
+          'config',
+          'script',
+          'dependence',
+          'log',
+          'diff',
+        ].includes(name)
+      ) {
+        // Capture the ordinary page too, after the interaction screenshot.
+        await open(pg, name);
+        await visible(pg.getByRole('main'));
+        await pg.waitForLoadState('networkidle');
+        await ss(pg, name + '-overview-' + mode);
+      }
       assert.equal(errors.length, 0, errors.join('; '));
       const unexpected = bad.filter(
         ([path, status]) =>
           !(
             ['initialization', 'login'].includes(name) &&
             status === 401 &&
-            ['/api/system/config', '/api/user'].includes(path)
+            path === '/api/user'
           ) &&
           !(
             name === 'login' &&
