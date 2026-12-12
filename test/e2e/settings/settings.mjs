@@ -1,4 +1,4 @@
-import { assertVisibleGraphics } from '../graphics.mjs';
+import { assertVisibleGraphics, routePanelRequest } from '../graphics.mjs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -45,12 +45,7 @@ let hits = [],
   errors = [],
   results = [];
 p.on('pageerror', (e) => errors.push(e.message));
-await ctx.route('**/*', (r) => {
-  const u = new URL(r.request().url());
-  return ['http:', 'https:'].includes(u.protocol) && u.origin !== base
-    ? r.abort()
-    : r.continue();
-});
+await ctx.route('**/*', (route) => routePanelRequest(route, base));
 const tabs = [
   '安全设置',
   '应用设置',

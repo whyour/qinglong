@@ -1,4 +1,3 @@
-import panelLogo from '@/assets/panel-logo.png';
 import config from '@/utils/config';
 import { useCtx, useTheme } from '@/utils/hooks';
 import { request } from '@/utils/http';
@@ -300,7 +299,7 @@ export default function () {
       loading={loading}
       logo={
         <>
-          <Image preview={false} src={panelLogo} />
+          <Image preview={false} src="https://qn.whyour.cn/logo.png" />
           <div className="brand-title">
             <span className="brand-name">{intl.get('青龙')}</span>
             {systemInfo?.version && (

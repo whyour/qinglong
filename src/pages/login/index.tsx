@@ -1,4 +1,3 @@
-import panelLogo from '@/assets/panel-logo.png';
 import intl from 'react-intl-universal';
 import React, { Fragment, useEffect, useState } from 'react';
 import {
@@ -147,7 +146,11 @@ const Login = () => {
     <div className={styles.container}>
       <div className={styles.top}>
         <div className={styles.header}>
-          <img alt="logo" className={styles.logo} src={panelLogo} />
+          <img
+            alt="logo"
+            className={styles.logo}
+            src="https://qn.whyour.cn/logo.png"
+          />
           <span className={styles.title}>
             {twoFactor ? intl.get('两步验证') : config.siteName}
           </span>

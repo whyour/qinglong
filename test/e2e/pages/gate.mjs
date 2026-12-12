@@ -1,4 +1,4 @@
-import { assertVisibleGraphics } from '../graphics.mjs';
+import { assertVisibleGraphics, routePanelRequest } from '../graphics.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -76,16 +76,7 @@ async function ctx(mobile = false, auth = true) {
     localStorage.setItem('lang', 'zh');
     localStorage.setItem('qinglong_dark_theme', 'light');
   });
-  await c.route('**/*', (route) => {
-    const url = route.request().url();
-    if (
-      url.startsWith(base + '/') ||
-      url.startsWith('data:') ||
-      url.startsWith('blob:')
-    )
-      return route.continue();
-    return route.abort();
-  });
+  await c.route('**/*', (route) => routePanelRequest(route, base));
   return c;
 }
 const newPage = async (c) => {
@@ -242,11 +233,13 @@ cases.navigation = async (pg, mob) => {
       await toggle.click();
     }
     if (route === 'crontab') {
-      const menuIcons = pg.locator('.ant-menu:visible [data-ql-icon]:visible');
+      const menuIcons = pg.locator(
+        '.ant-menu:visible .anticon:visible svg use',
+      );
       assert.deepEqual(
         (
           await menuIcons.evaluateAll((nodes) =>
-            nodes.map((n) => n.dataset.qlIcon),
+            nodes.map((use) => use.href.baseVal.slice(1)),
           )
         ).sort(),
         [
