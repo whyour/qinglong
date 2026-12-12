@@ -289,7 +289,7 @@ module.exports = async (
   );
 
   await t.test(
-    'login audit failure rolls back both stores and allows retry, configured providers prevent unsafe cutover',
+    'login audit failure rolls back both stores and allows retry, unknown channels prevent unsafe cutover',
     async () => {
       await save({});
       await verify(await send(native), 20);

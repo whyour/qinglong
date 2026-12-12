@@ -138,6 +138,10 @@ pub(crate) async fn validate_body(
         || matches!(
             (request.method(), request.uri().path()),
             (&Method::POST, "/api/user/logout")
+                | (
+                    &Method::PUT,
+                    "/api/user/notification" | "/api/system/notify" | "/open/system/notify"
+                )
                 | (&Method::PUT | &Method::DELETE, "/api/user/ip-blacklist")
                 | (
                     &Method::PUT,

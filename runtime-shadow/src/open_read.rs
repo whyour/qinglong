@@ -1,4 +1,4 @@
-//! Only attached to explicit GET handlers. An app credential is never
+//! Only attached to explicit open handlers. An app credential is never
 //! published as a panel session, even if the same handler serves both paths.
 use super::{Database, PanelJson, denied};
 use axum::{
@@ -66,6 +66,9 @@ pub(super) async fn authorize(db: &Database, request: &mut Request) -> Access {
             };
             let allowed = match request.uri().path() {
                 "/open/crons/views" => has("crons") || has("crons:read"),
+                "/open/system/notify" => {
+                    request.method() == axum::http::Method::PUT && has("system")
+                }
                 "/open/system/notify-log" => has("system") && app["name"] == "system",
                 _ => false,
             };

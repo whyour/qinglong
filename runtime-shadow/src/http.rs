@@ -17,6 +17,7 @@ use std::{env, error::Error, sync::Arc};
 #[derive(Clone)]
 struct HttpState {
     preferences: Database,
+    database: std::path::PathBuf,
     prefix: String,
     env_js: Arc<str>,
     english_default: bool,
@@ -46,6 +47,7 @@ pub(super) fn router(db: Database) -> Result<Router, Box<dyn Error>> {
         .find_map(|k| env::var(k).ok().filter(|s| !s.is_empty()))
         .unwrap_or_default();
     let state = HttpState {
+        database: db.path.clone(),
         preferences: Database {
             path: db.path.with_file_name("keyv.sqlite"),
             slots: db.slots.clone(),
@@ -121,107 +123,126 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
         });
     let path = request.uri().path().to_owned();
     let lower = path.to_ascii_lowercase();
-    let mut response =
-        if path != lower && (lower.starts_with("/api/") || lower.starts_with("/open/")) {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"code":400, "message":"Invalid path format"})),
-            )
-                .into_response()
+    let mut response = if path != lower
+        && (lower.starts_with("/api/") || lower.starts_with("/open/"))
+    {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"code":400, "message":"Invalid path format"})),
+        )
+            .into_response()
+    } else {
+        let prefixed = !state.prefix.is_empty()
+            && path
+                .strip_prefix(&state.prefix)
+                .is_some_and(|s| s.starts_with('/'));
+        let mut route = if prefixed {
+            &path[state.prefix.len()..]
         } else {
-            let prefixed = !state.prefix.is_empty()
-                && path
-                    .strip_prefix(&state.prefix)
-                    .is_some_and(|s| s.starts_with('/'));
-            let mut route = if prefixed {
-                &path[state.prefix.len()..]
-            } else {
-                &path
-            };
-            if matches!(
-                route,
-                "/api/apps/"
-                    | "/api/user/"
-                    | "/api/crons/views/"
-                    | "/open/crons/views/"
-                    | "/open/system/notify-log/"
-                    | "/api/user/ip-blacklist/"
-                    | "/api/user/notification/"
-                    | "/api/user/login-log/"
-                    | "/api/system/notify-log/"
-                    | "/api/user/logout/"
-                    | "/api/user/two-factor/init/"
-                    | "/api/user/two-factor/active/"
-                    | "/api/user/two-factor/deactivate/"
-            ) {
-                route = route.trim_end_matches('/');
-            }
-            if prefixed {
-                // The Node base-path rewrite uses getToken's legacy platform normalization.
-                let auth = request.headers_mut().remove(header::AUTHORIZATION);
-                if let Some(bearer) = auth
-                    .as_ref()
-                    .and_then(|h| h.to_str().ok())
-                    .and_then(|s| s.strip_prefix("Bearer "))
-                {
-                    let token = bearer
-                        .replacen("mobile-", "", 1)
-                        .replacen("desktop-", "", 1);
-                    if let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}")) {
-                        request.headers_mut().insert(header::AUTHORIZATION, value);
-                    }
+            &path
+        };
+        if matches!(
+            route,
+            "/api/apps/"
+                | "/api/user/"
+                | "/api/crons/views/"
+                | "/open/crons/views/"
+                | "/open/system/notify-log/"
+                | "/api/user/ip-blacklist/"
+                | "/api/user/notification/"
+                | "/api/user/avatar/"
+                | "/api/user/login-log/"
+                | "/api/system/notify-log/"
+                | "/api/system/notify/"
+                | "/api/user/logout/"
+                | "/api/user/two-factor/init/"
+                | "/api/user/two-factor/active/"
+                | "/api/user/two-factor/deactivate/"
+        ) {
+            route = route.trim_end_matches('/');
+        }
+        // Static images use file metadata and streaming bodies, not the JSON ETag adapter.
+        if retrieval
+            && let Some(name) = route.strip_prefix("/api/static/")
+            && let Some(image) =
+                panel::avatar::read(&state.database, name, request.headers(), head, no_cache).await
+        {
+            return image;
+        }
+        if prefixed {
+            // The Node base-path rewrite uses getToken's legacy platform normalization.
+            let auth = request.headers_mut().remove(header::AUTHORIZATION);
+            if let Some(bearer) = auth
+                .as_ref()
+                .and_then(|h| h.to_str().ok())
+                .and_then(|s| s.strip_prefix("Bearer "))
+            {
+                let token = bearer
+                    .replacen("mobile-", "", 1)
+                    .replacen("desktop-", "", 1);
+                if let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}")) {
+                    request.headers_mut().insert(header::AUTHORIZATION, value);
                 }
             }
-            // These handlers ignore query strings. Preserve them for the inner service.
-            let target = match request.uri().query() {
-                Some(query) => format!("{route}?{query}"),
-                None => route.to_owned(),
-            };
-            let Ok(uri) = target.parse::<Uri>() else {
-                return StatusCode::BAD_REQUEST.into_response();
-            };
-            *request.uri_mut() = uri;
-            if panel::initialization::is_credential_request(&request)
-                || (request.method() == Method::PUT && request.uri().path() == "/api/user")
-                || (matches!(*request.method(), Method::PUT | Method::DELETE)
-                    && request.uri().path() == "/api/user/ip-blacklist")
-            {
-                request.extensions_mut().insert(english(&state).await);
-            }
-            if head {
-                *request.method_mut() = Method::GET;
-            }
-            let mut res = next.run(request).await;
-            if let Some(reason) = res.headers_mut().remove("x-ql-auth-error") {
-                let en = english(&state).await;
-                let msg = match (reason.to_str().unwrap_or(""), en) {
-                    ("credentials_required", true) => "Please login first",
-                    ("credentials_required", false) => "请先登录",
-                    ("credentials_bad_scheme", true) => "Access denied",
-                    ("credentials_bad_scheme", false) => "暂无权限",
-                    (_, true) => "Token expired",
-                    (_, false) => "Token 已失效",
-                };
-                res = (
-                    StatusCode::UNAUTHORIZED,
-                    Json(json!({"code":401,"message":msg})),
-                )
-                    .into_response();
-            }
-            if res.status() == StatusCode::INTERNAL_SERVER_ERROR {
-                let msg = if english(&state).await {
-                    "Unknown error"
-                } else {
-                    "未知错误"
-                };
-                res = (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"code":500,"message":msg})),
-                )
-                    .into_response();
-            }
-            res
+        }
+        // These handlers ignore query strings. Preserve them for the inner service.
+        let target = match request.uri().query() {
+            Some(query) => format!("{route}?{query}"),
+            None => route.to_owned(),
         };
+        let Ok(uri) = target.parse::<Uri>() else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        *request.uri_mut() = uri;
+        if panel::initialization::is_credential_request(&request)
+            || (request.method() == Method::PUT
+                && matches!(
+                    request.uri().path(),
+                    "/api/user"
+                        | "/api/user/notification"
+                        | "/api/user/avatar"
+                        | "/api/system/notify"
+                        | "/open/system/notify"
+                ))
+            || (matches!(*request.method(), Method::PUT | Method::DELETE)
+                && request.uri().path() == "/api/user/ip-blacklist")
+        {
+            request.extensions_mut().insert(english(&state).await);
+        }
+        if head {
+            *request.method_mut() = Method::GET;
+        }
+        let mut res = next.run(request).await;
+        if let Some(reason) = res.headers_mut().remove("x-ql-auth-error") {
+            let en = english(&state).await;
+            let msg = match (reason.to_str().unwrap_or(""), en) {
+                ("credentials_required", true) => "Please login first",
+                ("credentials_required", false) => "请先登录",
+                ("credentials_bad_scheme", true) => "Access denied",
+                ("credentials_bad_scheme", false) => "暂无权限",
+                (_, true) => "Token expired",
+                (_, false) => "Token 已失效",
+            };
+            res = (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"code":401,"message":msg})),
+            )
+                .into_response();
+        }
+        if res.status() == StatusCode::INTERNAL_SERVER_ERROR {
+            let msg = if english(&state).await {
+                "Unknown error"
+            } else {
+                "未知错误"
+            };
+            res = (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"code":500,"message":msg})),
+            )
+                .into_response();
+        }
+        res
+    };
     response.headers_mut().insert(
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
         HeaderValue::from_static("*"),

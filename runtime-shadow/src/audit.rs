@@ -42,18 +42,11 @@ pub(super) fn record(
     prune_logins(db)
 }
 
-// Do not accept a cutover that would silently drop configured notifications.
+// Keep the legacy guard for unknown channels until their adapter exists.
 pub(super) fn needs_sender(db: &Connection) -> Result<bool> {
-    db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM Auths WHERE type='notification'
-        AND COALESCE(json_extract(info,'$.type'),'') <> '')",
-        [],
-        |r| r.get(0),
-    )
+    Ok(super::notifications::saved(db)?.is_some_and(|v| !super::notifications::supported(&v)))
 }
 
-// With no channel selected, develop still logs an unsuccessful system send.
-// A notification audit is best effort, independent of the session commit.
 pub(super) fn notify(
     db: &mut Connection,
     now: u64,
@@ -94,11 +87,32 @@ pub(super) fn notify(
             format!("你于{stamp}在{address} {device}端 {result}，ip地址 {ip}"),
         )
     };
+    let config = super::notifications::saved(db)?.unwrap_or(Value::Null);
+    super::notifications::background(db, title, content, english, config);
+    Ok(())
+}
+
+fn bounded(text: &str, limit: usize) -> String {
+    let chars = text.encode_utf16().take(limit).collect::<Vec<_>>();
+    String::from_utf16_lossy(&chars)
+}
+
+pub(super) fn delivery(
+    db: &mut Connection,
+    title: &str,
+    content: &str,
+    channel: &str,
+    success: bool,
+) -> Result<()> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
     let tx = db.transaction()?;
     insert(
         &tx,
         "notifyLog",
-        json!({"timestamp":now,"title":title,"content":content,"status":1,"notifyType":"","source":"system","scriptName":""}),
+        json!({"timestamp":now,"title":bounded(title,512),"content":bounded(content,8192),"status":u8::from(!success),"notifyType":bounded(channel,64),"source":"system","scriptName":""}),
     )?;
     tx.execute(
         "DELETE FROM Auths WHERE type='notifyLog' AND id IN

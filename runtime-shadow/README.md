@@ -36,9 +36,17 @@ TS_NODE_PROJECT=back/tsconfig.json node -r ts-node/register/transpile-only --tes
 
 独立 HTTP 支持 `POST /api/user/login` 和 `PUT /api/user/two-factor/login`。两个入口分别限制每个来源 15 分钟内 100 次和 20 次请求，共享失败退避。每个入口最多记录一万个活跃来源，容量满时新来源返回 503。窗口和退避均为进程内状态。初始化、改密和登录共用一个密码计算名额。验证后在写锁内重新获取凭据、黑名单和挑战，使用同一事务写入会话、动态码使用记录、恢复副本和登录日志。默认会话期限为普通登录 20 天、双因素登录 60 天，可用 `JWT_EXPIRES_IN` 覆盖。
 
-地址查询使用项目 ip2region 的两个离线数据文件。默认目录为 `$QL_DIR/node_modules/ip2region/data`，部署在其他位置时设置 `QL_IP_REGION_DIR`。读取失败会产生空地址。未配置通知渠道时保留原版发送失败的审计记录。已配置渠道时原生登录返回 503，须留在 Node 入口。登录日志和通知日志分别保留最近 100 条和 200 条。
+地址查询使用项目 ip2region 的两个离线数据文件。默认目录为 `$QL_DIR/node_modules/ip2region/data`，部署在其他位置时设置 `QL_IP_REGION_DIR`。读取失败会产生空地址。未配置通知渠道时保留原版发送失败的审计记录。已知渠道在登录事务完成后异步发送，无法识别的渠道仍阻止原生登录并返回 503。登录日志和通知日志分别保留最近 100 条和 200 条。
 
-`GET/HEAD /open/crons/views` 接受 crons 和 crons:read 权限。`GET/HEAD /open/system/notify-log` 的应用访问仅限内置 system 应用且须有 system 权限。每次请求检查 Keyv 内实际令牌、有效期和权限。其余开放路径仍在 Node。
+`GET/HEAD /open/crons/views` 接受 crons 和 crons:read 权限。`GET/HEAD /open/system/notify-log` 的应用访问仅限内置 system 应用且须有 system 权限。`PUT /open/system/notify` 允许有 system 范围的应用发送消息。每次请求检查 Keyv 内实际令牌、有效期和权限。其余开放路径仍在 Node。
+
+### 通知与头像
+
+独立 HTTP 在 `PUT /api/user/notification` 先试发再保存。清空配置无需试发。`PUT /api/system/notify` 使用当前配置。配置更新和头像上传均在耗时操作结束后、SQLite 写事务内复核设备会话。若期间退出，延迟写入返回 401。已送达的测试消息无法撤回。
+
+通知使用短时 `/usr/bin/curl` 进程，要求支持 HTTPS、SMTP、SMTPS 和 TLS 验证。配置与凭据走标准输入。SMTP 服务目录默认读 `$QL_DIR/node_modules/nodemailer/dist/well-known/services.json`，可通过 `QL_SMTP_SERVICES` 指向随镜像提供的等价 JSON。原生发送不启动 Node。最多并发 4 个投递，每个请求连接超时 5 秒、总超时 10 秒、响应上限 1 MiB，不跟随重定向。达到并发上限时，主动发送返回 503，后台通知记录失败。登录无需等待投递。进程异常退出时未完成的后台投递没有持久化重试保证。
+
+`PUT /api/user/avatar` 读取 multipart 的单个 avatar 字段，文件最多 5 MiB，整个请求最多 6 MiB，最多并发两次上传。文件写入数据库目录的同级 upload 目录。在更新 Keyv 和恢复副本前完成分块写入，事务提交前发布文件。提交失败会尝试删除新文件，强杀可能遗留未引用文件。保留旧头像供回切使用。`GET/HEAD /api/static/<文件名>` 只读取本目录的常规图片文件，支持缓存验证和单段范围。AVIF 读取沿用基线的 `application/octet-stream`。
 
 ## 逐接口验收
 
@@ -47,6 +55,8 @@ TS_NODE_PROJECT=back/tsconfig.json node -r ts-node/register/transpile-only --tes
 ```sh
 node runtime-shadow/migration-gate.cjs /tmp/panel-routes.json --require-native
 ```
+
+通知测试默认只访问回环可配置端点。完整 25 类、33 组对照只在无外网的 dev 测试容器中执行。将 `notification-fixture.cjs` 中 fixed 列出的所有域名解析到 127.0.0.1，使用覆盖这些域名的临时测试证书。把 `QL_NOTIFY_FIXTURE_TLS` 指向含 server.key 和 server.crt 的临时目录，`NODE_EXTRA_CA_CERTS` 和 `CURL_CA_BUNDLE` 均指向该证书，`QL_SMTP_SERVICES` 指向镜像的邮件目录文件。测试启动容器内的 443 和 465 监听器，要求网络接口只有 lo。证书、临时凭据和配置在测试后销毁。这里验证请求、模拟回复和落库，未验证第三方真实送达。
 
 退出码 2 表示报告已生成，仍有路由缺少原生成功样本。测试本身失败时退出码为 1。完整切换还须单独验证写入、副作用、恢复、长连接和服务退出。
 

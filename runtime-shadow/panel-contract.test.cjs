@@ -49,7 +49,7 @@ function request(address, pathname, method, headers = {}, body) {
 
 test(
   'production Node and Rust panel reads share the live panel session contract',
-  { timeout: 120000 },
+  { timeout: 180000 },
   async (t) => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ql-panel-'));
     const secret = randomBytes(32).toString('hex');
@@ -638,6 +638,28 @@ test(
       user,
       nativeResponses,
       secret,
+      setLang,
+      reference,
+    });
+    await require('./notification-contract.cjs')(t, {
+      addresses,
+      save,
+      user,
+      token,
+      auth,
+      request,
+      nativeResponses,
+      reference,
+      setLang,
+    });
+    await require('./avatar-contract.cjs')(t, {
+      addresses,
+      save,
+      token,
+      auth,
+      request,
+      nativeResponses,
+      dir,
       setLang,
       reference,
     });

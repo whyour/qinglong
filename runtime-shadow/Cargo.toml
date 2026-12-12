@@ -7,6 +7,9 @@ publish = false
 [dependencies]
 data-encoding = "2.9"
 percent-encoding = "2.3"
+httpdate = "1"
+libc = "0.2"
+futures-util = { version = "0.3", default-features = false }
 flate2 = "1.1.5"
 form_urlencoded = "1.2"
 base64 = "0.22"
@@ -14,11 +17,11 @@ ryu-js = "1.0.4"
 ring = "0.17"
 scrypt = { version = "0.11", default-features = false }
 subtle = "2.6"
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "json"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "json", "multipart"] }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 jsonwebtoken = { version = "9", default-features = false }
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "net", "rt", "signal", "sync"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "signal", "sync", "fs", "io-util"] }

@@ -1,5 +1,6 @@
 #[path = "account.rs"]
 mod account;
+pub(crate) use account::avatar;
 #[path = "initialization.rs"]
 pub(crate) mod initialization;
 #[path = "open_read.rs"]
@@ -74,6 +75,25 @@ pub(super) fn router(db: Database, native: bool) -> Result<Router, Box<dyn Error
                     initialization::gate,
                 )),
             )
+            .route(
+                "/api/user/notification",
+                put(account::notifications::configure),
+            )
+            .route(
+                "/api/user/avatar",
+                put(avatar::upload).layer(axum::extract::DefaultBodyLimit::max(6 * 1024 * 1024)),
+            )
+            .route(
+                "/api/static/{*name}",
+                get(|| async {
+                    (
+                        StatusCode::NOT_FOUND,
+                        PanelJson(json!({"code":404,"message":"Not Found"})),
+                    )
+                }),
+            )
+            .route("/api/system/notify", put(account::notifications::send))
+            .route("/open/system/notify", put(account::notifications::send))
             .route("/open/crons/views", get(views))
             .route(
                 "/open/system/notify-log",
@@ -309,7 +329,10 @@ async fn authenticate(
             | "/api/user/two-factor/deactivate"
             | "/api/user/two-factor/init"
             | "/api/user/two-factor/active"
-    ) || (request.uri().path() == "/api/user" && request.method() == axum::http::Method::PUT)
+    ) || (matches!(
+        request.uri().path(),
+        "/api/user" | "/api/user/notification" | "/api/user/avatar"
+    ) && request.method() == axum::http::Method::PUT)
         || (request.uri().path() == "/api/user/ip-blacklist"
             && matches!(
                 *request.method(),
