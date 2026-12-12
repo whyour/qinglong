@@ -1,10 +1,10 @@
 import { defineConfig } from '@umijs/max';
-const CompressionPlugin = require('compression-webpack-plugin');
 
 const baseUrl = process.env.QlBaseUrl || '/';
 export default defineConfig({
   hash: true,
-  jsMinifier: 'terser',
+  utoopack: {},
+  plugins: ['./scripts/utoopack-gzip.cjs'],
   antd: {},
   locale: {
     antd: true,
@@ -23,23 +23,11 @@ export default defineConfig({
       pathRewrite: { [`^${baseUrl}api`]: '/api' },
     },
   },
-  chainWebpack: ((config: any) => {
-    if (process.env.NODE_ENV === 'production') {
-      config.plugin('compression-webpack-plugin').use(
-        new CompressionPlugin({
-          algorithm: 'gzip',
-          test: new RegExp('\\.(js|css)$'),
-          threshold: 10240,
-          minRatio: 0.6,
-        }),
-      );
-    }
-  }) as any,
   headScripts: [`./api/env.js`],
   copy: [
     {
       from: 'node_modules/monaco-editor/min/vs',
-      to: 'static/dist/monaco-editor/min/vs',
+      to: 'monaco-editor/min/vs',
     },
   ],
   npmClient: 'pnpm',
