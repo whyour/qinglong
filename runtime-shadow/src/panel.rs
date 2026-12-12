@@ -1,0 +1,261 @@
+use super::{Database, open, views};
+use axum::{
+    Extension, Json, Router,
+    extract::{Request, State},
+    http::{HeaderMap, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
+use rusqlite::OptionalExtension;
+use serde_json::{Map, Value, json};
+use std::{
+    env,
+    error::Error,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Clone)]
+struct Sessions {
+    db: Database,
+    key: Arc<DecodingKey>,
+    validation: Arc<Validation>,
+}
+
+pub(super) fn router(db: Database, native: bool) -> Result<Router, Box<dyn Error>> {
+    let secret = env::var("JWT_SECRET")?;
+    if secret.is_empty() || secret.contains("-----BEGIN ") {
+        return Err("panel mode requires a symmetric JWT_SECRET".into());
+    }
+    let mut validation = Validation::new(Algorithm::HS384);
+    // Match Node's exact numeric-date checks, including no clock tolerance.
+    validation.validate_exp = false;
+    validation.validate_aud = false;
+    validation.required_spec_claims.clear();
+    let store = Database {
+        path: db.path.with_file_name("keyv.sqlite"),
+        slots: db.slots.clone(),
+    };
+    open(&store.path)?.prepare("SELECT value FROM keyv WHERE key=?1")?;
+    let sessions = Sessions {
+        db: store,
+        key: Arc::new(DecodingKey::from_secret(secret.as_bytes())),
+        validation: Arc::new(validation),
+    };
+    let prefix = if native { "/api" } else { "/panel/v1" };
+    let mut routes = Router::new()
+        .route(&format!("{prefix}/user"), get(profile))
+        .route(&format!("{prefix}/user/ip-blacklist"), get(blacklist))
+        .route(&format!("{prefix}/crons/views"), get(views));
+    if !native {
+        routes = routes.route(
+            "/panel/v1/session",
+            get(|| async { StatusCode::NO_CONTENT }),
+        );
+    }
+    Ok(routes
+        .route_layer(middleware::from_fn_with_state(sessions, authenticate))
+        .with_state(db))
+}
+
+fn platform(headers: &HeaderMap) -> &'static str {
+    let ua = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if [
+        "windows",
+        "win32",
+        "win64",
+        "wow32",
+        "wow64",
+        "macintosh",
+        "macintel",
+        "x11",
+    ]
+    .iter()
+    .any(|s| ua.contains(s))
+    {
+        return "desktop";
+    }
+    if [
+        "android",
+        "adr",
+        "ios",
+        "iphone",
+        "ipad",
+        "ipod",
+        "iwatch",
+        "openharmony",
+        "mobile",
+    ]
+    .iter()
+    .any(|s| ua.contains(s))
+    {
+        "mobile"
+    } else {
+        "desktop"
+    }
+}
+
+fn denied(reason: &'static str) -> Response {
+    (StatusCode::UNAUTHORIZED, [("x-ql-auth-error", reason)]).into_response()
+}
+
+fn live(auth: &Value, token: &str, platform: &str, now: f64) -> bool {
+    if auth["token"].as_str() == Some(token) {
+        return true;
+    }
+    match &auth["tokens"][platform] {
+        Value::String(value) => value == token,
+        Value::Array(tokens) => tokens.iter().any(|t| {
+            t["value"].as_str() == Some(token)
+                && t.get("expiration")
+                    .is_none_or(|v| v.as_f64().is_some_and(|exp| exp > now))
+        }),
+        _ => false,
+    }
+}
+
+// Only allowlisted public profile fields leave the authentication layer.
+struct Profile(Value);
+
+async fn authenticate(
+    State(sessions): State<Sessions>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let headers = request.headers();
+    let header = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if header.is_empty() {
+        return denied("credentials_required");
+    }
+    let parts: Vec<_> = header.split(' ').collect();
+    if parts.len() != 2 {
+        return denied("invalid_token");
+    }
+    if !parts[0].eq_ignore_ascii_case("Bearer") {
+        return denied("credentials_bad_scheme");
+    }
+    let token = parts[1];
+    if token.is_empty() {
+        return denied("credentials_required");
+    }
+    let Ok(jwt) = decode::<Value>(token, &sessions.key, &sessions.validation) else {
+        return denied("invalid_token");
+    };
+    let valid_at = |now: f64| {
+        jwt.claims["exp"]
+            .as_f64()
+            .is_some_and(|exp| now.floor() < exp)
+            && jwt
+                .claims
+                .get("nbf")
+                .is_none_or(|v| v.as_f64().is_some_and(|nbf| now.floor() >= nbf))
+    };
+    let now = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64()
+    };
+    if !valid_at(now()) {
+        return denied("invalid_token");
+    }
+    if parts[0] != "Bearer" {
+        return denied("credentials_required");
+    }
+    // Node checks the raw JWT first, then getToken removes these legacy markers.
+    // A modified payload/signature is no longer a verified session credential.
+    if token.contains("mobile-") || token.contains("desktop-") {
+        return denied("invalid_token");
+    }
+    let device = platform(headers);
+    let result = sessions
+        .db
+        .read(|conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM keyv WHERE key=?1",
+                    ["keyv:authInfo"],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            raw.map_or(Ok(Value::Null), |raw| {
+                serde_json::from_str(&raw).map_err(|err| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(err),
+                    )
+                })
+            })
+        })
+        .await;
+    let Ok(Json(record)) = result else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let auth = &record["value"];
+    let instant = now();
+    if record["expires"]
+        .as_f64()
+        .is_some_and(|ms| ms < instant.mul_add(1000., 0.).floor())
+        || !valid_at(instant)
+        || !live(auth, token, device, instant)
+    {
+        return denied("invalid_token");
+    }
+    if request.uri().path().ends_with("/session") {
+        return next.run(request).await;
+    }
+    if request.uri().path().ends_with("/ip-blacklist") {
+        let mut ips = Vec::new();
+        if let Some(items) = auth["blockedIps"].as_array() {
+            for item in items.iter().filter_map(Value::as_str) {
+                let lower = item.strip_prefix(':').unwrap_or(item).trim().to_lowercase();
+                let ip = lower
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(&lower);
+                let ip = ip.split('%').next().unwrap_or("");
+                let ip = ip.strip_prefix("::ffff:").unwrap_or(ip);
+                if !ip.is_empty() && !ips.iter().any(|v| v == ip) {
+                    ips.push(ip.to_owned());
+                }
+            }
+        }
+        request.extensions_mut().insert(BlockedIps(ips));
+        return next.run(request).await;
+    }
+    let mut fields = Map::new();
+    for key in ["username", "avatar", "twoFactorActivated"] {
+        if let Some(v) = auth.get(key) {
+            let value = v
+                .as_str()
+                .and_then(|s| s.strip_prefix(':'))
+                .map_or_else(|| v.clone(), |s| json!(s));
+            fields.insert(key.to_owned(), value);
+        }
+    }
+    request
+        .extensions_mut()
+        .insert(Arc::new(Profile(Value::Object(fields))));
+    next.run(request).await
+}
+
+async fn profile(Extension(profile): Extension<Arc<Profile>>) -> Json<Value> {
+    Json(json!({"code":200, "data":profile.0}))
+}
+
+#[derive(Clone)]
+struct BlockedIps(Vec<String>);
+
+async fn blacklist(Extension(ips): Extension<BlockedIps>) -> Json<Value> {
+    Json(json!({"code":200,"data":ips.0}))
+}

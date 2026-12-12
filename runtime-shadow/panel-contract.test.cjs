@@ -1,0 +1,583 @@
+const assert = require('node:assert/strict');
+const { spawn, execFileSync } = require('node:child_process');
+const { randomBytes } = require('node:crypto');
+const { once } = require('node:events');
+const fs = require('node:fs/promises');
+const http = require('node:http');
+const { createRequire } = require('node:module');
+const path = require('node:path');
+const os = require('node:os');
+const readline = require('node:readline');
+const test = require('node:test');
+const jwt = require('jsonwebtoken');
+
+function request(address, pathname, method, headers = {}, body) {
+  const destination =
+    typeof address === 'number'
+      ? { host: '127.0.0.1', port: address }
+      : { socketPath: address };
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        ...destination,
+        path: pathname,
+        method,
+        headers:
+          body === undefined
+            ? headers
+            : { 'content-length': Buffer.byteLength(body), ...headers },
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('error', reject);
+        res.on('end', () =>
+          resolve({
+            status: res.statusCode,
+            body: Buffer.concat(chunks).toString(),
+            contentType: res.headers['content-type'],
+            length: res.headers['content-length'],
+            etag: res.headers.etag,
+          }),
+        );
+      },
+    );
+    req.on('error', reject);
+    req.setTimeout(8000, () => req.destroy(new Error('Request timed out')));
+    req.end(body);
+  });
+}
+
+test(
+  'production Node and Rust panel reads share the live panel session contract',
+  { timeout: 120000 },
+  async (t) => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ql-panel-'));
+    const secret = randomBytes(32).toString('hex');
+    Object.assign(process.env, {
+      QL_DIR: dir,
+      QL_DATA_DIR: dir,
+      JWT_SECRET: secret,
+      NODE_ENV: 'production',
+      QlBaseUrl: '/panel',
+    });
+    delete process.env.QL_EXPERIMENTAL_RUST_HTTP_SOCKET;
+    await fs.mkdir(path.join(dir, 'db'));
+    await fs.writeFile(path.join(dir, '.env'), '');
+    require('reflect-metadata');
+    const express = require('express');
+    const { Container } = require('typedi');
+    const { sequelize } = require('../back/data');
+    const { CrontabViewModel } = require('../back/data/cronView');
+    const { shareStore, keyvStore } = require('../back/shared/store');
+    const { setLang } = require('../back/shared/i18n');
+    const { default: loader } = require('../back/loaders/express');
+    Container.set('logger', console);
+    const servers = [];
+    const addresses = {};
+    const reference =
+      process.env.QL_PANEL_BASELINE_ROOT &&
+      createRequire(
+        path.join(process.env.QL_PANEL_BASELINE_ROOT, 'package.json'),
+      );
+    if (reference) {
+      reference('typedi').Container.set('logger', console);
+      t.after(async () => {
+        await reference('./back/shared/store').keyvStore.disconnect();
+        await reference('./back/data').sequelize.close();
+      });
+    }
+    let child;
+    let exited;
+    const stopRust = async () => {
+      if (child && child.exitCode === null && !child.signalCode)
+        child.kill('SIGTERM');
+      if (exited) await exited;
+    };
+    t.after(async () => {
+      await stopRust();
+      await Promise.all(
+        servers.map(
+          (server) => new Promise((resolve) => server.close(resolve)),
+        ),
+      );
+      await keyvStore.disconnect();
+      await sequelize.close();
+      await fs.rm(dir, { recursive: true, force: true });
+    });
+    await sequelize.sync();
+    await require('../back/data/system').SystemModel.create({
+      type: 'notification',
+      info: {},
+    });
+    const profile = {
+      username: ':fixture',
+      avatar: '/avatar/青.png',
+      twoFactorActivated: false,
+    };
+    const user = {
+      ...profile,
+      password: 'fixture-private',
+      twoFactorSecret: 'private-seed',
+    };
+    await shareStore.updateAuthInfo(user);
+    const binary =
+      process.env.QL_SHADOW_BIN ||
+      path.join(__dirname, 'target/release/qinglong-runtime-shadow');
+    child = spawn(binary, ['--panel', path.join(dir, 'db/database.sqlite')], {
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    exited = once(child, 'exit');
+    const lines = readline.createInterface({ input: child.stdout });
+    const socket = await Promise.race([
+      once(lines, 'line').then(([s]) => s),
+      exited.then(() => {
+        throw new Error('Rust panel failed to start');
+      }),
+    ]);
+    assert.equal((await fs.stat(path.dirname(socket))).mode & 0o777, 0o700);
+    const native = spawn(
+      binary,
+      ['--http', path.join(dir, 'db/database.sqlite'), '0'],
+      { stdio: ['ignore', 'pipe', 'inherit'] },
+    );
+    const nativeExit = once(native, 'exit');
+    t.after(async () => {
+      if (native.exitCode === null && !native.signalCode)
+        native.kill('SIGTERM');
+      await nativeExit;
+    });
+    const nativeLines = readline.createInterface({ input: native.stdout });
+    const [listen] = await Promise.race([
+      once(nativeLines, 'line'),
+      nativeExit.then(() => {
+        throw Error('native HTTP startup failed');
+      }),
+    ]);
+    assert.match(listen, /^127\.0\.0\.1:\d+$/);
+    addresses.native = Number(listen.split(':')[1]);
+    await setLang('zh');
+    for (const name of ['node', 'experiment']) {
+      if (name === 'experiment')
+        process.env.QL_EXPERIMENTAL_RUST_HTTP_SOCKET = socket;
+      const app = express();
+      const install =
+        name === 'node' && reference
+          ? reference('./back/loaders/express').default
+          : loader;
+      install({ app });
+      const server = app.listen(0, '127.0.0.1');
+      servers.push(server);
+      await once(server, 'listening');
+      addresses[name] = server.address().port;
+    }
+    const compare = async (pathname, headers, expected, method = 'GET') => {
+      const [original, experiment] = await Promise.all(
+        ['node', 'experiment'].map((name) =>
+          request(addresses[name], pathname, method, headers),
+        ),
+      );
+      assert.equal(original.status, expected, 'Node status: ' + original.body);
+      assert.deepEqual(experiment, original);
+      const route = pathname
+        .split('?')[0]
+        .replace(/^\/panel/, '')
+        .replace(/\/$/, '');
+      if (
+        [
+          '/api/user',
+          '/api/user/ip-blacklist',
+          '/api/crons/views',
+          '/api/env.js',
+        ].includes(route) &&
+        ['GET', 'HEAD'].includes(method)
+      ) {
+        const direct = await request(
+          addresses.native,
+          pathname,
+          method,
+          headers,
+        );
+        assert.deepEqual(direct, original, 'native ' + method + ' ' + pathname);
+      }
+      return (
+        original.body &&
+        (original.contentType?.startsWith('application/json')
+          ? JSON.parse(original.body)
+          : original.body)
+      );
+    };
+    const now = Math.floor(Date.now() / 1000);
+    const sign = (claims, algorithm = 'HS384', key = secret) =>
+      jwt.sign(claims, key, { algorithm });
+    const token = sign({ exp: now + 3600 });
+    const auth = { authorization: 'Bearer ' + token };
+    const save = (info) => shareStore.updateAuthInfo({ ...user, ...info });
+    const who = '/api/user';
+    const views = '/api/crons/views';
+    await t.test(
+      'profile allowlist, Keyv escaping, HEAD, ETag and base URL',
+      async () => {
+        await save({
+          tokens: { desktop: [{ value: token, expiration: now + 3600 }] },
+        });
+        for (const p of [who, who + '/', '/panel/api/user?tab=info']) {
+          assert.deepEqual((await compare(p, auth, 200)).data, profile);
+        }
+        await compare(
+          '/panel/api/user',
+          { authorization: 'Bearer desktop-' + token },
+          200,
+        );
+        await compare(
+          '/panel/api/user',
+          { authorization: 'Basic fixture' },
+          401,
+        );
+        await compare(
+          '/panel/api/user',
+          { authorization: 'bearer ' + token },
+          401,
+        );
+        await compare(who, auth, 200, 'HEAD');
+        const first = await request(addresses.node, who, 'GET', auth);
+        await compare(who, { ...auth, 'if-none-match': first.etag }, 304);
+      },
+    );
+    await t.test(
+      'empty and populated live views match the Sequelize projection',
+      async () => {
+        assert.deepEqual((await compare(views, auth, 200)).data, []);
+        await CrontabViewModel.create({
+          name: '夜间',
+          position: 9,
+          filters: [],
+          sorts: [],
+        });
+        assert.equal(
+          (await compare(views + '/?q=1', auth, 200)).data[0].name,
+          '夜间',
+        );
+        await compare(views, auth, 200, 'HEAD');
+      },
+    );
+    await t.test(
+      'platform and legacy session formats, edits and revocation',
+      async () => {
+        await save({ tokens: { mobile: token } });
+        await compare(who, { ...auth, 'user-agent': 'iPhone Mobile' }, 200);
+        await compare(who, { ...auth, 'user-agent': 'Macintosh Mobile' }, 401);
+        await save({ token });
+        await compare(who, { ...auth, 'user-agent': 'OpenHarmony' }, 200);
+        await save({
+          tokens: { desktop: [{ value: token, expiration: now - 1 }] },
+        });
+        await compare(who, auth, 401);
+        await save({ tokens: { desktop: [{ value: token }] } });
+        await compare(views, auth, 200);
+        await save({ tokens: {} });
+        await compare(views, auth, 401);
+      },
+    );
+    await t.test(
+      'signature, algorithm, numeric dates and production localization',
+      async () => {
+        for (const invalid of [
+          sign({ exp: now - 1 }),
+          sign({ exp: now + 3600, nbf: now + 300 }),
+          sign({}),
+          sign({ exp: now + 3600 }, 'HS256'),
+          sign({ exp: now + 3600 }, 'HS384', 'fixture-other'),
+        ]) {
+          await save({ token: invalid });
+          await compare(who, { authorization: 'Bearer ' + invalid }, 401);
+        }
+        await save({ token });
+        for (const lang of ['zh', 'en']) {
+          await setLang(lang);
+          if (reference)
+            await reference('./back/shared/i18n').setLang(lang, false);
+          for (const header of [
+            '',
+            'Basic fixture',
+            'Bearer',
+            'Bearer invalid',
+            'bearer ' + token,
+            'Bearer desktop-' + token,
+          ]) {
+            await compare(views, { authorization: header }, 401);
+          }
+        }
+      },
+    );
+    await t.test(
+      'native HTTP serves the public environment and authenticated IP projections',
+      async () => {
+        for (const base of ['', '/panel']) {
+          const script = await compare(base + '/api/env.js', {}, 200);
+          assert.match(script, /window.__ENV__QlBaseUrl="\/panel\/"/);
+          assert.ok(!script.includes(secret));
+          await compare(base + '/api/env.js', {}, 200, 'HEAD');
+          await save({
+            token,
+            blockedIps: [
+              ' ::FFFF:192.0.2.8 ',
+              '192.0.2.8',
+              '[fe80::1%eth0]',
+              '::1',
+              '::ffff:192.0.2.8',
+              '',
+            ],
+          });
+          assert.deepEqual(
+            (await compare(base + '/api/user/ip-blacklist/', auth, 200)).data,
+            ['192.0.2.8', 'fe80::1', '::1'],
+          );
+        }
+        for (const url of ['/panel/v1/session', '/panel/v1/password/check']) {
+          assert.equal(
+            (await request(addresses.native, url, 'GET', auth)).status,
+            404,
+          );
+        }
+        assert.equal(
+          (
+            await request(
+              addresses.native,
+              '/panel/v1/password/check',
+              'POST',
+              { 'content-type': 'application/json' },
+              '{}',
+            )
+          ).status,
+          404,
+        );
+      },
+    );
+    await t.test(
+      'registered protected methods require a session before business dispatch',
+      async (t) => {
+        const inventory = path.join(dir, 'routes.json');
+        execFileSync(
+          process.execPath,
+          [
+            '-r',
+            'ts-node/register/transpile-only',
+            path.join(__dirname, 'route-inventory.cjs'),
+            inventory,
+          ],
+          { timeout: 30000 },
+        );
+        const rows = JSON.parse(await fs.readFile(inventory, 'utf8'));
+        const { apiWhiteList } = require('../back/config').default;
+        const protectedRows = rows.filter(
+          (row) => !apiWhiteList.includes(row.path),
+        );
+        assert.equal(rows.length, 163);
+        for (const row of protectedRows) {
+          const url = row.path.replace(/:\w+/g, '1');
+          const original = await request(addresses.node, url, row.method);
+          const candidate = await request(
+            addresses.experiment,
+            url,
+            row.method,
+          );
+          assert.equal(original.status, 401, row.method + ' ' + row.path);
+          assert.deepEqual(candidate, original, row.method + ' ' + row.path);
+        }
+        t.diagnostic(
+          protectedRows.length +
+            ' protected method/path pairs matched across ' +
+            new Set(rows.map((r) => r.module)).size +
+            ' modules',
+        );
+      },
+    );
+    await t.test(
+      'ordinary protected reads and mutations use the Rust session gate',
+      async () => {
+        await save({ token, blockedIps: [] });
+        const headers = { ...auth, 'content-type': 'application/json' };
+        for (const method of ['PUT', 'DELETE']) {
+          const perform = (port) =>
+            request(
+              port,
+              '/api/user/ip-blacklist',
+              method,
+              headers,
+              JSON.stringify({ ip: '192.0.2.21' }),
+            );
+          await save({
+            token,
+            blockedIps: method === 'DELETE' ? ['192.0.2.21'] : [],
+          });
+          const original = await perform(addresses.node);
+          await save({
+            token,
+            blockedIps: method === 'DELETE' ? ['192.0.2.21'] : [],
+          });
+          const candidate = await perform(addresses.experiment);
+          assert.equal(JSON.parse(original.body).code, 200);
+          assert.deepEqual(candidate, original);
+          const expected = method === 'PUT' ? ['192.0.2.21'] : [];
+          assert.deepEqual(
+            (await compare('/api/user/ip-blacklist', auth, 200)).data,
+            expected,
+          );
+        }
+      },
+    );
+    await t.test(
+      'Open API read scopes retain their Node authorization policy',
+      async () => {
+        const value = randomBytes(32).toString('hex');
+        await shareStore.updateApps([
+          {
+            name: 'fixture',
+            scopes: ['crons:read'],
+            tokens: [{ value, expiration: now + 3600 }],
+          },
+        ]);
+        const header = { authorization: 'Bearer ' + value };
+        await compare('/open/crons/views', header, 200);
+        await compare('/open/envs', header, 401);
+        await shareStore.updateApps([]);
+        await compare('/open/crons/views', header, 401);
+      },
+    );
+    await t.test(
+      'credential verification preserves legacy and scrypt formats and the two-factor challenge',
+      async () => {
+        const { hashPassword } = require('../back/shared/password');
+        const { authenticator } = require('@otplib/preset-default');
+        const seed = authenticator.generateSecret();
+        const expected = '口令:fixture';
+        const stored = await hashPassword(expected);
+        const credentials = { username: user.username, password: expected };
+        const send = (port, route, body) =>
+          request(
+            port,
+            '/api/user/' + route,
+            route === 'login' ? 'POST' : 'PUT',
+            { 'content-type': 'application/json' },
+            JSON.stringify(body),
+          );
+        for (const port of [addresses.node, addresses.experiment]) {
+          await save({
+            password: stored,
+            twoFactorActivated: true,
+            twoFactorSecret: seed,
+          });
+          assert.equal(
+            JSON.parse(
+              (
+                await send(port, 'login', {
+                  ...credentials,
+                  password: 'incorrect',
+                })
+              ).body,
+            ).code,
+            400,
+          );
+          assert.equal(
+            JSON.parse((await send(port, 'login', credentials)).body).code,
+            420,
+          );
+          const success = await send(port, 'two-factor/login', {
+            ...credentials,
+            code: authenticator.generate(seed),
+          });
+          const reply = JSON.parse(success.body);
+          assert.equal(reply.code, 200);
+          await compare(
+            who,
+            { authorization: 'Bearer ' + reply.data.token },
+            200,
+          );
+        }
+      },
+    );
+    await t.test(
+      'Node login, current session and logout are compatible across the handoff',
+      async () => {
+        await save({});
+        const local = addresses.experiment;
+        const login = await request(
+          local,
+          '/api/user/login',
+          'POST',
+          { 'content-type': 'application/json' },
+          JSON.stringify({ username: user.username, password: user.password }),
+        );
+        assert.equal(login.status, 200);
+        const body = JSON.parse(login.body);
+        assert.equal(body.code, 200, body.message);
+        const issued = { authorization: 'Bearer ' + body.data.token };
+        await compare(who, issued, 200);
+        const logout = await request(local, '/api/user/logout', 'POST', issued);
+        assert.equal(JSON.parse(logout.body).code, 200);
+        await compare(who, issued, 401);
+      },
+    );
+    await t.test(
+      'private panel only exposes protected reads, socket loss fails closed',
+      async () => {
+        assert.equal(
+          (await request(socket, '/api/crons/views', 'GET', auth)).status,
+          404,
+        );
+        assert.equal(
+          (await request(socket, '/panel/v1/user', 'GET')).status,
+          401,
+        );
+        await save({ token });
+        await stopRust();
+        const local = addresses.experiment;
+        for (const p of [who, views])
+          assert.equal((await request(local, p, 'GET', auth)).status, 503);
+        assert.equal(
+          (await request(local, '/api/user/login-log', 'GET', auth)).status,
+          503,
+        );
+        const before = await shareStore.getAuthInfo();
+        const refused = await request(
+          local,
+          '/api/user/login',
+          'POST',
+          { 'content-type': 'application/json' },
+          JSON.stringify({ username: user.username, password: user.password }),
+        );
+        assert.equal(refused.status, 503);
+        assert.deepEqual(await shareStore.getAuthInfo(), before);
+        await compare('/open/user', auth, 200);
+        await compare('/api/USER', {}, 400);
+        await compare('/api/env.js', {}, 200, 'HEAD');
+      },
+    );
+    await t.test(
+      'native reads survive after both Node HTTP listeners close',
+      async () => {
+        await save({ token });
+        for (const server of servers.splice(0))
+          await new Promise((resolve) => server.close(resolve));
+        for (const url of [
+          who,
+          views,
+          '/api/user/ip-blacklist',
+          '/api/env.js',
+        ]) {
+          assert.equal(
+            (await request(addresses.native, url, 'GET', auth)).status,
+            200,
+            url,
+          );
+        }
+        await save({ tokens: {} });
+        assert.equal(
+          (await request(addresses.native, who, 'GET', auth)).status,
+          401,
+        );
+      },
+    );
+  },
+);

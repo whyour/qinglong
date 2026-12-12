@@ -1,0 +1,214 @@
+mod http;
+mod panel;
+mod password;
+use axum::{
+    Json, Router,
+    extract::{Query, State},
+    http::StatusCode,
+    routing::get,
+};
+use chrono::{DateTime, NaiveDateTime};
+use rusqlite::{
+    Connection, OpenFlags, Row,
+    types::{Type, ValueRef},
+};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use std::{
+    env,
+    error::Error,
+    fs::Permissions,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{net::UnixListener, sync::Semaphore};
+
+#[derive(Clone)]
+struct Database {
+    path: PathBuf,
+    slots: Arc<Semaphore>,
+}
+
+fn open(path: &Path) -> rusqlite::Result<Connection> {
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    connection.busy_timeout(Duration::from_secs(2))?;
+    Ok(connection)
+}
+
+// Project the same fields as Sequelize. An added SQLite column is private until
+// the corresponding API model and contract fixture explicitly include it.
+const VIEW_COLUMNS: &str =
+    "id,name,position,isDisabled,filters,sorts,filterRelation,type,createdAt,updatedAt";
+const TASK_COLUMNS: &str = "id,name,command,schedule,timestamp,saved,status,isSystem,pid,isDisabled,isPinned,log_path,queued_token,labels,last_instance_id,last_running_time,last_execution_time,sub_id,extra_schedules,task_before,task_after,log_name,allow_multiple_instances,skip_if_pending,max_queue_wait,catchup_seconds,recovery_from,work_dir,createdAt,updatedAt";
+
+fn record(row: &Row<'_>) -> rusqlite::Result<Value> {
+    let mut object = Map::new();
+    for (index, name) in row.as_ref().column_names().into_iter().enumerate() {
+        let raw = row.get_ref(index)?;
+        let value = match (raw, name) {
+            (ValueRef::Null, _) => Value::Null,
+            (ValueRef::Integer(n), "saved" | "skip_if_pending") => Value::Bool(n != 0),
+            (ValueRef::Integer(n), _) => json!(n),
+            (ValueRef::Real(n), _) => json!(n),
+            (ValueRef::Text(_), "filters" | "sorts" | "labels" | "extra_schedules") => {
+                serde_json::from_str(raw.as_str()?).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(index, Type::Text, Box::new(e))
+                })?
+            }
+            (ValueRef::Text(_), "createdAt" | "updatedAt") => {
+                let s = raw.as_str()?;
+                // Sequelize's SQLite dialect appends its configured UTC offset to
+                // unzoned timestamps, including SQLite CURRENT_TIMESTAMP values.
+                let date = DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f %:z")
+                    .or_else(|_| DateTime::parse_from_rfc3339(s))
+                    .map(|date| date.to_utc())
+                    .or_else(|_| {
+                        NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f")
+                            .map(|date| date.and_utc())
+                    });
+                json!(
+                    date.ok()
+                        .map(|date| date.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+                )
+            }
+            (ValueRef::Text(_), _) => json!(raw.as_str()?),
+            (ValueRef::Blob(_), _) => {
+                return Err(rusqlite::Error::InvalidColumnType(
+                    index,
+                    name.into(),
+                    Type::Blob,
+                ));
+            }
+        };
+        object.insert(name.to_owned(), value);
+    }
+    Ok(Value::Object(object))
+}
+
+type ApiResult = Result<Json<Value>, StatusCode>;
+
+impl Database {
+    async fn read<F>(&self, query: F) -> ApiResult
+    where
+        F: FnOnce(Connection) -> rusqlite::Result<Value> + Send + 'static,
+    {
+        let slot = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            open(&path).and_then(query).map(Json)
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|err| {
+            eprintln!("shadow database read failed: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+    }
+}
+
+async fn views(State(db): State<Database>) -> ApiResult {
+    db.read(|connection| {
+        let mut stmt = connection.prepare(&format!(
+            "SELECT {VIEW_COLUMNS} FROM CrontabViews ORDER BY position DESC"
+        ))?;
+        let rows = stmt
+            .query_map([], record)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(json!({"code":200,"data":rows}))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct DetailQuery {
+    log_path: String,
+}
+
+async fn detail(State(db): State<Database>, Query(query): Query<DetailQuery>) -> ApiResult {
+    db.read(move |connection| {
+        let mut stmt = connection.prepare(&format!(
+            "SELECT {TASK_COLUMNS} FROM Crontabs WHERE log_path = ?1 LIMIT 1"
+        ))?;
+        let mut rows = stmt.query([query.log_path])?;
+        Ok(match rows.next()? {
+            Some(row) => json!({"code":200,"data":record(row)?}),
+            None => json!({"code":200}),
+        })
+    })
+    .await
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn Error>> {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let (path, panel_mode, http_port) = match args.as_slice() {
+        [path] => (path, false, None),
+        [mode, path] if mode == "--panel" => (path, true, None),
+        [mode, path, port] if mode == "--http" => (
+            path,
+            true,
+            Some(port.to_str().ok_or("invalid port")?.parse::<u16>()?),
+        ),
+        _ => {
+            return Err(
+                "usage: qinglong-runtime-shadow [--panel] DATABASE | --http DATABASE PORT".into(),
+            );
+        }
+    };
+    let path = PathBuf::from(path);
+    let connection = open(&path)?;
+    connection.prepare(&format!("SELECT {VIEW_COLUMNS} FROM CrontabViews LIMIT 0"))?;
+    connection.prepare(&format!("SELECT {TASK_COLUMNS} FROM Crontabs LIMIT 0"))?;
+    drop(connection);
+    let database = Database {
+        path,
+        slots: Arc::new(Semaphore::new(4)),
+    };
+    if let Some(port) = http_port {
+        let app = http::router(database)?;
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+        let shutdown = shutdown_signal()?;
+        println!("{}", listener.local_addr()?);
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown)
+            .await?;
+        return Ok(());
+    }
+    let directory = tempfile::Builder::new()
+        .prefix("ql-shadow-")
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()?;
+    let socket = directory.path().join("api.sock");
+    let listener = UnixListener::bind(&socket)?;
+    let app = if panel_mode {
+        panel::router(database, false)?.merge(password::router())
+    } else {
+        Router::new()
+            .route("/api/crons/views", get(views))
+            .route("/api/crons/detail", get(detail))
+            .with_state(database)
+    };
+    let shutdown = shutdown_signal()?;
+    println!("{}", socket.display());
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await?;
+    Ok(())
+}
+
+fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
+    })
+}

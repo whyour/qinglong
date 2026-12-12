@@ -27,11 +27,8 @@ import { shareStore } from '../shared/store';
 import { t, tf } from '../shared/i18n';
 import { getClientIp, normalizeClientIp } from '../shared/clientIp';
 import { isDefaultAuthInfo } from '../shared/auth';
-import {
-  hashPassword,
-  isPasswordHash,
-  verifyPassword,
-} from '../shared/password';
+import { hashPassword, isPasswordHash } from '../shared/password';
+import { verifyPanelPassword } from '../middlewares/rustPanelPassword';
 import { serializeAuthMutation } from '../shared/authMutation';
 import { LoginThrottle } from '../shared/loginThrottle';
 
@@ -118,7 +115,8 @@ export default class UserService {
     }
 
     const passwordMatches =
-      username === cUsername && (await verifyPassword(password, cPassword));
+      username === cUsername &&
+      (await verifyPanelPassword(password, cPassword));
 
     if (passwordMatches && twoFactorActivated && needTwoFactor) {
       await this.updateAuthInfo(content, {
@@ -455,7 +453,7 @@ export default class UserService {
     const step = Math.floor(now / 30000);
     const isValid =
       username === authInfo.username &&
-      (await verifyPassword(password, authInfo.password)) &&
+      (await verifyPanelPassword(password, authInfo.password)) &&
       authInfo.lastTwoFactorStep !== step &&
       authenticator.verify({ token: code, secret: twoFactorSecret });
     if (isValid) {

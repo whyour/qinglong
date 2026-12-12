@@ -1,0 +1,251 @@
+use super::{Database, panel};
+use axum::{
+    Json, Router,
+    body::{Body, to_bytes},
+    extract::{Request, State},
+    http::{HeaderValue, Method, StatusCode, Uri, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
+use rusqlite::OptionalExtension;
+use serde_json::{Value, json};
+use std::{env, error::Error, sync::Arc};
+
+#[derive(Clone)]
+struct HttpState {
+    preferences: Database,
+    prefix: String,
+    env_js: Arc<str>,
+    english_default: bool,
+}
+
+pub(super) fn router(db: Database) -> Result<Router, Box<dyn Error>> {
+    let base = env::var("QlBaseUrl").unwrap_or_default();
+    let prefix = if base.trim_matches('/').is_empty() {
+        String::new()
+    } else {
+        format!("/{}", base.trim_matches('/'))
+    };
+    let mut lines = Vec::new();
+    for key in ["QlBaseUrl", "DeployEnv", "QL_DIR"] {
+        if let Ok(mut value) = env::var(key) {
+            if key == "QlBaseUrl" && !value.is_empty() {
+                value = format!("{prefix}/");
+            }
+            lines.push(format!(
+                "window.__ENV__{key}={};",
+                serde_json::to_string(&value)?
+            ));
+        }
+    }
+    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .find_map(|k| env::var(k).ok().filter(|s| !s.is_empty()))
+        .unwrap_or_default();
+    let state = HttpState {
+        preferences: Database {
+            path: db.path.with_file_name("keyv.sqlite"),
+            slots: db.slots.clone(),
+        },
+        prefix,
+        env_js: lines.join("\n").into(),
+        english_default: locale.is_empty()
+            || locale == "POSIX"
+            || locale.split('.').next() == Some("C")
+            || locale.starts_with("en"),
+    };
+    let env_js = state.env_js.clone();
+    let app = panel::router(db, true)?
+        .route(
+            "/api/env.js",
+            get(move || async move {
+                (
+                    [(
+                        header::CONTENT_TYPE,
+                        "application/javascript; charset=utf-8",
+                    )],
+                    env_js.to_string(),
+                )
+            }),
+        )
+        .fallback(|| async {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({"code":404,"message":"Not Found"})),
+            )
+        });
+    // Normalize before the inner router selects its handler. Only the native HTTP
+    // router is reachable on TCP; session-only IPC and shadow reads stay private.
+    Ok(Router::new()
+        .fallback_service(app)
+        .layer(middleware::from_fn_with_state(state, serve)))
+}
+
+async fn english(state: &HttpState) -> bool {
+    let lang = state
+        .preferences
+        .read(|conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM keyv WHERE key=?1",
+                    ["keyv:lang"],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(raw
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .unwrap_or(Value::Null))
+        })
+        .await;
+    match lang.as_ref().ok().and_then(|v| v.0["value"].as_str()) {
+        Some("en") => true,
+        Some("zh") => false,
+        _ => state.english_default,
+    }
+}
+
+async fn serve(State(state): State<HttpState>, mut request: Request, next: Next) -> Response {
+    let head = request.method() == Method::HEAD;
+    let retrieval = head || request.method() == Method::GET;
+    let condition = request.headers().get(header::IF_NONE_MATCH).cloned();
+    let no_cache = request
+        .headers()
+        .get(header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| {
+            s.split(',')
+                .any(|v| v.trim().eq_ignore_ascii_case("no-cache"))
+        });
+    let path = request.uri().path().to_owned();
+    let lower = path.to_ascii_lowercase();
+    let mut response =
+        if path != lower && (lower.starts_with("/api/") || lower.starts_with("/open/")) {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"code":400, "message":"Invalid path format"})),
+            )
+                .into_response()
+        } else {
+            let prefixed = !state.prefix.is_empty()
+                && path
+                    .strip_prefix(&state.prefix)
+                    .is_some_and(|s| s.starts_with('/'));
+            let mut route = if prefixed {
+                &path[state.prefix.len()..]
+            } else {
+                &path
+            };
+            if matches!(
+                route,
+                "/api/user/" | "/api/crons/views/" | "/api/user/ip-blacklist/"
+            ) {
+                route = route.trim_end_matches('/');
+            }
+            if prefixed {
+                // The Node base-path rewrite uses getToken's legacy platform normalization.
+                let auth = request.headers_mut().remove(header::AUTHORIZATION);
+                if let Some(bearer) = auth
+                    .as_ref()
+                    .and_then(|h| h.to_str().ok())
+                    .and_then(|s| s.strip_prefix("Bearer "))
+                {
+                    let token = bearer
+                        .replacen("mobile-", "", 1)
+                        .replacen("desktop-", "", 1);
+                    if let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}")) {
+                        request.headers_mut().insert(header::AUTHORIZATION, value);
+                    }
+                }
+            }
+            // These handlers ignore query strings. Preserve them for the inner service.
+            let target = match request.uri().query() {
+                Some(query) => format!("{route}?{query}"),
+                None => route.to_owned(),
+            };
+            let Ok(uri) = target.parse::<Uri>() else {
+                return StatusCode::BAD_REQUEST.into_response();
+            };
+            *request.uri_mut() = uri;
+            if head {
+                *request.method_mut() = Method::GET;
+            }
+            let mut res = next.run(request).await;
+            if let Some(reason) = res.headers_mut().remove("x-ql-auth-error") {
+                let en = english(&state).await;
+                let msg = match (reason.to_str().unwrap_or(""), en) {
+                    ("credentials_required", true) => "Please login first",
+                    ("credentials_required", false) => "请先登录",
+                    ("credentials_bad_scheme", true) => "Access denied",
+                    ("credentials_bad_scheme", false) => "暂无权限",
+                    (_, true) => "Token expired",
+                    (_, false) => "Token 已失效",
+                };
+                res = (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({"code":401,"message":msg})),
+                )
+                    .into_response();
+            }
+            res
+        };
+    response.headers_mut().insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|v| v == "application/json")
+    {
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+    }
+    let (mut parts, body) = response.into_parts();
+    // Only in-memory API projections and generated env.js enter this adapter.
+    let Ok(bytes) = to_bytes(body, usize::MAX).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let hash = STANDARD_NO_PAD.encode(digest(&SHA1_FOR_LEGACY_USE_ONLY, &bytes));
+    let tag = format!(r#"W/"{:x}-{}""#, bytes.len(), hash);
+    parts
+        .headers
+        .insert(header::ETAG, HeaderValue::from_str(&tag).unwrap());
+    let fresh = retrieval
+        && parts.status.is_success()
+        && !no_cache
+        && condition
+            .as_ref()
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| {
+                s.split(',').any(|v| {
+                    let value = v.trim();
+                    value == "*" || value.trim_start_matches("W/") == &tag[2..]
+                })
+            });
+    if fresh {
+        parts.status = StatusCode::NOT_MODIFIED;
+        parts.headers.remove(header::CONTENT_LENGTH);
+        parts.headers.remove(header::CONTENT_TYPE);
+        return Response::from_parts(parts, Body::empty());
+    }
+    parts
+        .headers
+        .insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
+    Response::from_parts(
+        parts,
+        if head {
+            Body::empty()
+        } else {
+            Body::from(bytes)
+        },
+    )
+}
