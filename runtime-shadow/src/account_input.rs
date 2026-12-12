@@ -133,11 +133,16 @@ pub(crate) async fn validate_body(
         http::{Method, header},
     };
     let setup = super::super::initialization::is_credential_request(&request);
+    let app_form = matches!(request.uri().path(), "/api/apps" | "/open/apps");
     let limit = if setup { 16 * 1024 } else { BODY_LIMIT };
     let write = setup
+        || (request.method() == Method::PUT && request.uri().path().ends_with("/reset-secret"))
         || matches!(
             (request.method(), request.uri().path()),
-            (&Method::POST, "/api/user/logout")
+            (
+                &Method::POST | &Method::PUT | &Method::DELETE,
+                "/api/apps" | "/open/apps"
+            ) | (&Method::POST, "/api/user/logout")
                 | (
                     &Method::PUT,
                     "/api/user/notification" | "/api/system/notify" | "/open/system/notify"
@@ -193,7 +198,9 @@ pub(crate) async fn validate_body(
     // single-threaded HTTP loop and admit one such allocation at a time.
     let parsed = tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        parse_body(&raw, &encoding, &charset, json_body, limit, !setup)
+        parse_body(
+            &raw, &encoding, &charset, json_body, limit, !setup, app_form,
+        )
     })
     .await;
     let value = match parsed {
@@ -215,6 +222,7 @@ fn parse_body(
     json_body: bool,
     limit: usize,
     extended: bool,
+    app_form: bool,
 ) -> Result<Value, Response> {
     use std::io::Read;
     let mut decoded = Vec::new();
@@ -288,7 +296,24 @@ fn parse_body(
             }
             let nested = k.find('[').filter(|_| extended && k.ends_with(']'));
             let name = nested.map_or(k.as_ref(), |p| &k[..p]);
-            if fields.contains_key(name) || nested.is_some() {
+            if app_form
+                && name == "scopes"
+                && (k == "scopes[]"
+                    || k == "scopes"
+                    || k.strip_prefix("scopes[")
+                        .and_then(|s| s.strip_suffix(']'))
+                        .is_some_and(|s| s.parse::<usize>().is_ok()))
+            {
+                if k == "scopes" && !fields.contains_key(name) {
+                    fields.insert(name.into(), json!(v));
+                } else {
+                    let values = fields.entry(name).or_insert_with(|| json!([]));
+                    if !values.is_array() {
+                        *values = json!([values.take()]);
+                    }
+                    values.as_array_mut().unwrap().push(json!(v));
+                }
+            } else if fields.contains_key(name) || nested.is_some() {
                 fields.insert(name.to_owned(), json!([]));
             } else {
                 fields.insert(name.to_owned(), json!(v));

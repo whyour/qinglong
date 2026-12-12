@@ -144,6 +144,8 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
         if matches!(
             route,
             "/api/apps/"
+                | "/open/apps/"
+                | "/api/auth/token/"
                 | "/api/user/"
                 | "/api/crons/views/"
                 | "/open/crons/views/"
@@ -158,7 +160,9 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
                 | "/api/user/two-factor/init/"
                 | "/api/user/two-factor/active/"
                 | "/api/user/two-factor/deactivate/"
-        ) {
+        ) || ((route.starts_with("/api/apps/") || route.starts_with("/open/apps/"))
+            && route.ends_with("/reset-secret/"))
+        {
             route = route.trim_end_matches('/');
         }
         // Static images use file metadata and streaming bodies, not the JSON ETag adapter.
@@ -194,7 +198,12 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
             return StatusCode::BAD_REQUEST.into_response();
         };
         *request.uri_mut() = uri;
-        if panel::initialization::is_credential_request(&request)
+        if matches!(
+            route,
+            "/api/auth/token" | "/open/auth/token" | "/open/auth/token/"
+        ) || (!retrieval && matches!(route, "/api/apps" | "/open/apps"))
+            || route.ends_with("/reset-secret")
+            || panel::initialization::is_credential_request(&request)
             || (request.method() == Method::PUT
                 && matches!(
                     request.uri().path(),

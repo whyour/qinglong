@@ -8,7 +8,6 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::json;
 use std::{
     io,
@@ -53,19 +52,7 @@ async fn directory(path: &Path, create: bool) -> Option<PathBuf> {
 }
 
 fn filename(extension: &str) -> Option<String> {
-    let mut id = [0u8; 16];
-    SystemRandom::new().fill(&mut id).ok()?;
-    id[6] = (id[6] & 0x0f) | 0x40;
-    id[8] = (id[8] & 0x3f) | 0x80;
-    let hex = data_encoding::HEXLOWER.encode(&id);
-    Some(format!(
-        "{}-{}-{}-{}-{}.{extension}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    ))
+    Some(format!("{}.{extension}", super::uuid()?))
 }
 
 async fn receive(dir: &Path, request: Request) -> Option<(TempPath, String)> {

@@ -38,7 +38,25 @@ TS_NODE_PROJECT=back/tsconfig.json node -r ts-node/register/transpile-only --tes
 
 地址查询使用项目 ip2region 的两个离线数据文件。默认目录为 `$QL_DIR/node_modules/ip2region/data`，部署在其他位置时设置 `QL_IP_REGION_DIR`。读取失败会产生空地址。未配置通知渠道时保留原版发送失败的审计记录。已知渠道在登录事务完成后异步发送，无法识别的渠道仍阻止原生登录并返回 503。登录日志和通知日志分别保留最近 100 条和 200 条。
 
-`GET/HEAD /open/crons/views` 接受 crons 和 crons:read 权限。`GET/HEAD /open/system/notify-log` 的应用访问仅限内置 system 应用且须有 system 权限。`PUT /open/system/notify` 允许有 system 范围的应用发送消息。每次请求检查 Keyv 内实际令牌、有效期和权限。其余开放路径仍在 Node。
+`GET/HEAD /open/crons/views` 接受 crons 和 crons:read 权限。`GET/HEAD /open/system/notify-log` 的应用访问仅限内置 system 应用且须有 system 权限。`PUT /open/system/notify` 允许有 system 范围的应用发送消息。每次请求检查 Keyv 内实际令牌、有效期和权限。应用管理和令牌签发范围见下文，其余业务路径仍在 Node。
+
+### 开放应用和系统令牌
+
+原生监听器支持应用列表、创建、更新、删除、重置密钥和换取令牌。面板管理操作需要有效的面板会话。仅精确匹配的 `/open/auth/token` 允许未登录客户端凭应用密钥换取令牌，`/api/auth/token` 和带尾斜杠的开放路径仍需鉴权。三个路径共用每来源 15 分钟 100 次的计数器，与密码和双因素登录分开。令牌有效期 30 天，保留前 5 个有效令牌，额度满时续期第 5 个。更新权限保留令牌，重置密钥同时清除全部令牌。内置 system 应用不能通过面板修改或删除。
+
+以下命令用于已初始化 Apps、Keyv 表的独立实验数据库。数据库路径应为数据根目录下的 db/database.sqlite。初始化内置应用会补充 dashboard 权限并刷新缓存。获取和续签命令按现有脚本约定将令牌写到标准输出，调用方须避免记录输出。
+
+```sh
+bin=runtime-shadow/target/release/qinglong-runtime-shadow
+db="$QL_DATA_DIR/db/database.sqlite"
+"$bin" --init-apps "$db"
+"$bin" --system-token "$db" >/dev/null
+"$bin" --system-token "$db" --renew >/dev/null
+```
+
+所有应用写入与 Node 共享 `config/.apps-state.lock`。持锁期间每 3 秒更新租约，超过 10 秒未更新可回收。等待锁后先复查面板会话，再在同一回滚日志事务中更新 Apps 和 Keyv。系统令牌文件在事务提交后原子替换，首次权限为 0600，已有文件保留原权限。文件发布失败时命令失败，可再次执行不带 `--renew` 的获取命令，从数据库重建缓存和文件。此命令不会自动注册定时任务。
+
+`application-contract.cjs` 覆盖同一数据库下跨版本签发、撤销、校验错误、系统应用保护、锁等待期间会话失效、缓存写入回滚、文件发布失败和 SIGKILL 后的租约恢复。尚未切换镜像启动入口、原有 Shell 调用或 28 天续签任务。未迁移业务路由的读写授权、非标准历史数据和长连接撤销仍需分别验收。
 
 ### 通知与头像
 

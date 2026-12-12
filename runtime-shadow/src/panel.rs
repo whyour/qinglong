@@ -1,5 +1,7 @@
 #[path = "account.rs"]
 mod account;
+use account::applications;
+pub(crate) use account::applications::system_command;
 pub(crate) use account::avatar;
 #[path = "initialization.rs"]
 pub(crate) mod initialization;
@@ -60,7 +62,22 @@ pub(super) fn router(db: Database, native: bool) -> Result<Router, Box<dyn Error
         .route(&format!("{prefix}/crons/views"), get(views));
     if native {
         let login = account::LoginState::create(&secret);
+        let token = get(applications::issue).route_layer(middleware::from_fn_with_state(
+            initialization::Gate::new(store.clone()),
+            initialization::gate,
+        ));
+        let edits = post(applications::edit)
+            .put(applications::edit)
+            .delete(applications::edit);
         routes = routes
+            .route("/api/auth/token", token.clone())
+            .route("/open/auth/token", token.clone())
+            // Express matches this variant after the exact public whitelist.
+            .route("/open/auth/token/", token)
+            .route("/api/apps", edits.clone())
+            .route("/open/apps", edits.get(apps))
+            .route("/api/apps/{id}/reset-secret", put(applications::reset))
+            .route("/open/apps/{id}/reset-secret", put(applications::reset))
             .route(
                 "/api/user/login",
                 post(account::login).route_layer(middleware::from_fn_with_state(
@@ -204,6 +221,17 @@ async fn authenticate(
     mut request: Request,
     next: Next,
 ) -> Response {
+    // Only the open alias accepts client credentials without a panel session.
+    // A supplied Bearer credential must still pass the existing authorization.
+    if request.uri().path() == "/open/auth/token"
+        && !request
+            .headers()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s == "Bearer" || s.starts_with("Bearer "))
+    {
+        return next.run(request).await;
+    }
     if request.uri().path().starts_with("/open/") {
         match open_read::authorize(&sessions.db, &mut request).await {
             open_read::Access::Granted => return next.run(request).await,
@@ -325,14 +353,20 @@ async fn authenticate(
     }
     if matches!(
         request.uri().path(),
-        "/api/user/logout"
+        "/api/apps"
+            | "/open/apps"
+            | "/api/auth/token"
+            | "/open/auth/token"
+            | "/open/auth/token/"
+            | "/api/user/logout"
             | "/api/user/two-factor/deactivate"
             | "/api/user/two-factor/init"
             | "/api/user/two-factor/active"
-    ) || (matches!(
-        request.uri().path(),
-        "/api/user" | "/api/user/notification" | "/api/user/avatar"
-    ) && request.method() == axum::http::Method::PUT)
+    ) || request.uri().path().ends_with("/reset-secret")
+        || (matches!(
+            request.uri().path(),
+            "/api/user" | "/api/user/notification" | "/api/user/avatar"
+        ) && request.method() == axum::http::Method::PUT)
         || (request.uri().path() == "/api/user/ip-blacklist"
             && matches!(
                 *request.method(),

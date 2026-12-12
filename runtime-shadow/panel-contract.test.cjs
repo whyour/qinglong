@@ -663,6 +663,18 @@ test(
       setLang,
       reference,
     });
+    await require('./application-contract.cjs')(t, {
+      addresses,
+      auth,
+      token,
+      save,
+      request,
+      dir,
+      binary,
+      nativeResponses,
+      reference,
+      setLang,
+    });
     await t.test(
       'all migrated protected methods deny unauthenticated requests directly on the native listener',
       async () => {

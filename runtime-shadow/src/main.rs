@@ -155,6 +155,21 @@ async fn detail(State(db): State<Database>, Query(query): Query<DetailQuery>) ->
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [mode, path, rest @ ..] = args.as_slice()
+        && (mode == "--system-token" || mode == "--init-apps")
+    {
+        let initialize = mode == "--init-apps";
+        let renew = matches!(rest,[flag] if flag=="--renew");
+        if !rest.is_empty() && (!renew || initialize) {
+            return Err("invalid application command".into());
+        }
+        if let Some(token) = panel::system_command(Path::new(path), initialize, renew)
+            .map_err(|_| "application state update failed")?
+        {
+            println!("{token}");
+        }
+        return Ok(());
+    }
     let (path, panel_mode, http_port) = match args.as_slice() {
         [path] => (path, false, None),
         [mode, path] if mode == "--panel" => (path, true, None),
@@ -165,7 +180,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         ),
         _ => {
             return Err(
-                "usage: qinglong-runtime-shadow [--panel] DATABASE | --http DATABASE PORT".into(),
+                "usage: qinglong-runtime-shadow [--panel] DATABASE | --http DATABASE PORT | --init-apps DATABASE | --system-token DATABASE [--renew]".into(),
             );
         }
     };

@@ -1,3 +1,5 @@
+#[path = "applications.rs"]
+pub(super) mod applications;
 #[path = "audit.rs"]
 mod audit;
 #[path = "avatar.rs"]
@@ -588,4 +590,21 @@ fn hash_password(password: &str) -> Option<String> {
     )
     .ok()?;
     Some(format!("scrypt${salt}${}", hex(&key)))
+}
+
+fn uuid() -> Option<String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut id = [0u8; 16];
+    SystemRandom::new().fill(&mut id).ok()?;
+    id[6] = (id[6] & 0x0f) | 0x40;
+    id[8] = (id[8] & 0x3f) | 0x80;
+    let hex = data_encoding::HEXLOWER.encode(&id);
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
 }

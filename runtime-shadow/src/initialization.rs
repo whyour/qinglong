@@ -230,7 +230,10 @@ pub(super) async fn gate(
         }
         source = ip.to_owned();
     }
-    let limit = if request.uri().path() == "/api/user/login" {
+    let limit = if matches!(
+        request.uri().path(),
+        "/api/user/login" | "/open/auth/token" | "/open/auth/token/" | "/api/auth/token"
+    ) {
         100u32
     } else {
         20u32
