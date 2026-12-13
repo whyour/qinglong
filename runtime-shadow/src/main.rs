@@ -213,9 +213,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     };
     let path = PathBuf::from(path);
-    if bootstrap::enabled() && http_port.is_some() {
+    let _volume = if bootstrap::enabled() && http_port.is_some() {
+        let guard =
+            panel::operations::system::restore::acquire(&path).map_err(|e| e.to_string())?;
         bootstrap::prepare(&path)?;
-    }
+        Some(guard)
+    } else {
+        None
+    };
     let connection = open(&path)?;
     connection.prepare(&format!("SELECT {VIEW_COLUMNS} FROM CrontabViews LIMIT 0"))?;
     connection.prepare(&format!("SELECT {TASK_COLUMNS} FROM Crontabs LIMIT 0"))?;
@@ -252,6 +257,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             tokio::try_join!(async { server.await.map_err(|e| e.to_string()) }, async {
                 scheduler.await.map_err(|e| e.to_string())
             })?;
+            panel::operations::system::restore::restart()?;
         } else {
             server.await?;
         }

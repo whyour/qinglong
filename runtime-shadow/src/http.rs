@@ -314,7 +314,11 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
         HeaderValue::from_static("nosniff"),
     );
     // Streaming files already carry a metadata-based ETag.
-    if response.headers().contains_key(header::CONTENT_DISPOSITION) {
+    // ETags need the whole body. A caller must be able to read the task PID
+    // and stop a running task before the output stream closes.
+    if response.headers().contains_key(header::CONTENT_DISPOSITION)
+        || response.headers().contains_key("ql-task-log")
+    {
         return response;
     }
     if response

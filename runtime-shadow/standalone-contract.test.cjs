@@ -12,7 +12,7 @@ function read(p) {
 }
 test(
   'standalone panel route differential against develop',
-  { timeout: 150000 },
+  { timeout: 245000 },
   async (t) => {
     assert.ok(base && file && out && process.env.QL_SHADOW_BIN);
     const { summary, routes } = read(file);
@@ -118,13 +118,6 @@ test(
         assert.equal(v.data.availableCpus, 1);
         return v;
       },
-    );
-    await get(
-      'system/update-status',
-      'system/update-status',
-      (x) => assert.equal(x.status, 'idle'),
-      undefined,
-      'partial',
     );
     await get('system/client-ip/config');
     await get('system/client-ip/diagnose');
@@ -408,27 +401,8 @@ test(
     // turn into expected rejections. Never run a real update or fetch.
     await require('./subscription-contract.cjs')(t, context, mark);
     await require('./dependency-contract.cjs')(t, context, mark);
+    await require('./system-contract.cjs')(t, context, mark);
     const unavailable = {
-      'PUT /api/system/config/log-remove-frequency': { logRemoveFrequency: 7 },
-      'PUT /api/system/config/node-mirror': {
-        nodeMirror: 'https://example.invalid',
-      },
-      'PUT /api/system/config/python-mirror': {
-        pythonMirror: 'https://example.invalid',
-      },
-      'PUT /api/system/config/linux-mirror': {
-        linuxMirror: 'https://example.invalid',
-      },
-      'PUT /api/system/update-check': {},
-      'PUT /api/system/update': {},
-      'PUT /api/system/reload': { type: 'system' },
-      'PUT /api/system/command-run': { command: 'true' },
-      'PUT /api/system/command-stop': { command: 'true' },
-      'PUT /api/system/data/export': { type: ['config'] },
-      'PUT /api/system/data/import': {},
-      'PUT /api/system/auth/reset': { retries: 0 },
-      'PUT /api/system/config/timezone': { timezone: 'UTC' },
-      'PUT /api/system/config/global-ssh-key': { globalSshKey: '' },
       'PUT /api/update/reload': {},
       'PUT /api/update/system': {},
       'PUT /api/update/data': {},
@@ -441,7 +415,7 @@ test(
       await t.test('unimplemented ' + k, async () => {
         const [method, url] = k.split(' ');
         const before = snapshot();
-        const response = await call(rust, url, method, payload, token);
+        const response = await call(rust, url, method, payload, context.token);
         assert.equal(response.status, 501);
         assert.equal(response.body.code, 501);
         // Avoid exposing any credential in assertion diagnostics.

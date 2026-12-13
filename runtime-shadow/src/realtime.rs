@@ -310,6 +310,7 @@ pub(super) fn mount(api: Router<Database>, sessions: Sessions) -> Router<Databas
     if crate::bootstrap::enabled() {
         super::operations::subscriptions::connect(hub.clone());
         super::operations::dependencies::connect(hub.clone());
+        super::operations::system::connect(hub.clone());
     }
     api.layer(Extension(hub.clone()))
         .layer(middleware::from_fn_with_state(hub.clone(), after_write))

@@ -34,7 +34,7 @@ use std::{
 #[derive(Clone)]
 pub(crate) struct LoginState {
     signer: Arc<EncodingKey>,
-    throttle: Arc<Mutex<LoginThrottle>>,
+    pub(super) throttle: Arc<Mutex<LoginThrottle>>,
 }
 
 impl LoginState {

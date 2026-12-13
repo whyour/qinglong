@@ -44,10 +44,30 @@ for suite in views events plans control; do
   QL_CRON_OBSERVATIONS="$prefix.routes" node -r ts-node/register/transpile-only \
     "runtime-shadow/$suite-contract.test.cjs" > "$prefix.log" 2>&1
 done
-node -r ts-node/register/transpile-only runtime-shadow/standalone-contract.test.cjs
+# 使用下文系统管理小节的容器、回环 TLS 和环境设置
+QL_OFFLINE_SYSTEM_TEST=1 node -r ts-node/register/transpile-only runtime-shadow/standalone-contract.test.cjs
 ```
 
 检查脚本通过仅表示观测符合当前清单。设置 `QL_REQUIRE_STANDALONE=1` 后，脚本先写报告，有任何局部覆盖、只有 Rust 证据或未实现的接口就失败。默认 `migration-gate.cjs --require-native` 的严格判定保持独立。分类和边界见[替换清单](NODE-PANEL-COVERAGE.md)。
+
+### 系统管理
+
+只在独立实验入口启用。以下测试改写容器的时区、SSH 配置和包管理器设置。使用 env-access dev 的一次性 Debian 容器，关闭外网，禁止挂载真实配置、密钥和数据卷。完整差分及系统专项需要为 `qn.whyour.cn` 生成带 DNS SAN 的临时证书，将其映射至容器回环地址。证书和私钥分别放在 `/work/version-tls/server.crt` 和 `/work/version-tls/server.key`。设置 `NODE_EXTRA_CA_CERTS` 与 `CURL_CA_BUNDLE` 指向该证书。不要跳过证书校验。每个测试使用新容器，沿用参考目录、Rust 路径及 ts-node 配置。
+
+```sh
+export QL_OFFLINE_SYSTEM_TEST=1
+export NO_PROXY=qn.whyour.cn,127.0.0.1
+export no_proxy="$NO_PROXY"
+node -r ts-node/register/transpile-only runtime-shadow/system-contract.cjs
+# 另起容器，无 Node 参考服务，检查同一 PID 重启及数据卷恢复
+node -r ts-node/register/transpile-only runtime-shadow/system-restart.test.cjs
+```
+
+- 清理周期写入数据库，立即调用 `ql rmlog` 并在下次启动恢复。时区改写系统文件，设置时区前就已启动的进程可能保留旧的 TZ。SSH 密钥只允许所有者读取，保留主机校验策略。镜像源测试使用实际 pnpm 和 pip 配置，拦截全局重装和 apt 刷新。Linux 源文件在刷新前写入，失败时数据库保留原值。Alpine、Ubuntu、实际联网安装和受限 sudo 环境待验。
+- 手动命令按参数调用 `task`，不解释 Shell 管道或重定向。响应直接流式发送，保留 PID、日志路径及落盘内容。只停止当前面板持有的进程组。账户重置通过两库事务保存，凭据和双因素变更撤销会话。测试使用一次性凭据及受控任务。
+- 默认归档数据库和上传目录，脚本附带已存在的历史。借助 Python 3 读写 gzip tar。导入请求上限 1 GiB，解包限制 2 GiB 和 5 万项，拒绝链接、特殊文件和越界路径。解包后先放入 `$QL_DIR/.tmp/data`，不会直接覆盖运行中的数据库。
+- 普通重启排空 HTTP 和调度后重新执行面板二进制。`type=data` 先复制到同卷暂存目录，检查两份 SQLite、表结构及账户一致性。下次启动在打开数据库之前根据 `.rust-restore-pending/next` 继续未完成的目录切换。仅替换导入包含的目录，旧目录保存在同卷 `.rust-previous-*/previous`。请预留暂存及备份空间，核验后自行处理含敏感信息的旧副本。此流程有意保留未选择的数据。仍需验证真实断电、大归档、任务在途和跨版本数据。
+- 版本检查通过 HTTPS 读取约定格式的版本文件。更新与 `type=system` 复用现有 Node 维护 CLI 的锁和校验，按需启动短时进程。已核对异步任务启动、离线失败、活动任务复用、互斥、缺包拒绝和状态日志。线上下载、成功应用发布包及升级后进程交接没有验收，不能用于生产升级。另一个 `/api/update/*` 模块仍返回 501。
 
 ### 依赖管理
 

@@ -11,10 +11,14 @@ const { setTimeout: sleep } = require('node:timers/promises');
 const { createInterface } = require('node:readline');
 const base = process.env.QL_PANEL_BASELINE_ROOT;
 
-module.exports = async function fixture(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'panel-route-'));
+module.exports = async function fixture(t, { nativeOnly = false } = {}) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'panel-route-'));
+  const dir = path.join(tmp, 'data');
   const env = {
     PATH: path.join(dir, 'bin') + path.delimiter + process.env.PATH,
+    ...(process.env.QL_OFFLINE_SYSTEM_TEST === '1'
+      ? { QL_CONTAINER: 'false' }
+      : {}),
     QL_DIR: dir,
     QL_DATA_DIR: dir,
     JWT_SECRET: randomBytes(32).toString('hex'),
@@ -27,6 +31,7 @@ module.exports = async function fixture(t) {
   Object.assign(process.env, env);
   for (const folder of [
     'bin',
+    'ssh.d',
     'raw',
     'config/.rust-scheduler',
     'static/dist',
@@ -58,6 +63,7 @@ module.exports = async function fixture(t) {
     path.join(dir, 'bin/ql'),
     [
       '#!/bin/bash',
+      'if [[ "$1" == rmlog ]];then echo "$2" >> "$QL_DIR/cleanup-runs";exit 0;fi',
       'printf "%s\\n" "$SUB_ID" >> "$QL_DIR/started"',
       'printf "ARG=<%s>\\n" "$@"',
       'printf "fixture-stderr\\n" >&2',
@@ -93,10 +99,11 @@ module.exports = async function fixture(t) {
     await reference?.stop();
     if (child.exitCode === null) child.kill();
     await exited;
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true });
   });
+  const lines = createInterface({ input: child.stdout });
   const [line] = await Promise.race([
-    once(createInterface({ input: child.stdout }), 'line'),
+    once(lines, 'line'),
     exited.then(() => {
       throw Error('standalone startup failed');
     }),
@@ -130,6 +137,7 @@ module.exports = async function fixture(t) {
   );
   const token = (await call(rust, '/api/user/login', 'POST', account)).body.data
     .token;
+  if (nativeOnly) return { dir, rust, call, token, child, lines };
   db = new DatabaseSync(database);
   db.exec(`PRAGMA busy_timeout=3000;
  INSERT INTO Dependences(id,name,type,log,status,createdAt,updatedAt) VALUES (50,'local-dep',0,'[]',7,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);

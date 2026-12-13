@@ -257,7 +257,10 @@ pub(super) async fn gate(
             | "/api/configs/save"
             | "/open/configs/save"
     );
-    let limit = if download {
+    let command = request.uri().path() == "/api/system/command-run";
+    let limit = if command || request.uri().path() == "/api/system/auth/reset" {
+        60u32
+    } else if download {
         600u32
     } else if matches!(
         request.uri().path(),
@@ -271,7 +274,7 @@ pub(super) async fn gate(
         .extensions_mut()
         .insert(ClientIp(super::normalize_ip(&source)));
     let Some((count, until)) = state.windows.lock().ok().and_then(|mut w| {
-        if download {
+        if download || command {
             w.hit_for(source, now, 60_000)
         } else {
             w.hit(source, now)

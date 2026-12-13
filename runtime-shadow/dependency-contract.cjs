@@ -149,6 +149,17 @@ module.exports = async function dependencies(
             ),
           'both output streams',
         );
+        // develop queues its final log independently from the installed
+        // status. Wait for each operation's own receipt before the next write.
+        const settled = (count) =>
+          eventually(
+            () =>
+              JSON.parse(row(id).log).filter((line) =>
+                /结束时间|end time/i.test(line),
+              ).length === count,
+            'install completion log ' + count,
+          );
+        await settled(1);
         const edit = await send(addr, 'PUT', '', {
           id,
           name: 'revised',
@@ -157,10 +168,12 @@ module.exports = async function dependencies(
         history.push(normalize(edit.data));
         assert.equal(edit.data.remark, 'memo');
         await status(id, 1);
+        await settled(2);
         const again = await send(addr, 'PUT', '/reinstall', [id, id]);
         history.push(again.data.map(normalize));
         assert.deepEqual(again.data[0].log, []);
         await status(id, 1);
+        await settled(1);
         assert.equal(count('add -g revised'), 2);
         const slow = await send(addr, 'POST', '', [
           { name: 'slow-test', type: 0 },

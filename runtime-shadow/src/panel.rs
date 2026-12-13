@@ -81,7 +81,7 @@ pub(super) fn router(db: Database, native: bool) -> Result<Router, Box<dyn Error
             routes = routes.merge(scheduler::native::routes());
         }
         if crate::bootstrap::enabled() {
-            routes = routes.merge(operations::routes());
+            routes = routes.merge(operations::routes(store.clone()));
         }
         let login = account::LoginState::create(&secret);
         let token = get(applications::issue).route_layer(middleware::from_fn_with_state(

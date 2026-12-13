@@ -26,6 +26,8 @@ mod dashboard;
 pub(crate) mod dependencies;
 #[path = "subscriptions.rs"]
 pub(crate) mod subscriptions;
+#[path = "system_management.rs"]
+pub(crate) mod system;
 #[path = "system_logs.rs"]
 mod system_logs;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -37,7 +39,7 @@ pub(crate) fn matches(path: &str) -> bool {
             Some("system" | "dashboard" | "dependencies" | "subscriptions" | "update")
         )
 }
-pub(crate) fn routes() -> Router<Database> {
+pub(crate) fn routes(store: Database) -> Router<Database> {
     let mut r = Router::new()
         .route("/api/system", get(handle))
         .route("/open/system", get(handle))
@@ -94,7 +96,19 @@ pub(crate) fn routes() -> Router<Database> {
         "subscriptions/enable",
         "subscriptions/status",
     ] {
-        r = r.route(&format!("/api/{path}"), put(handle));
+        let route = match path {
+            "system/command-run" | "system/auth/reset" => {
+                put(handle).route_layer(axum::middleware::from_fn_with_state(
+                    initialization::Gate::new(store.clone()),
+                    initialization::gate,
+                ))
+            }
+            "system/data/import" => {
+                put(handle).layer(axum::extract::DefaultBodyLimit::max(1024 * 1024 * 1024))
+            }
+            _ => put(handle),
+        };
+        r = r.route(&format!("/api/{path}"), route);
     }
     for key in [
         "overview",
@@ -134,6 +148,9 @@ struct Call {
     data: PathBuf,
 }
 async fn handle(State(db): State<Database>, request: Request) -> Response {
+    if system::handles(request.uri().path()) {
+        return system::handle(db, request).await;
+    }
     let (parts, body) = request.into_parts();
     let method = parts.method.to_string();
     let payload = if method == "GET" {
@@ -360,16 +377,6 @@ impl Call {
                 v["clientIp"] = json!(chain[selected]);
                 v["hops"]=Value::Array(chain.iter().enumerate().map(|(i,ip)|json!({"ip":ip,"hop":i,"status":if i==selected{"client"}else if i<selected{"trusted"}else{"not_checked"}})).collect());
                 Ok(success(v))
-            }
-            "/api/system/update-status" => {
-                let path = self.root.join(".tmp/panel-upgrade.json");
-                match fs::read_to_string(path) {
-                    Ok(text) => Ok(success(serde_json::from_str(&text)?)),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        Ok(success(json!({"status":"idle"})))
-                    }
-                    Err(e) => Err(e.into()),
-                }
             }
             "/api/system/config/dependence-clean" => {
                 let (name, kind) = match self.body["type"].as_str() {

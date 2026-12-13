@@ -41,6 +41,10 @@ use tokio::{
     task::JoinSet,
 };
 
+pub(crate) fn system_log_folder(command: &str, id: i64) -> String {
+    manual::log_folder(command, id)
+}
+
 pub(crate) fn next_subscription(rule: &str, after: i64) -> Option<i64> {
     Calendar::parse(rule)?.next(after)
 }
@@ -412,6 +416,9 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
     manual::restore(&mut db, &scope, &owner)?;
     let mut subscriptions = crate::panel::operations::subscriptions::Worker::start(&mut db, path)?;
     let mut dependencies = crate::panel::operations::dependencies::Worker::start(&mut db, path)?;
+    if crate::bootstrap::enabled() && !rollback {
+        crate::panel::operations::system::restore_cleanup(&db)?;
+    }
     if rollback && spool.is_some() {
         // The target gRPC worker is still empty and crond is held by the
         // entrypoint. Publish the system file *before* releasing any live
