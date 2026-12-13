@@ -1,0 +1,106 @@
+//! Opt-in handoff from a live develop Node scheduler. The same scheduler
+//! mutation lease fences HTTP re-registration until the final acknowledgement.
+use super::super::{Lock, Snapshot, number, rpc, scheduler};
+use super::{Result, calendar::Calendar, now};
+use rusqlite::{Connection, OpenFlags};
+use std::{
+    env,
+    path::{Path, PathBuf},
+};
+pub(super) struct Handoff {
+    lock: Lock,
+    certs: PathBuf,
+    database: PathBuf,
+    port: u16,
+    detached: bool,
+}
+impl Handoff {
+    pub(super) fn take(db: &Connection, path: &Path, all: bool) -> Result<Option<Self>> {
+        let Some(mode) = env::var_os("QL_RUST_CRON_HANDOFF") else {
+            return Ok(None);
+        };
+        if mode != "node" || !all || env::var("QL_SCHEDULER").as_deref() != Ok("node") {
+            return Err(
+                "handoff requires the full native HTTP worker and QL_SCHEDULER=node".into(),
+            );
+        }
+        let config = path
+            .parent()
+            .and_then(Path::parent)
+            .ok_or("missing data root")?
+            .join("config");
+        let mut guard = Self {
+            lock: Lock::scheduler(&config)?,
+            certs: config.join("grpc"),
+            database: path.to_owned(),
+            port: env::var("GRPC_PORT")?.parse()?,
+            detached: false,
+        };
+        if !scheduler(&guard.certs, Some(guard.port)).unwrap_or(false) {
+            return Err("scheduler offline".into());
+        }
+        // An invalid snapshot must never disarm a working scheduler.
+        let plans = Snapshot::load(db)?;
+        for plan in plans.plans {
+            for rule in plan.rules {
+                if Calendar::parse(&rule).and_then(|c| c.next(now())).is_none() {
+                    return Err("unsupported schedule in handoff".into());
+                }
+            }
+        }
+        Self::drained(db)?;
+        guard.lock.check()?;
+        let mut empty = vec![];
+        number(&mut empty, 2, 1);
+        // A lost reply is ambiguous. Re-register on error, in serialized RPC
+        // order, even if the server may have already applied the withdrawal.
+        guard.detached = true;
+        guard.replace(&empty, 5)?;
+        Self::drained(db)?;
+        Ok(Some(guard))
+    }
+    fn drained(db: &Connection) -> Result<()> {
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM CronTriggers WHERE state IN ('queued','running') AND owner IS NOT 'rust-timer')",[],|r|r.get::<_,bool>(0))?{
+            return Err("drain Node jobs before handoff".into())
+        }
+        Ok(())
+    }
+    pub(super) fn check(&self) -> Result<()> {
+        Ok(self.lock.check()?)
+    }
+    fn replace(&self, payload: &[u8], timeout: usize) -> Result<()> {
+        self.check()?;
+        let ack = rpc(
+            &self.certs,
+            self.port,
+            "/com.ql.cron.Cron/addCron",
+            payload,
+            timeout,
+        )
+        .ok_or("missing replacement reply")?;
+        if ack.status != 0 || !ack.payload.is_empty() {
+            return Err("replacement rejected".into());
+        }
+        self.check()
+    }
+    pub(super) fn release(&mut self) -> Result<()> {
+        self.check()?;
+        let mut db = Connection::open_with_flags(&self.database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let tx = db.transaction()?;
+        let snapshot = Snapshot::load(&tx)?;
+        tx.commit()?;
+        let timeout = (5 + snapshot.plans.len().div_ceil(200)).min(120);
+        self.replace(&snapshot.request(&Default::default()), timeout)?;
+        self.detached = false;
+        Ok(())
+    }
+}
+impl Drop for Handoff {
+    fn drop(&mut self) {
+        if self.detached
+            && let Err(err) = self.release()
+        {
+            eprintln!("failed to restore Node timers, explicit recovery required: {err}");
+        }
+    }
+}

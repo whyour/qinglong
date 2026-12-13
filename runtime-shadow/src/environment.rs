@@ -150,7 +150,7 @@ fn reserved(en: bool) -> Response {
     )
 }
 
-fn encode_uri(value: &str) -> String {
+pub(in crate::panel) fn encode_uri(value: &str) -> String {
     // encodeURI leaves reserved punctuation intact, unlike form encoding.
     let mut out = String::new();
     for b in value.bytes() {
@@ -271,7 +271,7 @@ impl std::fmt::Display for Reserved {
 }
 impl std::error::Error for Reserved {}
 
-fn timestamp(db: &Connection) -> rusqlite::Result<String> {
+pub(in crate::panel) fn timestamp(db: &Connection) -> rusqlite::Result<String> {
     // Date.toString() uses the panel's local time, unlike Sequelize timestamps.
     let (local, seconds): (String, i64) = db.query_row(
         "SELECT datetime('now','localtime'),unixepoch('now','localtime')-unixepoch('now')",

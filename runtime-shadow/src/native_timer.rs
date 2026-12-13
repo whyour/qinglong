@@ -6,6 +6,8 @@ mod calendar;
 mod control;
 #[path = "native_execution.rs"]
 mod execution;
+#[path = "native_handoff.rs"]
+mod handoff;
 #[path = "native_manual.rs"]
 mod manual;
 #[path = "native_queue.rs"]
@@ -146,8 +148,26 @@ struct Timers {
 impl Timers {
     // Build a complete replacement before publishing. No timer is armed for a
     // malformed rule, and no previously active timer is lost on a failed reload.
-    fn load(db: &mut Connection, scope: &Selection, owner: &str, previous: &Self) -> Result<Self> {
+    fn load(
+        db: &mut Connection,
+        scope: &Selection,
+        owner: &str,
+        previous: &Self,
+        all: bool,
+    ) -> Result<Self> {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = Self::stage(&tx, scope, owner, previous)?;
+        audit(&tx, scope, &result, all)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn stage(
+        tx: &rusqlite::Transaction<'_>,
+        scope: &Selection,
+        owner: &str,
+        previous: &Self,
+    ) -> Result<Self> {
         let mut result = Timers::default();
         let at = now();
         // A write to an unrelated table or task must not advance the cursor
@@ -158,7 +178,7 @@ impl Timers {
             .map(|Reverse((time, id, i))| ((*id, *i), *time))
             .collect();
         for &id in scope {
-            let Some(task) = Task::load(&tx, id)? else {
+            let Some(task) = Task::load(tx, id)? else {
                 continue;
             };
             for (i, rule) in task.rules.iter().enumerate() {
@@ -177,7 +197,7 @@ impl Timers {
             }
             result.tasks.insert(id, task);
         }
-        queue::restore(&tx, &result.tasks, &previous.tasks, scope, owner, at)?;
+        queue::restore(tx, &result.tasks, &previous.tasks, scope, owner, at)?;
         for task in result.tasks.values() {
             if previous.tasks.get(&task.id) == Some(task) || task.catchup == 0 || task.revision == 0
             {
@@ -188,7 +208,7 @@ impl Timers {
                     result.parsed[rule].latest(task.revision.max(at - task.catchup), at)
                 {
                     queue::publish(
-                        &tx,
+                        tx,
                         task,
                         &slot_id(task.id, index, rule, slot),
                         slot,
@@ -199,7 +219,6 @@ impl Timers {
                 }
             }
         }
-        tx.commit()?;
         Ok(result)
     }
 
@@ -287,9 +306,10 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
     let mut interrupt = signal(SignalKind::interrupt())?;
     let version = |db: &Connection| db.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0));
     let mut seen = version(&db)?;
+    let mut handoff = handoff::Handoff::take(&db, &paths.db, all)?;
     let mut scope = selection(&db, spec, all)?;
     let mut inherited = execution::settle(path, &mut db, &scope, &owner)?;
-    let mut timers = Timers::load(&mut db, &scope, &owner, &Timers::default())?;
+    let mut timers = Timers::load(&mut db, &scope, &owner, &Timers::default(), all)?;
     manual::restore(&mut db, &scope, &owner)?;
     if control.is_none() {
         println!(
@@ -308,6 +328,9 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
     let mut pumping = true;
     let mut settle = false;
     loop {
+        if let Some(guard) = &handoff {
+            guard.check()?;
+        }
         let tick = async {
             // Children of a killed worker have no local wait handle. Watch
             // only these inherited identities and stop polling on their exit.
@@ -332,7 +355,7 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
                     if unchanged {
                         seen = current;
                     } else {
-                        match Timers::load(&mut db, &replacement, &owner, &timers) {
+                        match Timers::load(&mut db, &replacement, &owner, &timers, all) {
                             Ok(next) => {
                                 scope = replacement;
                                 timers = next;
@@ -382,6 +405,9 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
         }
         if stopping && children.is_empty() && !settle && !cancelling {
             queue::shutdown(&mut db, &owner)?;
+            if let Some(guard) = &mut handoff {
+                guard.release()?;
+            }
             return Ok(());
         }
         let mut delay = if stopping {
@@ -404,7 +430,8 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
         tokio::select! {
             _=watcher.tick(),if control.is_some() && !stopping=>refresh=true,
             Some(request)=async {control.as_mut().unwrap().recv().await},if control.is_some() && !stopping=>{
-                let (submitted,stopped)=control::handle(request,&mut db,(!all).then_some(&scope),&owner,valid,&paths);
+                if let Some(guard)=&handoff {guard.check()?;}
+                let (submitted,stopped)=control::handle(request,&mut db,&mut scope,all,&mut timers,&owner,valid,&paths);
                 pumping|=submitted || stopped;
                 cancelling|=stopped;
                 settle|=stopped;
@@ -412,7 +439,7 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
             },
             _=term.recv()=>stopping=true,
             _=interrupt.recv()=>stopping=true,
-            _=hup.recv(),if !stopping=>match Timers::load(&mut db,&scope,&owner,&timers){
+            _=hup.recv(),if !stopping=>match Timers::load(&mut db,&scope,&owner,&timers,all){
                 Ok(new)=>{timers=new;pumping=true;valid=true;if control.is_none(){println!("{}",json!({"reloaded":true,"rules":timers.next.len()}))}},
                 Err(e)=>eprintln!("scheduler reload rejected: {e}"),
             },
@@ -428,4 +455,71 @@ fn explicit_scope_only() {
         assert!(selected(bad).is_err())
     }
     assert_eq!(selected("1,2").unwrap().len(), 2)
+}
+
+fn zone() -> String {
+    let name = std::env::var("TZ")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            fs::read_to_string("/etc/timezone")
+                .ok()
+                .map(|s| s.trim().to_owned())
+        })
+        .unwrap_or_else(|| "UTC".into());
+    match name.as_str() {
+        "Etc/UTC" | "Etc/GMT" | "GMT" | "UTC0" => "UTC".into(),
+        _ => name,
+    }
+}
+
+// The native heap is published synchronously, so no unconfirmed RPC token is
+// required. Preserve the original start of every unchanged audit interval.
+fn audit(
+    tx: &rusqlite::Transaction<'_>,
+    scope: &Selection,
+    timers: &Timers,
+    all: bool,
+) -> Result<()> {
+    let at = now();
+    if all {
+        tx.execute(
+            "INSERT OR IGNORE INTO CronPlanCoverage(id,since) VALUES(1,?1)",
+            [at],
+        )?;
+    }
+    let rules: Vec<_> = timers
+        .tasks
+        .values()
+        .flat_map(|t| {
+            t.rules
+                .iter()
+                .enumerate()
+                .map(move |(i, rule)| json!([t.id.to_string(), i, rule]))
+        })
+        .collect();
+    let desired = "WITH desired AS (SELECT json_extract(value,'$[0]') AS task,json_extract(value,'$[1]') AS idx,json_extract(value,'$[2]') AS rule FROM json_each(?1))";
+    let rows = json!(rules).to_string();
+    let tz = zone();
+    tx.execute(
+        &format!(
+            "{desired} UPDATE CronPlanRules SET until=?2,closed_by=NULL WHERE until IS NULL
+        AND (?4 OR cron_id IN (SELECT CAST(value AS TEXT) FROM json_each(?5)))
+        AND (cron_id,rule_index,schedule,zone) NOT IN (SELECT task,idx,rule,?3 FROM desired)"
+        ),
+        rusqlite::params![rows, at, tz, all, json!(scope).to_string()],
+    )?;
+    tx.execute(
+        &format!(
+            "{desired} INSERT OR IGNORE INTO CronPlanRules(cron_id,rule_index,schedule,zone,since)
+        SELECT task,idx,rule,?3,?2 FROM desired"
+        ),
+        rusqlite::params![rows, at, tz],
+    )?;
+    // Match develop retention. Never prune another owner's partial scope.
+    tx.execute("DELETE FROM CronPlanRules WHERE until < ?1 AND
+        (?2 OR cron_id IN (SELECT CAST(value AS TEXT) FROM json_each(?3))) AND
+        (closed_by IS NULL OR closed_by IN (SELECT token FROM CronPlanSwitches WHERE last_at < ?1))",
+        rusqlite::params![at-3*86400000,all,json!(scope).to_string()])?;
+    Ok(())
 }

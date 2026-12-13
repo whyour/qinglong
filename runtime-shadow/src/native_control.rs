@@ -1,5 +1,9 @@
 //! The authenticated HTTP listener sends commands to the only owner of the
 //! timer lock. There is no second listener or unauthenticated IPC endpoint.
+#[path = "native_plans.rs"]
+mod plans;
+#[path = "native_queries.rs"]
+mod queries;
 use super::{Result, Selection, execution::Paths, manual, stop};
 use crate::{
     Database, PanelJson,
@@ -26,6 +30,7 @@ pub(crate) struct Request {
 }
 enum Action {
     Probe,
+    Edit(Writer, plans::Change),
     Submit(Writer, Selection),
     Stop(Writer, Selection, Option<i64>, Option<String>, bool),
     Poll(Vec<i64>),
@@ -102,7 +107,9 @@ impl Control {
 pub(super) fn handle(
     request: Request,
     db: &mut Connection,
-    scope: Option<&Selection>,
+    scope: &mut Selection,
+    all: bool,
+    timers: &mut super::Timers,
     owner: &str,
     ready: bool,
     paths: &Paths,
@@ -130,17 +137,33 @@ pub(super) fn handle(
                 );
             }
             Action::Poll(ids) => return stop::poll(db, ids),
+            Action::Edit(w, change) => (w, &change.ids),
             Action::Submit(_, _) if !ready => return Ok(Reply::unavailable()),
             Action::Submit(w, ids) | Action::Stop(w, ids, ..) => (w, ids),
         };
-        if scope.is_some_and(|allowed| !ids.is_subset(allowed)) {
+        if !all && (ids.is_empty() || !ids.is_subset(scope)) {
             return Ok(Reply::error(409, "Task outside native scheduler selection"));
         }
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if !writer.active(&paths.db)? {
             return Ok(Reply::error(401, "Token expired"));
         }
+        let mut pending = None;
         let response = match &action {
+            Action::Edit(_, change) => {
+                let response = change.apply(&tx, paths)?;
+                if response.body["code"] == 200 && change.affects_timers() {
+                    let replacement = if all {
+                        super::selection(&tx, "all", true)?
+                    } else {
+                        scope.clone()
+                    };
+                    let next = super::Timers::stage(&tx, &replacement, owner, timers)?;
+                    super::audit(&tx, &replacement, &next, all)?;
+                    pending = Some((replacement, next));
+                }
+                response
+            }
             Action::Submit(..) => Reply::new(manual::submit(&tx, ids, owner)?),
             Action::Stop(_, _, instance, key, en) => {
                 stop::request(&tx, ids, *instance, key.as_deref(), *en, paths)?
@@ -148,7 +171,15 @@ pub(super) fn handle(
             _ => unreachable!(),
         };
         if response.body["code"] == 200 && !reply.is_closed() {
+            if !writer.active(&paths.db)? {
+                return Ok(Reply::error(401, "Token expired"));
+            }
             tx.commit()?;
+            // No await or fallible work between publishing SQLite and the heap.
+            if let Some((selection, next)) = pending {
+                *scope = selection;
+                *timers = next;
+            }
             changed = true;
         }
         Ok(response)
@@ -159,14 +190,14 @@ pub(super) fn handle(
     });
     let _ = reply.send(result);
     (
-        changed && matches!(action, Action::Submit(..)),
+        changed && matches!(action, Action::Submit(..) | Action::Edit(..)),
         changed && matches!(action, Action::Stop(..)),
     )
 }
 pub(crate) fn routes() -> Router<Database> {
     let mut app = Router::new();
     for base in ["/api/crons", "/open/crons"] {
-        app = app
+        app = plans::routes(app, base)
             .route(&format!("{base}/run"), put(batch))
             .route(&format!("{base}/stop"), put(batch))
             .route(

@@ -135,12 +135,19 @@ pub(crate) async fn validate_body(
     let setup = super::super::initialization::is_credential_request(&request);
     let app_form = matches!(request.uri().path(), "/api/apps" | "/open/apps");
     let limit = if setup { 16 * 1024 } else { BODY_LIMIT };
+    let cron = request
+        .uri()
+        .path()
+        .strip_prefix("/api/crons")
+        .or_else(|| request.uri().path().strip_prefix("/open/crons"));
     let write = setup
-        || (request.method() == Method::PUT
-            && matches!(
-                request.uri().path(),
-                "/api/crons/run" | "/api/crons/stop" | "/open/crons/run" | "/open/crons/stop"
-            ))
+        || matches!(
+            (request.method(), cron),
+            (
+                &Method::PUT,
+                Some("" | "/run" | "/stop" | "/pin" | "/unpin" | "/enable" | "/disable")
+            ) | (&Method::POST | &Method::DELETE, Some("" | "/labels"))
+        )
         || (super::super::data::namespace(request.uri().path()).is_some()
             && matches!(
                 *request.method(),

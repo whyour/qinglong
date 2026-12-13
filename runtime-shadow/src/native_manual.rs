@@ -100,7 +100,8 @@ pub(super) fn clear_queue(db: &Connection, trigger: &str) -> Result<()> {
     Ok(())
 }
 
-fn log_folder(command: &str, id: i64) -> String {
+pub(super) fn operand(command: &str, task_only: bool) -> Option<String> {
+    let mut active = false;
     let mut words = Vec::new();
     let mut word = String::new();
     let mut quote = None;
@@ -113,13 +114,15 @@ fn log_folder(command: &str, id: i64) -> String {
         if quote.is_none() {
             if matches!(c, '\'' | '"') {
                 quote = Some(c);
+                active = true;
                 continue;
             }
-            if ";&|<>()\n".contains(c) || c == '#' && word.is_empty() {
+            if ";&|<>()\n".contains(c) || c == '#' && !active {
                 break;
             }
             if c.is_whitespace() {
-                if !word.is_empty() {
+                if active {
+                    active = false;
                     words.push(std::mem::take(&mut word))
                 }
                 continue;
@@ -134,35 +137,52 @@ fn log_folder(command: &str, id: i64) -> String {
                 word.push('\\')
             }
             if next != '\n' {
+                active = true;
                 word.push(next)
             }
         } else {
+            active = true;
             word.push(c)
         }
     }
     if quote.is_some() {
         words.clear()
-    } else if !word.is_empty() {
+    } else if active {
         words.push(word)
     }
     let mut words = words.iter().map(String::as_str).peekable();
-    words.next_if_eq(&"task");
+    if words.next_if_eq(&"task").is_none() && task_only && words.peek() == Some(&"ql") {
+        return None;
+    }
     while let Some(option) = words.next_if(|x| matches!(*x, "-l" | "-m")) {
         if option == "-m" {
             words.next();
         }
     }
-    let mut arg = words.next().unwrap_or("task");
+    let mut arg = words.next()?;
     if matches!(
         arg.rsplit('/').next(),
         Some("node" | "python" | "python3" | "bash" | "sh" | "ts-node" | "ts-node-transpile-only")
     ) {
         arg = words.next().unwrap_or(arg)
     }
+    Some(arg.to_owned())
+}
+
+pub(super) fn log_folder(command: &str, id: i64) -> String {
+    let operand = operand(command, false);
+    let arg = operand
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("task");
     let stem = arg.rsplit_once('.').map_or(arg, |(s, _)| s);
     let mut name = String::new();
     let mut invalid = false;
-    let suffix = format!("_{id}");
+    let suffix = if id > 0 {
+        format!("_{id}")
+    } else {
+        String::new()
+    };
     let path = stem.rsplitn(3, '/').take(2).collect::<Vec<_>>();
     for ch in path.into_iter().rev().collect::<Vec<_>>().join("_").chars() {
         if name.chars().count() + suffix.len() >= 100 {

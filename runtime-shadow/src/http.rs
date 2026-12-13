@@ -182,7 +182,10 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
         }
         let scripts = panel::scripts::is_route(route);
         let data = panel::data::namespace(route).is_some();
-        if (scripts || data || route == "/api/health/" || route == "/open/health/")
+        let crons = matches!(route, "/api/crons" | "/open/crons")
+            || route.starts_with("/api/crons/")
+            || route.starts_with("/open/crons/");
+        if (scripts || data || crons || route == "/api/health/" || route == "/open/health/")
             && route.ends_with('/')
         {
             route = &route[..route.len() - 1];
@@ -222,8 +225,7 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
         *request.uri_mut() = uri;
         if scripts
             || data
-            || (!retrieval
-                && (route.starts_with("/api/crons/") || route.starts_with("/open/crons/")))
+            || crons
             || matches!(
                 route,
                 "/api/auth/token" | "/open/auth/token" | "/open/auth/token/"

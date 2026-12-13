@@ -162,7 +162,30 @@ QL_RUST_SCHEDULER=native QL_RUST_CRON_IDS=101,102 \
 - 停止请求先落库，按实例和进程出生身份验证 Python 监护进程，再使用 Linux pidfd 终止其子进程。依靠监护进程收养孤儿进程并等待退出，保留输出与退出回执。批量重试使用相同的 Idempotency-Key。8 秒内未能确认退出时返回 503，已提交的停止请求继续处理。跨 PID 命名空间、监护进程自身被强杀后的孤儿树、旧版无身份进程不在本轮保证范围内。
 - 在 dev 的独立 PID 命名空间中用下节的基线和二进制运行 `node -r ts-node/register/transpile-only runtime-shadow/control-contract.test.cjs`。测试使用真实监护进程和临时任务，比较 develop 提交结果，核对 HTTP、日志、进程及账本。实验接口单独验收，尚未计入默认面板的全量路由成功数。
 
-尚未自动撤销 Node 或系统 crond 的旧注册。生产启动切换、任务增删改接口、开机与一次性任务、异常退出时的 Node 报告器及所有业务响应细节仍需继续验证。
+### 周期任务管理与调度交接
+
+在上述原生 HTTP 模式下，`/api/crons` 和 `/open/crons` 另有以下 13 条方法和路径组合。读取接受面板会话、`crons` 或 `crons:read`，写入只接受面板会话或 `crons`。ID 选择限制调度和写入，不裁剪面板的全库查询。
+
+| 方法 | 相对路径 | 行为 |
+| --- | --- | --- |
+| GET | 根路径、`/:id`、`/detail?log_path=...`、`/preview?schedule=...` | 列表和按 ID 详情显示运行、排队状态及下次触发时间。按日志路径查原始记录。预览返回三个时刻和时区 |
+| POST、PUT、DELETE | 根路径 | 创建、编辑和批量删除。创建要求 `all`。带脚本、命令、订阅或修订的删除先复核整批条件 |
+| PUT | `/enable`、`/disable`、`/pin`、`/unpin` | 批量启停和置顶。启用时重新校验全部生效规则 |
+| POST、DELETE | `/labels` | 批量添加和移除标签，保持既有顺序 |
+
+计时器持有者在同一个 SQLite 写事务中更新任务、预备新计时器、校验定时队列并写计划审计。保留未变任务的触发游标。提交成功后立即交换计时器，再回复请求。手动排队项在派发前复核原快照。正在执行的实例仍按原身份结算。数据库回滚可能留下已创建的空日志目录。
+
+默认仍须先撤销其他调度源。仅在独立 dev 副本中测试从运行中的 Node 调度器接管时，可用以下配置。要求 Node 和 Rust 共用数据目录、时区、调度锁及 gRPC 双向 TLS 证书。停止外部写入，排空 Node 任务，确认系统 crond 没有相同计划。保留原 Node 调度服务供交还。
+
+```sh
+QL_SCHEDULER=node GRPC_PORT=5500 QL_RUST_CRON_HANDOFF=node \
+  QL_RUST_SCHEDULER=native QL_RUST_CRON_IDS=all \
+  "$QL_SHADOW_BIN" --http "$QL_DATA_DIR/db/database.sqlite" 5701
+```
+
+接管期间持有 develop 的 `crontab.list.scheduler.lock`。预检通过后经 mTLS 提交空的全量快照，收到确认才启动 Rust 计时器。正常退出等待本地子进程结算，按最新数据库交还已启用的周期计划。撤销注册后启动失败也会尝试交还。保留原服务时禁止并行直接调用注册 RPC。锁失效、强杀、断网或 Node 重启后需要人工核对所有权和在途任务，再从数据库恢复单个调度器，不能假设已自动交还。
+
+尚未接管系统 crond、`crontab.list` 文件发布、开机和一次性调度、生产入口、异常退出时的 Node 报告器。新增或启用特殊计划返回 409。在同一隔离环境执行 `node -r ts-node/register/transpile-only runtime-shadow/plans-contract.test.cjs`，测试会启动真实 develop gRPC 调度器、Rust 服务和临时任务，退出后销毁副本。
 
 ## 逐接口验收
 
