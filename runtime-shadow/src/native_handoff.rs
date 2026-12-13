@@ -1,7 +1,7 @@
 //! Opt-in handoff from a live develop Node scheduler. The same scheduler
 //! mutation lease fences HTTP re-registration until the final acknowledgement.
 use super::super::{Lock, Snapshot, number, rpc, scheduler};
-use super::{Result, calendar::Calendar, now};
+use super::{Result, calendar::Calendar, durable, now};
 use rusqlite::{Connection, OpenFlags};
 use std::{
     env,
@@ -29,8 +29,20 @@ impl Handoff {
             .and_then(Path::parent)
             .ok_or("missing data root")?
             .join("config");
+        // A SIGKILL leaves proper-lockfile's 30 s lease behind. Only an
+        // unfinished transfer may wait through that window. Never force-unlock.
+        let mut retries = if durable::phase(db)?.is_some() { 7 } else { 0 };
+        let lock = loop {
+            match Lock::scheduler(&config) {
+                Ok(lease) => break lease,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && retries > 0 => {
+                    retries -= 1
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
         let mut guard = Self {
-            lock: Lock::scheduler(&config)?,
+            lock,
             certs: config.join("grpc"),
             database: path.to_owned(),
             port: env::var("GRPC_PORT")?.parse()?,
@@ -54,6 +66,7 @@ impl Handoff {
         number(&mut empty, 2, 1);
         // A lost reply is ambiguous. Re-register on error, in serialized RPC
         // order, even if the server may have already applied the withdrawal.
+        durable::withdrawing(db)?;
         guard.detached = true;
         guard.replace(&empty, 5)?;
         Self::drained(db)?;
@@ -85,13 +98,35 @@ impl Handoff {
     }
     pub(super) fn release(&mut self) -> Result<()> {
         self.check()?;
-        let mut db = Connection::open_with_flags(&self.database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let flags = if durable::enabled() {
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+        };
+        let mut db = Connection::open_with_flags(&self.database, flags)?;
         let tx = db.transaction()?;
         let snapshot = Snapshot::load(&tx)?;
+        if durable::enabled() {
+            tx.execute(
+                "UPDATE RustCronTransfer SET phase='returning' WHERE id=1",
+                [],
+            )?;
+        }
         tx.commit()?;
         let timeout = (5 + snapshot.plans.len().div_ceil(200)).min(120);
         self.replace(&snapshot.request(&Default::default()), timeout)?;
         self.detached = false;
+        Ok(())
+    }
+    pub(super) fn finish(&self, db: &mut Connection) -> Result<()> {
+        self.check()?;
+        if self.detached {
+            return Err("handoff has not been acknowledged".into());
+        }
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM RustCronCursors", [])?;
+        tx.execute("DELETE FROM RustCronTransfer WHERE phase='returning'", [])?;
+        tx.commit()?;
         Ok(())
     }
 }

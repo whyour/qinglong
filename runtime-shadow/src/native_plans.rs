@@ -1,6 +1,6 @@
 //! Definition changes run on the scheduler owner. An HTTP thread never
 //! installs a heap or dispatches a command on its own.
-use super::super::{calendar::Calendar, now};
+use super::super::{calendar::Calendar, durable, now};
 use super::{
     Action, Control, Database, Extension, Input, Paths, Reply, Response, Result, Router, Selection,
     Uri, Writer, manual, post, put, queries, validation,
@@ -131,6 +131,18 @@ fn definition(v: &mut Value, update: bool) -> std::result::Result<(), Response> 
     }
     if update && id(&v["id"]).is_none() {
         return Err(invalid("id", "\"id\" is required"));
+    }
+    if v["schedule"].as_str().is_some_and(durable::supported) {
+        if v["extra_schedules"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+        {
+            return Err(invalid(
+                "extra_schedules",
+                "Special schedules cannot include extra rules",
+            ));
+        }
+        return Ok(());
     }
     if v["schedule"].as_str().is_some_and(special) {
         return Err(Reply::error(409, "Special schedules require the legacy scheduler").response());
@@ -326,8 +338,16 @@ impl Change {
             }
             Op::Enable(enabled) => {
                 let ids = json!(self.ids).to_string();
-                if enabled&&tx.query_row("SELECT EXISTS(SELECT 1 FROM Crontabs WHERE id IN (SELECT value FROM json_each(?1)) AND (schedule GLOB '@once*' OR schedule GLOB '@boot*'))",[&ids],|r|r.get::<_,bool>(0))?{
-                    return Ok(Reply::error(409,"Special schedules require the legacy scheduler"))
+                if enabled {
+                    let mut query=tx.prepare("SELECT schedule FROM Crontabs WHERE id IN (SELECT value FROM json_each(?1)) AND (schedule GLOB '@once*' OR schedule GLOB '@boot*')")?;
+                    for row in query.query_map([&ids], |r| r.get::<_, String>(0))? {
+                        if !durable::supported(&row?) {
+                            return Ok(Reply::error(
+                                409,
+                                "Special schedules require the legacy scheduler",
+                            ));
+                        }
+                    }
                 }
                 tx.execute(&format!("UPDATE Crontabs SET isDisabled=?1,saved=1,updatedAt={STAMP},
                     recovery_from=CASE WHEN ?1=0 THEN max(?2,coalesce(recovery_from,0)+1) ELSE recovery_from END

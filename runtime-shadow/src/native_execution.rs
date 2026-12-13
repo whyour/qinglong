@@ -66,8 +66,8 @@ impl Gate {
                 let db=Connection::open_with_flags(&self.db,OpenFlags::SQLITE_OPEN_READ_ONLY)?;
                 Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM CronTriggers t JOIN Crontabs c ON c.id=t.cron_id
  WHERE t.id=?1 AND t.command_identity=?2 AND t.state='running' AND COALESCE(t.stop_requested,0)=0
- AND ((t.source<>'manual' AND c.isDisabled IS NOT 1 AND COALESCE(c.recovery_from,0)<=t.queued_at)
- OR (t.source='manual' AND EXISTS(SELECT 1 FROM CronManualSubmissions m WHERE m.trigger_id=t.id
+ AND ((t.source NOT IN ('manual','boot') AND c.isDisabled IS NOT 1 AND COALESCE(c.recovery_from,0)<=t.queued_at)
+ OR (t.source IN ('manual','boot') AND EXISTS(SELECT 1 FROM CronManualSubmissions m WHERE m.trigger_id=t.id
  AND json_extract(m.snapshot,'$.command')=c.command AND json_extract(m.snapshot,'$.isDisabled') IS c.isDisabled
  AND json_extract(m.snapshot,'$.recovery_from') IS c.recovery_from))))",params![self.id,self.identity],|r|r.get(0))?)
             };

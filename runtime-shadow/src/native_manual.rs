@@ -10,6 +10,15 @@ use std::{
 };
 
 pub(super) fn submit(tx: &Transaction, ids: &Selection, owner: &str) -> Result<Value> {
+    submit_as(tx, ids, owner, "manual", None)
+}
+pub(super) fn submit_as(
+    tx: &Transaction,
+    ids: &Selection,
+    owner: &str,
+    source: &str,
+    scheduled: Option<i64>,
+) -> Result<Value> {
     let token = queue::token()?;
     let mut result = vec![];
     let mut query = tx.prepare(&format!(
@@ -33,8 +42,8 @@ pub(super) fn submit(tx: &Transaction, ids: &Selection, owner: &str) -> Result<V
         } else {
             ("queued", None)
         };
-        tx.execute("INSERT INTO CronTriggers(id,cron_id,source,state,owner,observed_at,queued_at,finished_at,reason)
-            VALUES(?1,?2,'manual',?3,'rust-timer',?4,?4,CASE WHEN ?3='skipped' THEN ?4 END,?5)",params![trigger,id,state,now(),reason])?;
+        tx.execute("INSERT INTO CronTriggers(id,cron_id,source,state,owner,observed_at,queued_at,finished_at,reason,scheduled_at)
+            VALUES(?1,?2,?6,?3,'rust-timer',?4,?4,CASE WHEN ?3='skipped' THEN ?4 END,?5,?7)",params![trigger,id,state,now(),reason,source,scheduled])?;
         if !overlap {
             tx.execute(
                 "INSERT INTO CronManualSubmissions(trigger_id,token,snapshot) VALUES(?1,?2,?3)",
@@ -68,7 +77,7 @@ pub(super) fn restore(db: &mut Connection, scope: &Selection, owner: &str) -> Re
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let waiting=tx.prepare("SELECT t.id,t.cron_id,w.owner FROM CronTriggers t JOIN CronManualSubmissions m ON m.trigger_id=t.id
         LEFT JOIN CronConcurrencyWaiters w ON w.trigger_id=t.id
-        WHERE t.owner='rust-timer' AND t.source='manual' AND t.state='queued' AND t.started_at IS NULL
+        WHERE t.owner='rust-timer' AND t.source IN ('manual','boot') AND t.state='queued' AND t.started_at IS NULL
         AND COALESCE(t.stop_requested,0)=0 AND w.owner IS NOT ?1")?.query_map([owner],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,Option<String>>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     for (id, cron, old) in waiting {
         if !scope.contains(&cron) {

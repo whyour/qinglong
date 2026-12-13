@@ -183,9 +183,22 @@ QL_SCHEDULER=node GRPC_PORT=5500 QL_RUST_CRON_HANDOFF=node \
   "$QL_SHADOW_BIN" --http "$QL_DATA_DIR/db/database.sqlite" 5701
 ```
 
-接管期间持有 develop 的 `crontab.list.scheduler.lock`。预检通过后经 mTLS 提交空的全量快照，收到确认才启动 Rust 计时器。正常退出等待本地子进程结算，按最新数据库交还已启用的周期计划。撤销注册后启动失败也会尝试交还。保留原服务时禁止并行直接调用注册 RPC。锁失效、强杀、断网或 Node 重启后需要人工核对所有权和在途任务，再从数据库恢复单个调度器，不能假设已自动交还。
+接管期间持有 develop 的 `crontab.list.scheduler.lock`。预检通过后经 mTLS 提交空的全量快照，收到确认才启动 Rust 计时器。正常退出等待本地子进程结算，按最新数据库交还已启用的周期计划。撤销注册后启动失败也会尝试交还。保留原服务时禁止并行直接调用注册 RPC。未启用持久调度时，锁失效、强杀、断网或 Node 重启后需要人工核对所有权和在途任务，再从数据库恢复单个调度器，不能假设已自动交还。
 
-尚未接管系统 crond、`crontab.list` 文件发布、开机和一次性调度、生产入口、异常退出时的 Node 报告器。新增或启用特殊计划返回 409。在同一隔离环境执行 `node -r ts-node/register/transpile-only runtime-shadow/plans-contract.test.cjs`，测试会启动真实 develop gRPC 调度器、Rust 服务和临时任务，退出后销毁副本。
+默认配置仍拒绝新增或启用特殊计划，返回 409。生产入口和异常退出时的 Node 报告器保持原样。在同一隔离环境执行 `node -r ts-node/register/transpile-only runtime-shadow/plans-contract.test.cjs`，测试会启动真实 develop gRPC 调度器、Rust 服务和临时任务，退出后销毁副本。
+
+### 持久调度与中断恢复（仅限隔离副本）
+
+在上述原生 HTTP 全库模式下增加 `QL_RUST_DURABLE=1`。启用前先停用旧定时源，或按上节显式接管仍在运行的 Node 调度器。只在实验副本上使用，保留同一份 SQLite 数据、时区和进程命名空间。整个恢复期间保持配置一致。此模式会写入三张实验表。
+
+- `RustCronCursors` 保存每个任务、规则序号、规则文本、修订和时区对应的下一个计划时间。入队、登记全局等待和游标推进在同一写事务中。恢复会按原计划时间逐个补齐，使用 develop 的触发 ID 排重。规则变更、禁用和删除按新快照生效。首次接管前的历史仍按原补跑配置处理。开启后，已有游标的任务即使未配置补跑，也会追赶离线期间的计划，长时间停机要预估积压。正常运行仍遵循任务并发、过期、取消和挂起策略。
+- `RustCronSpecial` 保存逻辑启动标识的摘要和已提交的一次性目标。先准备依赖，再由启动方指定 `QL_RUST_BOOT_ID`。同一轮启动重用同一个标识，只有下一次逻辑启动才更换。该轮第一次加载时把启用的 `@boot` 任务以 `boot` 来源和启动标记一起提交。热更新、进程重启和本轮新增的任务不重复提交。禁止同时调用 Node 的开机入口。
+- 裸 `@once` 仍由用户手动运行。额外启用 `QL_RUST_ONCE_AT=1` 时支持 `@once <10 位 Unix 秒或 13 位毫秒>`。这是实验扩展。相同任务和目标时间只提交一次，写入 `scheduled_at` 并复用手动执行快照。已过期的目标在下次启用时提交，修改为其他时间可以重新安排。
+- `RustCronTransfer` 在撤下 Node 快照前记录边界。重新启动时必须保留相同的交接模式。等待共享锁过期，重新验证服务、计划和在途任务后再请求全量替换。交还期间先记录意图，在 Node 确认后覆盖截至回执的计划并排空已接收任务，最后清除交接记录和游标。Node 离线、仍有未排空的其他调度源或失去共享锁时拒绝继续。不能依靠该记录自动拉起进程或防止其他程序绕过锁直接注册。
+- 可选的 `QL_RUST_CROND_DIR` 指向专用、由 root 持有且仅 root 可访问的绝对路径，供同容器的 BusyBox `crond -f -c "$QL_RUST_CROND_DIR"` 使用。只处理有管理标记的 root 计划文件，拒绝覆盖现有的非托管文件。原子写入和回读后通过 `cron.update` 通知守护进程。可移植的五字段计划只写到期信号，脚本由 Rust 队列统一授权。缺失信号超过 2.5 秒后由日历补发。其余规则留在 Rust 计时器。不替换宿主机 crontab 或原有 `crontab.list`，旧系统计划须另行停用。
+- 仅在进程身份、未授权证明和退出证据一致时才重新投递未启动的任务。已经授权且没有明确退出信息的任务保留 `unknown` 状态，需结合外部结果核对。SQLite 无法与任意脚本的外部副作用原子提交。具有外部写入的脚本应使用 `QL_TRIGGER_ID` 做幂等处理。
+
+隔离 Linux 测试使用 `QL_TEST_BUSYBOX` 目录中的 musl 加载器 `ld` 和 `busybox`，执行 `node -r ts-node/register/transpile-only runtime-shadow/transfer-contract.test.cjs`。测试创建临时数据库和独立 spool，启动 develop 的 mTLS 调度器，在撤下及交还已应用但尚未回复时强杀 Rust 进程，同时验证队列积压、开机和一次性任务、真实分钟边界、授权证明和缺失回执。
 
 ### 任务执行历史、日志和状态回执
 

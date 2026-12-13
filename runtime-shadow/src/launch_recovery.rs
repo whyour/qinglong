@@ -1,5 +1,5 @@
 //! A closed authorization pipe can prove that a specific supervisor never
-//! launched. Only a matching proof can make a manual submission runnable again.
+//! launched. Only a matching proof can make a submission runnable again.
 use super::{Batch, Result, Witness, sample, settlement};
 use ring::digest::{SHA256, digest};
 use rusqlite::{Transaction, params};
@@ -76,15 +76,17 @@ pub(super) fn recover<'a>(
     let mut retire = Vec::new();
     let mut statement=tx.prepare("SELECT t.id,t.command_identity,t.instance_id,t.cron_id,COALESCE(t.stop_requested,0),
  t.reason IS 'restart',t.script_started_at IS NULL AND t.command_started_at IS NULL
- FROM CronTriggers t JOIN CronManualSubmissions m ON m.trigger_id=t.id
- WHERE t.source='manual' AND t.state='running' AND t.counted=0 AND t.command_identity IS NOT NULL
+ FROM CronTriggers t LEFT JOIN CronManualSubmissions m ON m.trigger_id=t.id
+ WHERE ((t.source IN ('manual','boot') AND m.trigger_id IS NOT NULL)
+ OR (?1 AND t.owner='rust-timer' AND t.source IN ('node','system','recovery') AND t.scheduled_at IS NOT NULL))
+ AND t.state='running' AND t.counted=0 AND t.command_identity IS NOT NULL
  AND t.started_at IS NOT NULL AND t.owner IS NOT NULL AND t.exit_pending IS NOT 1
  AND NOT EXISTS(SELECT 1 FROM CronStopRequests WHERE instance_id=t.instance_id AND targets IS NOT NULL)
  AND NOT EXISTS(SELECT 1 FROM CronBoundExitConflicts WHERE trigger_id=t.id)
  AND NOT EXISTS(SELECT 1 FROM CronLegacyExitBookings WHERE trigger_id=t.id)")?;
     // Finish enumerating before changing the table underneath the cursor.
     let rows = statement
-        .query_map([], |r| {
+        .query_map([scope.is_some()], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -127,13 +129,15 @@ pub(super) fn recover<'a>(
             tx.execute("UPDATE RunningInstances SET status=2,finished_at=unixepoch() WHERE id=?1 AND cron_id=?2 AND status=0",params![instance,cron])?;
             tx.execute("UPDATE Crontabs SET status=3,pid=NULL WHERE id=?1 AND (status=3 OR (status=0 AND pid=?2))
  AND queued_token=(SELECT token FROM CronManualSubmissions WHERE trigger_id=?3)",params![cron,pid,id])?;
+            tx.execute("UPDATE Crontabs SET status=1,pid=NULL WHERE id=?1 AND pid=?2 AND last_instance_id=?3 AND status=0
+ AND NOT EXISTS(SELECT 1 FROM CronManualSubmissions WHERE trigger_id=?4)",params![cron,pid,instance,id])?;
             tx.execute(
                 "DELETE FROM CronConcurrencyLeases WHERE trigger_id=?1 AND command_identity=?2",
                 params![id, owner],
             )?;
             if tx.execute("UPDATE CronTriggers SET state='queued',started_at=NULL,finished_at=NULL,reason=NULL,
  command_identity=NULL,process_identity=NULL,instance_id=NULL,log_path=NULL,dequeued_at=NULL
- WHERE id=?1 AND state='running' AND command_identity=?2",params![id,owner])?!=1{return Err("lost manual binding".into())}
+ WHERE id=?1 AND state='running' AND command_identity=?2",params![id,owner])?!=1{return Err("lost launch binding".into())}
             retire.push(w);
         } else {
             settlement::interrupted(tx, &id, cancelled)?;

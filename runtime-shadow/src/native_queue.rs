@@ -42,9 +42,8 @@ pub(super) fn publish(
     slot: i64,
     queued: i64,
     owner: &str,
-    recovery: bool,
+    source: &str,
 ) -> Result<()> {
-    let source = if recovery { "recovery" } else { "node" };
     if tx.execute(
         "INSERT INTO CronTriggers(id,cron_id,source,state,owner,observed_at,queued_at,scheduled_at)
  VALUES(?1,?2,?3,'queued','rust-timer',?4,?4,?5)
@@ -66,7 +65,7 @@ pub(super) fn publish(
     // The existing timer admits one running plus five repeats per task.
     if tx.query_row(
         "SELECT COUNT(*) FROM CronTriggers WHERE cron_id=?1 AND id<>?2
- AND state IN ('queued','running') AND source IN('node','recovery')",
+ AND state IN ('queued','running') AND source IN('node','recovery','system')",
         params![task.id, id],
         |r| r.get::<_, u64>(0),
     )? >= 6
@@ -95,7 +94,7 @@ pub(super) fn restore(
 ) -> Result<()> {
     let mut stmt=tx.prepare("SELECT t.id,t.cron_id,t.scheduled_at,t.queued_at,t.state,w.owner,w.token
  FROM CronTriggers t LEFT JOIN CronConcurrencyWaiters w ON w.trigger_id=t.id
- WHERE t.source IN ('node','recovery') AND t.started_at IS NULL AND t.command_identity IS NULL AND t.process_identity IS NULL
+ WHERE (t.source IN ('node','recovery') OR (t.source='system' AND t.owner='rust-timer')) AND t.started_at IS NULL AND t.command_identity IS NULL AND t.process_identity IS NULL
  AND ((t.state='queued' AND t.owner='rust-timer') OR (t.state='skipped' AND t.reason='restart' AND t.resume_pending=1))
  AND COALESCE(t.stop_requested,0)=0 AND t.scheduled_at IS NOT NULL AND t.queued_at IS NOT NULL ORDER BY t.queued_at,t.id")?;
     let rows = stmt
@@ -141,7 +140,7 @@ pub(super) fn restore(
             continue;
         };
         if state == "skipped" {
-            publish(tx, task, &id, slot, queued, owner, true)?
+            publish(tx, task, &id, slot, queued, owner, "recovery")?
         } else if expired(task, queued, at) {
             skip(tx, &id, "queue_timeout")?
         } else {
@@ -153,7 +152,7 @@ pub(super) fn restore(
 pub(super) fn shutdown(db: &mut Connection, owner: &str) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute("UPDATE CronTriggers SET state='skipped',reason='restart',finished_at=?2,resume_pending=1,queue_live_context=NULL
- WHERE state='queued' AND owner='rust-timer' AND source IN ('node','recovery') AND id IN(SELECT trigger_id FROM CronConcurrencyWaiters WHERE owner=?1)",params![owner,now()])?;
+ WHERE state='queued' AND owner='rust-timer' AND source IN ('node','recovery','system') AND id IN(SELECT trigger_id FROM CronConcurrencyWaiters WHERE owner=?1)",params![owner,now()])?;
     tx.execute("DELETE FROM CronConcurrencyWaiters WHERE owner=?1", [owner])?;
     tx.commit()?;
     Ok(())
@@ -233,7 +232,7 @@ pub(super) fn reap(tx: &Transaction) -> Result<()> {
 fn expired(task: &Task, queued: i64, time: i64) -> bool {
     task.wait > 0 && time >= queued.saturating_add(task.wait)
 }
-const ORDER:&str="SELECT w.trigger_id,w.token,w.owner,t.cron_id,t.queued_at,t.source='manual'
+const ORDER:&str="SELECT w.trigger_id,w.token,w.owner,t.cron_id,t.queued_at,t.source IN ('manual','boot')
  FROM CronConcurrencyWaiters w JOIN CronTriggers t ON t.id=w.trigger_id
  LEFT JOIN Crontabs c ON c.id=t.cron_id
  LEFT JOIN CronTriggers previous ON previous.instance_id=c.last_instance_id AND previous.cron_id=c.id
@@ -275,11 +274,11 @@ pub(super) async fn pump(
             "SELECT EXISTS(SELECT 1 FROM CronConcurrencyWaiters w
  LEFT JOIN CronTriggers t ON t.id=w.trigger_id LEFT JOIN Crontabs c ON c.id=t.cron_id
  WHERE w.owner=?1 AND (t.state IS NOT 'queued' OR COALESCE(t.stop_requested,0)<>0 OR c.id IS NULL
- OR t.queue_live_context IS NOT ?2 OR (t.source='manual' AND NOT EXISTS(
+ OR t.queue_live_context IS NOT ?2 OR (t.source IN ('manual','boot') AND NOT EXISTS(
  SELECT 1 FROM CronManualSubmissions m WHERE m.trigger_id=t.id AND json_extract(m.snapshot,'$.command')=c.command
  AND json_extract(m.snapshot,'$.recovery_from') IS c.recovery_from AND json_extract(m.snapshot,'$.isDisabled') IS c.isDisabled
  AND (c.allow_multiple_instances=1 OR c.queued_token=m.token)))
- OR (t.source<>'manual' AND (c.isDisabled=1 OR t.queued_at<COALESCE(c.recovery_from,0)
+ OR (t.source NOT IN ('manual','boot') AND (c.isDisabled=1 OR t.queued_at<COALESCE(c.recovery_from,0)
  OR (c.max_queue_wait>0 AND t.queued_at+c.max_queue_wait*1000<=?3)))))",
             params![owner, ctx, now()],
             |r| r.get(0),

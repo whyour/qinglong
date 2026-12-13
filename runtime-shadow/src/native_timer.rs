@@ -4,6 +4,8 @@
 mod calendar;
 #[path = "native_control.rs"]
 mod control;
+#[path = "native_durable.rs"]
+mod durable;
 #[path = "native_execution.rs"]
 mod execution;
 #[path = "native_handoff.rs"]
@@ -12,6 +14,8 @@ mod handoff;
 mod manual;
 #[path = "native_queue.rs"]
 mod queue;
+#[path = "native_spool.rs"]
+mod spool;
 #[path = "native_stop.rs"]
 mod stop;
 pub(crate) use control::{Control, Inbox, channel, routes};
@@ -141,6 +145,10 @@ fn selected(scope: &str) -> Result<Selection> {
 
 #[derive(Default)]
 struct Timers {
+    initialized: bool,
+    published: bool,
+    once: BTreeMap<i64, i64>,
+    replay_until: i64,
     tasks: Tasks,
     parsed: BTreeMap<String, Calendar>,
     next: BinaryHeap<Reverse<(i64, i64, usize)>>,
@@ -168,8 +176,23 @@ impl Timers {
         owner: &str,
         previous: &Self,
     ) -> Result<Self> {
-        let mut result = Timers::default();
         let at = now();
+        let initial = !previous.initialized;
+        let restore = durable::Resume::read(tx, initial)?;
+        let tz = zone();
+        let mut result = Timers {
+            initialized: true,
+            once: durable::deadlines(tx)?,
+            replay_until: if initial && durable::enabled() {
+                at
+            } else {
+                previous.replay_until
+            },
+            ..Timers::default()
+        };
+        if initial && durable::enabled() {
+            durable::boot(tx, owner)?;
+        }
         // A write to an unrelated table or task must not advance the cursor
         // past a due slot. Only changed rules start from the new wall clock.
         let cursors: BTreeMap<_, _> = previous
@@ -191,8 +214,24 @@ impl Timers {
                     .get(&(id, i))
                     .copied()
                     .filter(|_| previous.tasks.get(&id) == Some(&task))
-                    .or_else(|| result.parsed[rule].next(at))
+                    .or_else(|| {
+                        restore
+                            .slots
+                            .get(&(id, i))
+                            .filter(|(r, v, _)| r == rule && *v == task.revision)
+                            .map(|s| s.2)
+                    })
+                    .or_else(|| {
+                        result.parsed[rule].next(
+                            restore
+                                .boundary
+                                .map_or(at, |start| start.max(task.revision)),
+                        )
+                    })
                     .ok_or_else(|| format!("no next slot for task {id} rule {i}"))?;
+                if durable::enabled() {
+                    durable::save(tx, &task, i, next, &tz)?;
+                }
                 result.next.push(Reverse((next, id, i)));
             }
             result.tasks.insert(id, task);
@@ -204,6 +243,14 @@ impl Timers {
                 continue;
             }
             for (index, rule) in task.rules.iter().enumerate() {
+                if restore
+                    .slots
+                    .get(&(task.id, index))
+                    .is_some_and(|(r, v, _)| r == rule && *v == task.revision)
+                    || restore.boundary.is_some()
+                {
+                    continue;
+                }
                 if let Some(slot) =
                     result.parsed[rule].latest(task.revision.max(at - task.catchup), at)
                 {
@@ -214,7 +261,7 @@ impl Timers {
                         slot,
                         at,
                         owner,
-                        true,
+                        "recovery",
                     )?;
                 }
             }
@@ -222,13 +269,31 @@ impl Timers {
         Ok(result)
     }
 
-    fn due(&mut self, db: &mut Connection, owner: &str, at: i64) -> Result<bool> {
+    fn special_due(&mut self, db: &mut Connection, owner: &str, at: i64) -> Result<bool> {
+        if !self.once.values().any(|time| *time <= at) {
+            return Ok(false);
+        }
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        durable::submit_due(&tx, owner, at)?;
+        let once = durable::deadlines(&tx)?;
+        tx.commit()?;
+        self.once = once;
+        Ok(true)
+    }
+    fn due(
+        &mut self,
+        db: &mut Connection,
+        owner: &str,
+        at: i64,
+        spool: Option<&spool::Spool>,
+    ) -> Result<bool> {
         if !self.next.peek().is_some_and(|entry| entry.0.0 <= at) {
             return Ok(false);
         }
         // Only advance the heap after a successful commit. Register the whole
         // ready burst before allocating its first permit.
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tz = zone();
         let mut popped = vec![];
         let mut replacements = vec![];
         let result = (|| -> Result<()> {
@@ -243,6 +308,23 @@ impl Timers {
                 let mut count = 0;
                 while time <= at && count < 256 {
                     if current {
+                        let source = if let Some(spool) = spool {
+                            let Some(source) = spool.signal(task, time, at) else {
+                                break;
+                            };
+                            source
+                        } else {
+                            "node"
+                        };
+                        // Never turn a long outage into an artificial burst of
+                        // capacity/overlap skips. Let live rules keep their policy.
+                        // Recovery itself can take longer than the six-entry
+                        // queue. Include slots that elapsed while draining it.
+                        let replay =
+                            time <= self.replay_until || (durable::enabled() && at - time >= 1000);
+                        if durable::enabled() && durable::busy(&tx, id, replay)? {
+                            break;
+                        }
                         queue::publish(
                             &tx,
                             task,
@@ -250,13 +332,16 @@ impl Timers {
                             time,
                             at,
                             owner,
-                            false,
+                            if replay { "recovery" } else { source },
                         )?;
                     }
                     time = self.parsed[rule]
                         .next(if current { time } else { at })
                         .ok_or("invalid timer horizon")?;
                     count += 1;
+                }
+                if current && durable::enabled() && count > 0 {
+                    durable::save(&tx, task, i, time, &tz)?;
                 }
                 replacements.push(Reverse((time, id, i)));
             }
@@ -306,6 +391,8 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
     let mut interrupt = signal(SignalKind::interrupt())?;
     let version = |db: &Connection| db.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0));
     let mut seen = version(&db)?;
+    durable::initialize(&db, all)?;
+    let spool = spool::Spool::open()?;
     let mut handoff = handoff::Handoff::take(&db, &paths.db, all)?;
     let mut scope = selection(&db, spec, all)?;
     let mut inherited = execution::settle(path, &mut db, &scope, &owner)?;
@@ -325,6 +412,7 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
     let mut cancelling = true;
     let mut children = JoinSet::<()>::new();
     let mut stopping = false;
+    let mut cutoff = None;
     let mut pumping = true;
     let mut settle = false;
     loop {
@@ -349,6 +437,7 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
                     // recompile calendars or take a write lock for those.
                     let unchanged = valid
                         && replacement == scope
+                        && timers.once==durable::deadlines(&db)?
                         && replacement.iter().all(|&id| {
                             Task::load(&db, id).is_ok_and(|t| t.as_ref() == timers.tasks.get(&id))
                         });
@@ -373,6 +462,16 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
                     }
                 }
             }
+            if !timers.published && let Some(system)=&spool{
+                match system.install(&timers.tasks){
+                    Ok(())=>timers.published=true,
+                    Err(err)=>{
+                        eprintln!("crond publish failed, using calendar fallback: {err}");
+                        timers.published=true;
+                        valid=false;
+                    }
+                }
+            }
             if cancelling {
                 cancelling = cancellations.advance(&db, &scope, &paths)?;
                 settle |= cancelling;
@@ -380,11 +479,26 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
             if settle {
                 inherited = execution::settle(path, &mut db, &scope, &owner)?;
                 manual::restore(&mut db, &scope, &owner)?;
+                if db.query_row("SELECT EXISTS(SELECT 1 FROM CronTriggers t WHERE owner='rust-timer' AND state='queued'
+                    AND scheduled_at IS NOT NULL AND source IN ('node','system','recovery')
+                    AND NOT EXISTS(SELECT 1 FROM CronConcurrencyWaiters w WHERE w.trigger_id=t.id))",[],|r|r.get::<_,bool>(0))?{
+                    let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    queue::restore(&tx,&timers.tasks,&timers.tasks,&scope,&owner,now())?;
+                    tx.commit()?;
+                }
                 settle = false;
                 pumping = true;
             }
-            if !stopping {
-                if timers.due(&mut db, &owner, now())? {
+            if stopping && durable::enabled() && cutoff.is_none() && let Some(guard)=&mut handoff{
+                // Hold the shared lock through the last RPC. Cover the interval
+                // up to its acknowledgement with the same deterministic IDs.
+                guard.release()?;
+                cutoff=Some(now());
+            }
+            if !stopping || cutoff.is_some() {
+                let at=cutoff.unwrap_or_else(now);
+                if timers.special_due(&mut db,&owner,at)? {pumping=true;}
+                if timers.due(&mut db, &owner, at,if stopping{None}else{spool.as_ref()})? {
                     pumping = true
                 }
                 if pumping {
@@ -403,14 +517,27 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
             pumping = true;
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
-        if stopping && children.is_empty() && !settle && !cancelling {
+        let handing_back = stopping && handoff.is_some() && durable::enabled();
+        let drained = cutoff.is_some_and(|at| {
+            !timers.next.peek().is_some_and(|e| e.0.0 <= at)
+                && !timers.once.values().any(|time| *time <= at)
+                && !pumping
+                && inherited.is_empty()
+        });
+        if stopping && children.is_empty() && !settle && !cancelling && (!handing_back || drained) {
             queue::shutdown(&mut db, &owner)?;
             if let Some(guard) = &mut handoff {
-                guard.release()?;
+                if handing_back {
+                    guard.finish(&mut db)?
+                } else {
+                    guard.release()?;
+                }
             }
             return Ok(());
         }
-        let mut delay = if stopping {
+        let mut delay = if handing_back {
+            100
+        } else if stopping {
             60000
         } else {
             timers
@@ -418,6 +545,12 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
                 .peek()
                 .map_or(60000, |slot| (slot.0.0 - now()).clamp(0, 60000) as u64)
         };
+        if !stopping && let Some(at) = timers.once.values().min() {
+            delay = delay.min((*at - now()).max(0) as u64);
+        }
+        if delay == 0 && (spool.is_some() || durable::enabled()) {
+            delay = 50
+        }
         if !inherited.is_empty() || settle {
             delay = delay.min(250)
         }
