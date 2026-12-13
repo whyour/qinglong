@@ -247,7 +247,9 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
         {
             request.extensions_mut().insert(english(&state).await);
         }
-        if head {
+        // Import uses GET for a write. Preserve HEAD so its non-mutating
+        // handler can authorize the probe without invoking crontab.
+        if head && !matches!(route, "/api/crons/import" | "/open/crons/import") {
             *request.method_mut() = Method::GET;
         }
         let mut res = next.run(request).await;

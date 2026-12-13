@@ -9,12 +9,18 @@ use axum::{http::Method, routing::get};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use std::path::Path;
+#[path = "native_import.rs"]
+mod import;
 
 pub(super) fn routes(app: Router<Database>, base: &str) -> Router<Database> {
     let mut app = app
         .route(
             base,
             get(queries::list).post(change).put(change).delete(change),
+        )
+        .route(
+            &format!("{base}/import"),
+            get(import::read).head(|| async { axum::http::StatusCode::OK }),
         )
         .route(&format!("{base}/detail"), get(crate::detail))
         .route(&format!("{base}/preview"), get(queries::preview))
@@ -28,6 +34,7 @@ pub(super) fn routes(app: Router<Database>, base: &str) -> Router<Database> {
 
 #[derive(Clone, Copy)]
 enum Op {
+    Import,
     Create,
     Update,
     Remove,
@@ -272,6 +279,7 @@ impl Change {
     }
     pub(super) fn apply(&self, tx: &Transaction, paths: &Paths) -> Result<Reply> {
         match self.op {
+            Op::Import => return import::apply(tx, paths, &self.body, self.en),
             Op::Create | Op::Update => {
                 return match self.save(tx, paths) {
                     Err(err) if matches!(err.downcast_ref::<rusqlite::Error>(),Some(rusqlite::Error::SqliteFailure(e,_)) if e.extended_code==rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE) => {

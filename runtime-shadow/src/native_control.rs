@@ -8,6 +8,8 @@ mod plans;
 mod queries;
 #[path = "native_status.rs"]
 mod status;
+#[path = "native_views.rs"]
+mod views;
 use super::{Result, Selection, execution::Paths, manual, stop};
 use crate::{
     Database, PanelJson,
@@ -35,6 +37,7 @@ pub(crate) struct Request {
 enum Action {
     Probe,
     Edit(Writer, plans::Change),
+    View(Writer, views::Change),
     Report(Writer, Box<status::Report>),
     Submit(Writer, Selection),
     Stop(Writer, Selection, Option<i64>, Option<String>, bool),
@@ -142,12 +145,17 @@ pub(super) fn handle(
                 );
             }
             Action::Poll(ids) => return stop::poll(db, ids),
-            Action::Edit(w, change) => (w, &change.ids),
-            Action::Report(w, report) => (w, &report.ids),
+            // Views are panel metadata. Their IDs do not refer to jobs.
+            Action::View(_, change) if !ready && change.needs_ready() => {
+                return Ok(Reply::unavailable());
+            }
+            Action::View(w, _) => (w, None),
+            Action::Edit(w, change) => (w, Some(&change.ids)),
+            Action::Report(w, report) => (w, Some(&report.ids)),
             Action::Submit(_, _) if !ready => return Ok(Reply::unavailable()),
-            Action::Submit(w, ids) | Action::Stop(w, ids, ..) => (w, ids),
+            Action::Submit(w, ids) | Action::Stop(w, ids, ..) => (w, Some(ids)),
         };
-        if !all && (ids.is_empty() || !ids.is_subset(scope)) {
+        if !all && ids.is_some_and(|s| s.is_empty() || !s.is_subset(scope)) {
             return Ok(Reply::error(409, "Task outside native scheduler selection"));
         }
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -170,9 +178,10 @@ pub(super) fn handle(
                 }
                 response
             }
+            Action::View(_, change) => change.apply(&tx)?,
             Action::Report(_, report) => report.apply(&tx, paths)?,
-            Action::Submit(..) => Reply::new(manual::submit(&tx, ids, owner)?),
-            Action::Stop(_, _, instance, key, en) => {
+            Action::Submit(_, ids) => Reply::new(manual::submit(&tx, ids, owner)?),
+            Action::Stop(_, ids, instance, key, en) => {
                 stop::request(&tx, ids, *instance, key.as_deref(), *en, paths)?
             }
             _ => unreachable!(),
@@ -208,7 +217,7 @@ pub(super) fn handle(
 pub(crate) fn routes() -> Router<Database> {
     let mut app = crate::panel::scripts::cron_logs();
     for base in ["/api/crons", "/open/crons"] {
-        app = history::routes(plans::routes(app, base), base)
+        app = views::routes(history::routes(plans::routes(app, base), base), base)
             .route(&format!("{base}/status"), put(status::report))
             .route(&format!("{base}/run"), put(batch))
             .route(&format!("{base}/stop"), put(batch))

@@ -201,6 +201,23 @@ QL_SCHEDULER=node GRPC_PORT=5500 QL_RUST_CRON_HANDOFF=node \
 
 在隔离 dev 副本中运行 `node -r ts-node/register/transpile-only runtime-shadow/events-contract.test.cjs`。可通过 `QL_TEST_ZONE` 指定时区。测试将 develop 原版 Express 路由与 Rust 指向相同临时数据库，读取比较响应，写入使用独立的任务行比较持久化结果。另测回执并发重试、写统计失败时整笔回滚、强杀后重放及跨任务日志隔离。无效请求主要比对 HTTP 状态码，尚未逐字段对齐全部 Joi 错误正文。测试范围不含系统 crond 的生产接线。
 
+### 任务视图和系统计划导入
+
+在同一原生调度模式下，面板和 Open API 另有以下 7 条路径。应用必须有 `crons` 写权限。已有的 `GET /views` 仍允许 `crons:read`。
+
+| 方法 | 相对路径 | 行为 |
+| --- | --- | --- |
+| POST、PUT、DELETE | `/views` | 创建、编辑及批量删除。编辑保留省略的筛选、排序及关联方式，显式传入 `sorts: null` 清除排序 |
+| PUT | `/views/move` | 按前端的 `id`、`fromIndex`、`toIndex` 移动。按 position 降序定位邻居，超出边界时在同一事务内重排 |
+| PUT | `/views/disable`、`/views/enable` | 批量隐藏或显示视图，检查调度就绪状态。视图 ID 独立于任务 ID，不改变同号任务的计划 |
+| GET | `/import` | 仅允许全库接管。执行固定的 `crontab -l`，读取五字段规则和别名。按命令和原始规则匹配已有行，保留名称和禁用状态，反向遍历并为新增任务生成名称 |
+
+导入有写入副作用。仅在隔离副本中使用。需事先停止相同任务的其他调度源，原生导入不会卸载系统 crond 的计划。读取上限为 1 MiB、超时 3 秒，空表和未配置用户计划按空输入处理。读取期间不持有数据库写锁。提交前复核权限，并在单个事务内保存任务与计划审计，提交成功后切换计时器。数据回滚时可能留下空日志目录。
+
+与 develop 的异步回调有几处有意差异。Rust 等待写入完成才返回 `{"code":200}`，读取失败、超限或无法安装计划时报告失败。重复行在一次导入中只处理一次。`HEAD` 校验权限但不会触发导入。仅接管部分任务时导入返回 409。系统计划文件发布和生产环境调度权交接仍需独立验证。
+
+在隔离的 dev 容器内运行 `node -r ts-node/register/transpile-only runtime-shadow/views-contract.test.cjs`。测试使用临时目录中的 crontab 命令、真实 develop 路由和 mTLS 调度器，对照操作响应、任务行和有效规则。最后等待整分钟触发一条临时任务并检查结算。
+
 ## 逐接口验收
 
 将 `QL_PANEL_BASELINE_ROOT` 指向已按基线锁文件安装依赖的独立 develop 检出。以下命令启动独立 Node 基线进程、混合面板和回环 Rust 服务。所有断言通过后，会为基线的每条业务路由记录混合与原生的匿名拒绝结果、原生响应状态码和通过断言的业务成功样本。原生验收要求 HTTP 200、业务码 200、结果非 false，且受保护路径必须与基线的未登录响应一致。账户写入另行核对 SQLite 副本和会话效果。

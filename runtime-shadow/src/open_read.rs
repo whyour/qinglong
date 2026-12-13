@@ -86,6 +86,7 @@ pub(super) async fn authorize(db: &Database, request: &mut Request) -> Access {
                             ) && has(&format!("{key}:read")))
                     }
                 }
+                "/open/crons/import" => has("crons"),
                 "/open/crons/run" | "/open/crons/stop" => {
                     has("crons") && request.method() == axum::http::Method::PUT
                 }

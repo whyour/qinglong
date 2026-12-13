@@ -40,6 +40,10 @@ pub(crate) fn namespace(path: &str) -> Option<&'static str> {
 }
 
 pub(super) fn write_scope(req: &Request) -> Option<&'static str> {
+    // The legacy import endpoint mutates the schedule despite its HTTP verb.
+    if matches!(req.uri().path(), "/api/crons/import" | "/open/crons/import") {
+        return Some("crons");
+    }
     if matches!(
         *req.method(),
         axum::http::Method::GET | axum::http::Method::HEAD
