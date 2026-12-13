@@ -2,10 +2,17 @@
 //! Uses develop's existing SQLite schema and supervisor authorization pipe.
 #[path = "calendar.rs"]
 mod calendar;
+#[path = "native_control.rs"]
+mod control;
 #[path = "native_execution.rs"]
 mod execution;
+#[path = "native_manual.rs"]
+mod manual;
 #[path = "native_queue.rs"]
 mod queue;
+#[path = "native_stop.rs"]
+mod stop;
+pub(crate) use control::{Control, Inbox, channel, routes};
 
 use super::{Result, command, receipts};
 use calendar::Calendar;
@@ -67,45 +74,44 @@ struct Task {
 impl Task {
     fn load(db: &Connection, id: i64) -> Result<Option<Self>> {
         let task = db
-            .query_row(
+            .prepare_cached(
                 "SELECT * FROM Crontabs WHERE id=?1 AND isDisabled IS NOT 1
  AND schedule IS NOT NULL AND schedule NOT GLOB '@boot*' AND schedule NOT GLOB '@once*'",
-                [id],
-                |r| {
-                    let revision = r.get::<_, Option<u64>>("recovery_from")?;
-                    let mut rules = vec![r.get("schedule")?];
-                    if let Some(raw) = r.get::<_, Option<String>>("extra_schedules")? {
-                        let extra: Option<Vec<Value>> = serde_json::from_str(&raw)
-                            .map_err(|_| rusqlite::Error::InvalidQuery)?;
-                        for item in extra.unwrap_or_default() {
-                            rules.push(
-                                item["schedule"]
-                                    .as_str()
-                                    .ok_or(rusqlite::Error::InvalidQuery)?
-                                    .to_owned(),
-                            );
-                        }
+            )?
+            .query_row([id], |r| {
+                let revision = r.get::<_, Option<u64>>("recovery_from")?;
+                let mut rules = vec![r.get("schedule")?];
+                if let Some(raw) = r.get::<_, Option<String>>("extra_schedules")? {
+                    let extra: Option<Vec<Value>> =
+                        serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+                    for item in extra.unwrap_or_default() {
+                        rules.push(
+                            item["schedule"]
+                                .as_str()
+                                .ok_or(rusqlite::Error::InvalidQuery)?
+                                .to_owned(),
+                        );
                     }
-                    Ok(Self {
-                        id,
-                        command: command(r, id, revision)?,
-                        rules,
-                        revision: revision.unwrap_or_default() as i64,
-                        catchup: r
-                            .get::<_, Option<u32>>("catchup_seconds")?
-                            .unwrap_or_default() as i64
-                            * 1000,
-                        wait: r
-                            .get::<_, Option<u32>>("max_queue_wait")?
-                            .unwrap_or_default() as i64
-                            * 1000,
-                        skip_pending: r
-                            .get::<_, Option<bool>>("skip_if_pending")?
-                            .unwrap_or(false),
-                        multiple: r.get::<_, Option<i64>>("allow_multiple_instances")? == Some(1),
-                    })
-                },
-            )
+                }
+                Ok(Self {
+                    id,
+                    command: command(r, id, revision)?,
+                    rules,
+                    revision: revision.unwrap_or_default() as i64,
+                    catchup: r
+                        .get::<_, Option<u32>>("catchup_seconds")?
+                        .unwrap_or_default() as i64
+                        * 1000,
+                    wait: r
+                        .get::<_, Option<u32>>("max_queue_wait")?
+                        .unwrap_or_default() as i64
+                        * 1000,
+                    skip_pending: r
+                        .get::<_, Option<bool>>("skip_if_pending")?
+                        .unwrap_or(false),
+                    multiple: r.get::<_, Option<i64>>("allow_multiple_instances")? == Some(1),
+                })
+            })
             .optional()?;
         Ok(task)
     }
@@ -144,6 +150,13 @@ impl Timers {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut result = Timers::default();
         let at = now();
+        // A write to an unrelated table or task must not advance the cursor
+        // past a due slot. Only changed rules start from the new wall clock.
+        let cursors: BTreeMap<_, _> = previous
+            .next
+            .iter()
+            .map(|Reverse((time, id, i))| ((*id, *i), *time))
+            .collect();
         for &id in scope {
             let Some(task) = Task::load(&tx, id)? else {
                 continue;
@@ -154,8 +167,11 @@ impl Timers {
                         .ok_or_else(|| format!("invalid cron for task {id} rule {i}"))?;
                     result.parsed.insert(rule.clone(), parsed);
                 }
-                let next = result.parsed[rule]
-                    .next(at)
+                let next = cursors
+                    .get(&(id, i))
+                    .copied()
+                    .filter(|_| previous.tasks.get(&id) == Some(&task))
+                    .or_else(|| result.parsed[rule].next(at))
                     .ok_or_else(|| format!("no next slot for task {id} rule {i}"))?;
                 result.next.push(Reverse((next, id, i)));
             }
@@ -238,7 +254,19 @@ impl Timers {
 }
 
 pub(crate) async fn serve(path: &Path, scope: &str) -> Result<()> {
-    let scope = selected(scope)?;
+    run(path, scope, None).await
+}
+
+fn selection(db: &Connection, scope: &str, all: bool) -> Result<Selection> {
+    if !all {
+        return selected(scope);
+    }
+    Ok(db.prepare("SELECT id FROM Crontabs WHERE id>0 UNION SELECT cron_id FROM CronTriggers WHERE owner='rust-timer' AND state IN ('queued','running')")?
+        .query_map([],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> Result<()> {
+    let all = control.is_some() && spec == "all";
     let paths = execution::Paths::new(path)?;
     let lock = fs::OpenOptions::new()
         .create(true)
@@ -257,12 +285,24 @@ pub(crate) async fn serve(path: &Path, scope: &str) -> Result<()> {
     let mut hup = signal(SignalKind::hangup())?;
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
+    let version = |db: &Connection| db.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0));
+    let mut seen = version(&db)?;
+    let mut scope = selection(&db, spec, all)?;
     let mut inherited = execution::settle(path, &mut db, &scope, &owner)?;
     let mut timers = Timers::load(&mut db, &scope, &owner, &Timers::default())?;
-    println!(
-        "{}",
-        json!({"ready":true,"tasks":timers.tasks.len(),"rules":timers.next.len()})
-    );
+    manual::restore(&mut db, &scope, &owner)?;
+    if control.is_none() {
+        println!(
+            "{}",
+            json!({"ready":true,"tasks":timers.tasks.len(),"rules":timers.next.len()})
+        );
+    }
+    let mut watcher = tokio::time::interval(Duration::from_millis(250));
+    watcher.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut refresh = false;
+    let mut valid = true;
+    let mut cancellations = stop::Pending::default();
+    let mut cancelling = true;
     let mut children = JoinSet::<()>::new();
     let mut stopping = false;
     let mut pumping = true;
@@ -277,8 +317,46 @@ pub(crate) async fn serve(path: &Path, scope: &str) -> Result<()> {
                     break;
                 }
             }
+            if refresh && !stopping {
+                refresh = false;
+                let current = version(&db)?;
+                if seen != current || !valid {
+                    let replacement = selection(&db, spec, all)?;
+                    // Most external commits only change command telemetry. Do not
+                    // recompile calendars or take a write lock for those.
+                    let unchanged = valid
+                        && replacement == scope
+                        && replacement.iter().all(|&id| {
+                            Task::load(&db, id).is_ok_and(|t| t.as_ref() == timers.tasks.get(&id))
+                        });
+                    if unchanged {
+                        seen = current;
+                    } else {
+                        match Timers::load(&mut db, &replacement, &owner, &timers) {
+                            Ok(next) => {
+                                scope = replacement;
+                                timers = next;
+                                seen = current;
+                                valid = true;
+                                pumping = true;
+                            }
+                            Err(e) => {
+                                if valid {
+                                    eprintln!("scheduler reload rejected: {e}")
+                                }
+                                valid = false;
+                            }
+                        }
+                    }
+                }
+            }
+            if cancelling {
+                cancelling = cancellations.advance(&db, &scope, &paths)?;
+                settle |= cancelling;
+            }
             if settle {
                 inherited = execution::settle(path, &mut db, &scope, &owner)?;
+                manual::restore(&mut db, &scope, &owner)?;
                 settle = false;
                 pumping = true;
             }
@@ -295,11 +373,14 @@ pub(crate) async fn serve(path: &Path, scope: &str) -> Result<()> {
         }
         .await;
         if let Err(err) = tick {
+            if control.is_some() {
+                valid = false;
+            }
             eprintln!("scheduler retry: {err}");
             pumping = true;
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
-        if stopping && children.is_empty() && !settle {
+        if stopping && children.is_empty() && !settle && !cancelling {
             queue::shutdown(&mut db, &owner)?;
             return Ok(());
         }
@@ -314,14 +395,25 @@ pub(crate) async fn serve(path: &Path, scope: &str) -> Result<()> {
         if !inherited.is_empty() || settle {
             delay = delay.min(250)
         }
+        if cancelling {
+            delay = delay.min(50);
+        }
         if pumping && !stopping {
             delay = delay.min(100)
         }
         tokio::select! {
+            _=watcher.tick(),if control.is_some() && !stopping=>refresh=true,
+            Some(request)=async {control.as_mut().unwrap().recv().await},if control.is_some() && !stopping=>{
+                let (submitted,stopped)=control::handle(request,&mut db,(!all).then_some(&scope),&owner,valid,&paths);
+                pumping|=submitted || stopped;
+                cancelling|=stopped;
+                settle|=stopped;
+                if all && submitted {refresh=true;}
+            },
             _=term.recv()=>stopping=true,
             _=interrupt.recv()=>stopping=true,
             _=hup.recv(),if !stopping=>match Timers::load(&mut db,&scope,&owner,&timers){
-                Ok(new)=>{timers=new;pumping=true;println!("{}",json!({"reloaded":true,"rules":timers.next.len()}))},
+                Ok(new)=>{timers=new;pumping=true;valid=true;if control.is_none(){println!("{}",json!({"reloaded":true,"rules":timers.next.len()}))}},
                 Err(e)=>eprintln!("scheduler reload rejected: {e}"),
             },
             _=children.join_next(),if !children.is_empty()=>{settle=true;},

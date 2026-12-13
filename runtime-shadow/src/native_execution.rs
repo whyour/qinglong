@@ -16,10 +16,10 @@ use tokio::{
 };
 
 pub(super) struct Paths {
-    db: PathBuf,
-    supervisor: PathBuf,
+    pub(super) db: PathBuf,
+    pub(super) supervisor: PathBuf,
     reporter: PathBuf,
-    exits: PathBuf,
+    pub(super) exits: PathBuf,
 }
 impl Paths {
     pub(super) fn new(database: &Path) -> Result<Self> {
@@ -66,7 +66,10 @@ impl Gate {
                 let db=Connection::open_with_flags(&self.db,OpenFlags::SQLITE_OPEN_READ_ONLY)?;
                 Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM CronTriggers t JOIN Crontabs c ON c.id=t.cron_id
  WHERE t.id=?1 AND t.command_identity=?2 AND t.state='running' AND COALESCE(t.stop_requested,0)=0
- AND c.isDisabled IS NOT 1 AND COALESCE(c.recovery_from,0)<=t.queued_at)",params![self.id,self.identity],|r|r.get(0))?)
+ AND ((t.source<>'manual' AND c.isDisabled IS NOT 1 AND COALESCE(c.recovery_from,0)<=t.queued_at)
+ OR (t.source='manual' AND EXISTS(SELECT 1 FROM CronManualSubmissions m WHERE m.trigger_id=t.id
+ AND json_extract(m.snapshot,'$.command')=c.command AND json_extract(m.snapshot,'$.isDisabled') IS c.isDisabled
+ AND json_extract(m.snapshot,'$.recovery_from') IS c.recovery_from))))",params![self.id,self.identity],|r|r.get(0))?)
             };
             if allowed().unwrap_or(false) && self.deadline.is_none_or(|deadline|now()<deadline){
                 let _=input.write_all(b"run\n").await;
@@ -92,8 +95,14 @@ pub(super) fn bind(
     id: &str,
     key: &str,
     owner: &str,
+    log: Option<(String, fs::File)>,
 ) -> Result<Gate> {
-    if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let valid = if log.is_some() {
+        super::control::valid_trigger(id, task.id)
+    } else {
+        id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+    };
+    if !valid {
         return Err("invalid slot identity".into());
     }
     let start = now();
@@ -107,7 +116,14 @@ pub(super) fn bind(
     let mut cmd = Command::new("python3");
     cmd.args(["-I", "-S"])
         .arg(&paths.supervisor)
-        .arg(&task.command)
+        .arg(match &log {
+            Some((name, _)) => format!(
+                "real_log_path={} no_delay=true {}",
+                super::super::quote(name),
+                task.command
+            ),
+            None => task.command.clone(),
+        })
         .arg(std::process::id().to_string())
         .arg(paths.exits.join(id))
         .arg("node")
@@ -119,6 +135,13 @@ pub(super) fn bind(
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
+    let mut log_path = None;
+    if let Some((name, file)) = log {
+        cmd.stdout(Stdio::from(file.try_clone()?))
+            .stderr(Stdio::from(file))
+            .env("QL_SUPERVISOR_LOG_BOUND", "1");
+        log_path = Some(name);
+    }
     // SAFETY: dup2 and fcntl are async-signal-safe. The captured socket stays
     // open through fork, and only its duplicate at descriptor 3 survives exec.
     unsafe {
@@ -148,6 +171,19 @@ pub(super) fn bind(
         "UPDATE Crontabs SET status=0,pid=?2,log_path=NULL WHERE id=?1 AND status IS NOT 3",
         params![task.id, pid],
     )?;
+    if let Some(name) = log_path {
+        tx.execute(
+            "UPDATE RunningInstances SET log_path=?2 WHERE id=?1",
+            params![instance, name],
+        )?;
+        tx.execute(
+            "UPDATE CronTriggers SET log_path=?2 WHERE id=?1",
+            params![id, name],
+        )?;
+        tx.execute("UPDATE Crontabs SET status=0,pid=?2,log_path=?3,updatedAt=CURRENT_TIMESTAMP WHERE id=?1
+            AND (status IS NOT 3 OR queued_token=(SELECT token FROM CronManualSubmissions WHERE trigger_id=?4))",
+            params![task.id,pid,name,id])?;
+    }
     Ok(Gate {
         child,
         timing,
@@ -168,6 +204,7 @@ pub(super) fn settle(
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let batch =
         receipts::Batch::filtered(&tx, path.parent().ok_or("invalid database")?, Some(scope))?;
+    let gates = batch.native_gates(&tx, scope)?;
     let rows=tx.prepare("SELECT id,cron_id,command_identity,COALESCE(stop_requested,0),
  NOT EXISTS(SELECT 1 FROM CronConcurrencyLeases l WHERE l.trigger_id=t.id AND l.owner=?1) FROM CronTriggers t
  WHERE owner='rust-timer' AND state='running' AND command_identity IS NOT NULL
@@ -189,6 +226,7 @@ pub(super) fn settle(
         return Err("receipt set changed".into());
     }
     tx.commit()?;
+    gates();
     batch.finish();
     Ok(inherited)
 }

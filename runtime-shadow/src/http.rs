@@ -222,6 +222,8 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
         *request.uri_mut() = uri;
         if scripts
             || data
+            || (!retrieval
+                && (route.starts_with("/api/crons/") || route.starts_with("/open/crons/")))
             || matches!(
                 route,
                 "/api/auth/token" | "/open/auth/token" | "/open/auth/token/"

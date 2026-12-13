@@ -76,6 +76,9 @@ pub(super) fn router(db: Database, native: bool) -> Result<Router, Box<dyn Error
         .route(&format!("{prefix}/user/notification"), get(notification))
         .route(&format!("{prefix}/crons/views"), get(views));
     if native {
+        if env::var("QL_RUST_SCHEDULER").as_deref() == Ok("native") {
+            routes = routes.merge(scheduler::native::routes());
+        }
         let login = account::LoginState::create(&secret);
         let token = get(applications::issue).route_layer(middleware::from_fn_with_state(
             initialization::Gate::new(store.clone()),

@@ -45,6 +45,9 @@ pub(super) fn write_scope(req: &Request) -> Option<&'static str> {
     ) {
         return None;
     }
+    if req.uri().path().starts_with("/api/crons/") || req.uri().path().starts_with("/open/crons/") {
+        return Some("crons");
+    }
     namespace(req.uri().path())
 }
 

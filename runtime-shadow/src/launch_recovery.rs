@@ -57,7 +57,11 @@ pub(in crate::panel) fn dead_owner(identity: &str) -> io::Result<Option<u32>> {
     Ok(gone.then_some(pid))
 }
 
-pub(super) fn recover<'a>(tx: &Transaction, batch: &'a Batch) -> Result<Vec<&'a Witness>> {
+pub(super) fn recover<'a>(
+    tx: &Transaction,
+    batch: &'a Batch,
+    scope: Option<&BTreeSet<i64>>,
+) -> Result<Vec<&'a Witness>> {
     let mut gates = BTreeMap::new();
     let mut exits = BTreeSet::new();
     for w in &batch.files {
@@ -93,6 +97,16 @@ pub(super) fn recover<'a>(tx: &Transaction, batch: &'a Batch) -> Result<Vec<&'a 
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (id, owner, instance, cron, cancelled, restart, unobserved) in rows {
+        if let Some(scope) = scope
+            && (!scope.contains(&cron)
+                || !tx.query_row(
+                    "SELECT owner='rust-timer' FROM CronTriggers WHERE id=?1",
+                    [&id],
+                    |r| r.get::<_, bool>(0),
+                )?)
+        {
+            continue;
+        }
         if !super::valid_id(&id) || exits.contains(id.as_str()) {
             continue;
         }

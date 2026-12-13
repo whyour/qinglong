@@ -86,6 +86,12 @@ pub(super) async fn authorize(db: &Database, request: &mut Request) -> Access {
                             ) && has(&format!("{key}:read")))
                     }
                 }
+                "/open/crons/run" | "/open/crons/stop" => {
+                    has("crons") && request.method() == axum::http::Method::PUT
+                }
+                path if path.starts_with("/open/crons/") && path.ends_with("/stop") => {
+                    has("crons") && request.method() == axum::http::Method::POST
+                }
                 "/open/crons/views" => has("crons") || has("crons:read"),
                 "/open/system/notify" => {
                     request.method() == axum::http::Method::PUT && has("system")

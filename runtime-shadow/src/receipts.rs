@@ -473,6 +473,18 @@ impl Batch {
             unresolved,
         })
     }
+    pub(super) fn native_gates<'a>(
+        &'a self,
+        tx: &Transaction,
+        scope: &BTreeSet<i64>,
+    ) -> Result<impl FnOnce() + 'a + use<'a>> {
+        let proofs = launch_recovery::recover(tx, self, Some(scope))?;
+        Ok(move || {
+            for witness in proofs {
+                let _ = launch_recovery::retire(self, witness);
+            }
+        })
+    }
     pub(super) fn interrupted(&self, tx: &Transaction, id: &str, stop: bool) -> Result<()> {
         if !self
             .files
@@ -515,7 +527,7 @@ pub(crate) fn recover(path: &Path) -> Result<Value> {
     db.execute_batch("PRAGMA synchronous=EXTRA; PRAGMA foreign_keys=ON;")?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let batch = Batch::replay(&tx, path.parent().ok_or("missing database directory")?)?;
-    let gates = launch_recovery::recover(&tx, &batch)?;
+    let gates = launch_recovery::recover(&tx, &batch, None)?;
     if !batch.unchanged() {
         return Err("receipt set changed".into());
     }

@@ -1,7 +1,7 @@
 //! Share the existing budget with Node manual, system and scheduled workers.
 //! The read probe never grants a permit. Selection, lease and supervisor
 //! binding are rechecked inside the same SQLite IMMEDIATE transaction.
-use super::{Result, Selection, Task, Tasks, execution, now, receipts};
+use super::{Result, Selection, Task, Tasks, execution, manual, now, receipts};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, io};
@@ -24,7 +24,7 @@ pub(super) fn identity(pid: u32) -> io::Result<String> {
     Ok(format!("crond:{pid}:{birth}:{}", boot.trim()))
 }
 
-fn token() -> Result<String> {
+pub(super) fn token() -> Result<String> {
     crate::panel::account::uuid().ok_or_else(|| "unable to generate lease token".into())
 }
 fn skip(db: &Connection, id: &str, reason: &str) -> Result<()> {
@@ -75,7 +75,7 @@ pub(super) fn publish(
     }
     register(tx, id, owner)
 }
-fn register(tx: &Transaction, id: &str, owner: &str) -> Result<()> {
+pub(super) fn register(tx: &Transaction, id: &str, owner: &str) -> Result<()> {
     tx.execute(
         "INSERT OR IGNORE INTO CronConcurrencyWaiters(trigger_id,token,owner) VALUES(?1,?2,?3)",
         params![id, token()?, owner],
@@ -153,7 +153,7 @@ pub(super) fn restore(
 pub(super) fn shutdown(db: &mut Connection, owner: &str) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute("UPDATE CronTriggers SET state='skipped',reason='restart',finished_at=?2,resume_pending=1,queue_live_context=NULL
- WHERE state='queued' AND owner='rust-timer' AND id IN(SELECT trigger_id FROM CronConcurrencyWaiters WHERE owner=?1)",params![owner,now()])?;
+ WHERE state='queued' AND owner='rust-timer' AND source IN ('node','recovery') AND id IN(SELECT trigger_id FROM CronConcurrencyWaiters WHERE owner=?1)",params![owner,now()])?;
     tx.execute("DELETE FROM CronConcurrencyWaiters WHERE owner=?1", [owner])?;
     tx.commit()?;
     Ok(())
@@ -233,7 +233,7 @@ pub(super) fn reap(tx: &Transaction) -> Result<()> {
 fn expired(task: &Task, queued: i64, time: i64) -> bool {
     task.wait > 0 && time >= queued.saturating_add(task.wait)
 }
-const ORDER:&str="SELECT w.trigger_id,w.token,w.owner,t.cron_id,t.queued_at
+const ORDER:&str="SELECT w.trigger_id,w.token,w.owner,t.cron_id,t.queued_at,t.source='manual'
  FROM CronConcurrencyWaiters w JOIN CronTriggers t ON t.id=w.trigger_id
  LEFT JOIN Crontabs c ON c.id=t.cron_id
  LEFT JOIN CronTriggers previous ON previous.instance_id=c.last_instance_id AND previous.cron_id=c.id
@@ -275,8 +275,12 @@ pub(super) async fn pump(
             "SELECT EXISTS(SELECT 1 FROM CronConcurrencyWaiters w
  LEFT JOIN CronTriggers t ON t.id=w.trigger_id LEFT JOIN Crontabs c ON c.id=t.cron_id
  WHERE w.owner=?1 AND (t.state IS NOT 'queued' OR COALESCE(t.stop_requested,0)<>0 OR c.id IS NULL
- OR c.isDisabled=1 OR t.queued_at<COALESCE(c.recovery_from,0) OR t.queue_live_context IS NOT ?2
- OR (c.max_queue_wait>0 AND t.queued_at+c.max_queue_wait*1000<=?3)))",
+ OR t.queue_live_context IS NOT ?2 OR (t.source='manual' AND NOT EXISTS(
+ SELECT 1 FROM CronManualSubmissions m WHERE m.trigger_id=t.id AND json_extract(m.snapshot,'$.command')=c.command
+ AND json_extract(m.snapshot,'$.recovery_from') IS c.recovery_from AND json_extract(m.snapshot,'$.isDisabled') IS c.isDisabled
+ AND (c.allow_multiple_instances=1 OR c.queued_token=m.token)))
+ OR (t.source<>'manual' AND (c.isDisabled=1 OR t.queued_at<COALESCE(c.recovery_from,0)
+ OR (c.max_queue_wait>0 AND t.queued_at+c.max_queue_wait*1000<=?3)))))",
             params![owner, ctx, now()],
             |r| r.get(0),
         )?;
@@ -304,13 +308,14 @@ pub(super) async fn pump(
                 r.get::<_, String>(2)?,
                 r.get::<_, i64>(3)?,
                 r.get::<_, i64>(4)?,
+                r.get::<_, bool>(5)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut live = BTreeMap::new();
     let mut free = view.free;
     let mut launches = vec![];
-    for (id, key, worker, cron, queued) in ready {
+    for (id, key, worker, cron, queued, is_manual) in ready {
         let remove = || {
             tx.execute(
                 "DELETE FROM CronConcurrencyWaiters WHERE trigger_id=?1 AND token=?2",
@@ -332,9 +337,21 @@ pub(super) async fn pump(
             }
             continue;
         }
-        let task = tasks.get(&cron);
+        let submitted = if is_manual {
+            manual::task(&tx, cron, &id)?
+        } else {
+            None
+        };
+        let task = if is_manual {
+            submitted.as_ref()
+        } else {
+            tasks.get(&cron)
+        };
         let reason = match task {
-            Some(t) if Task::load(&tx, cron)?.as_ref() == Some(t) && queued >= t.revision => {
+            Some(t)
+                if is_manual
+                    || (Task::load(&tx, cron)?.as_ref() == Some(t) && queued >= t.revision) =>
+            {
                 if expired(t, queued, now()) {
                     Some("queue_timeout")
                 } else {
@@ -345,6 +362,9 @@ pub(super) async fn pump(
         };
         if let Some(reason) = reason {
             skip(&tx, &id, reason)?;
+            if is_manual {
+                manual::clear_queue(&tx, &id)?;
+            }
             remove()?;
             continue;
         }
@@ -365,8 +385,25 @@ pub(super) async fn pump(
             )?
         {
             skip(&tx, &id, "overlap")?;
+            if is_manual {
+                manual::clear_queue(&tx, &id)?;
+            }
         } else {
-            let launch = execution::bind(&tx, paths, task, &id, &key, owner)?;
+            let log = if is_manual {
+                match manual::log(&tx, &paths.db, cron) {
+                    Ok(file) => Some(file),
+                    Err(e) => {
+                        eprintln!("manual log unavailable for {cron}: {e}");
+                        skip(&tx, &id, "log_error")?;
+                        manual::clear_queue(&tx, &id)?;
+                        remove()?;
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            let launch = execution::bind(&tx, paths, task, &id, &key, owner, log)?;
             launches.push(launch);
             free -= 1;
         }

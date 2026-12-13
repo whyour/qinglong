@@ -146,7 +146,23 @@ export QL_SHADOW_BIN=runtime-shadow/target/release/qinglong-runtime-shadow
 echo '{"schedule":"0 30 1 * * *","after":1793505599000,"count":3}' | TZ=America/New_York "$QL_SHADOW_BIN" --cron-slots
 ```
 
-在 dev 的隔离容器里设置下节的基线与 `QL_SHADOW_BIN` 后运行 `node -r ts-node/register/transpile-only runtime-shadow/timer-contract.test.cjs`。测试会加载 develop 原始调度代码、启动真实监护进程，并在临时目录用可控任务记录实际触发。尚未接入生产计划变更通知、面板中的调度控制和健康切换，也未替换手动执行器、停止进程树、系统 crond、开机及一次性任务。
+在 dev 的隔离容器里设置下节的基线与 `QL_SHADOW_BIN` 后运行 `node -r ts-node/register/transpile-only runtime-shadow/timer-contract.test.cjs`。测试会加载 develop 原始调度代码、启动真实监护进程，并在临时目录用可控任务记录实际触发。
+
+### 原生 HTTP 调度与任务控制
+
+仅在隔离 Linux 测试副本上启用。使用已完成迁移的 database.sqlite、keyv.sqlite 和相同的 JWT_SECRET。确保所选计划已从其他调度器撤下。此模式由 Rust HTTP 进程持有数据库旁的计时器锁，不能与独立 Rust 计时器并用。省略环境开关时仍按原来的方式启动面板。
+
+```sh
+QL_RUST_SCHEDULER=native QL_RUST_CRON_IDS=101,102 \
+  "$QL_SHADOW_BIN" --http "$QL_DATA_DIR/db/database.sqlite" 5701
+```
+
+- 逗号分隔的 ID 限制了定时器和手动控制的范围。只有明确设置 `QL_RUST_CRON_IDS=all` 才会自动纳入全库新任务。每 250 毫秒读取 SQLite 的 data_version。检测到外部提交后核对规则和命令，保留未变更的触发游标。计划无效时拒绝新快照，健康检查返回 503，原有任务在出队前仍须匹配数据库。修正后自动恢复。健康响应沿用 `services.grpc` 字段表示调度器就绪，此模式通过进程内请求验证调度循环，无需 Node gRPC 服务。
+- 面板与 Open API 分别使用 `/api/crons` 和 `/open/crons`。支持 `PUT /run`、`PUT /stop` 及 `POST /:id/instances/:instanceId/stop`。写入前复核会话或应用的 `crons` 权限。对未接管的 ID 和包含其他执行器在途任务的批量停止返回 409。手动执行允许定时器已禁用的任务，保存提交快照，复核命令、禁用状态、修订和排队令牌，使用同一全局队列。
+- 停止请求先落库，按实例和进程出生身份验证 Python 监护进程，再使用 Linux pidfd 终止其子进程。依靠监护进程收养孤儿进程并等待退出，保留输出与退出回执。批量重试使用相同的 Idempotency-Key。8 秒内未能确认退出时返回 503，已提交的停止请求继续处理。跨 PID 命名空间、监护进程自身被强杀后的孤儿树、旧版无身份进程不在本轮保证范围内。
+- 在 dev 的独立 PID 命名空间中用下节的基线和二进制运行 `node -r ts-node/register/transpile-only runtime-shadow/control-contract.test.cjs`。测试使用真实监护进程和临时任务，比较 develop 提交结果，核对 HTTP、日志、进程及账本。实验接口单独验收，尚未计入默认面板的全量路由成功数。
+
+尚未自动撤销 Node 或系统 crond 的旧注册。生产启动切换、任务增删改接口、开机与一次性任务、异常退出时的 Node 报告器及所有业务响应细节仍需继续验证。
 
 ## 逐接口验收
 

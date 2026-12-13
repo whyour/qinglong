@@ -251,9 +251,15 @@ pub(super) fn rpc(
     parse_rpc(&result.stdout, &fs::read(body.path()).ok()?)
 }
 
-async fn check(Extension(probe): Extension<Arc<Probe>>) -> Response {
+async fn check(
+    Extension(probe): Extension<Arc<Probe>>,
+    control: Option<Extension<super::native::Control>>,
+) -> Response {
     let mut last = probe.last.clone().lock_owned().await;
-    let grpc = if !probe.ready.load(std::sync::atomic::Ordering::Acquire) {
+    let grpc = if let Some(Extension(control)) = control {
+        drop(last);
+        control.healthy().await
+    } else if !probe.ready.load(std::sync::atomic::Ordering::Acquire) {
         false
     } else {
         match *last {

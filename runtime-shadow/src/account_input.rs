@@ -136,6 +136,11 @@ pub(crate) async fn validate_body(
     let app_form = matches!(request.uri().path(), "/api/apps" | "/open/apps");
     let limit = if setup { 16 * 1024 } else { BODY_LIMIT };
     let write = setup
+        || (request.method() == Method::PUT
+            && matches!(
+                request.uri().path(),
+                "/api/crons/run" | "/api/crons/stop" | "/open/crons/run" | "/open/crons/stop"
+            ))
         || (super::super::data::namespace(request.uri().path()).is_some()
             && matches!(
                 *request.method(),

@@ -216,20 +216,33 @@ async fn main() -> Result<(), Box<dyn Error>> {
     connection.prepare(&format!("SELECT {TASK_COLUMNS} FROM Crontabs LIMIT 0"))?;
     drop(connection);
     let database = Database {
-        path,
+        path: path.clone(),
         slots: Arc::new(Semaphore::new(4)),
     };
     if let Some(port) = http_port {
-        let app = http::router(database)?;
+        let native = env::var("QL_RUST_SCHEDULER").as_deref() == Ok("native");
+        let mut app = http::router(database)?;
+        let (control, inbox) = panel::native::channel();
+        if native {
+            app = app.layer(axum::Extension(control));
+        }
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
         let shutdown = shutdown_signal()?;
         println!("{}", listener.local_addr()?);
-        axum::serve(
+        let server = axum::serve(
             listener,
             app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
-        .with_graceful_shutdown(shutdown)
-        .await?;
+        .with_graceful_shutdown(shutdown);
+        if native {
+            let selection = env::var("QL_RUST_CRON_IDS")?;
+            let scheduler = panel::native::run(&path, &selection, Some(inbox));
+            tokio::try_join!(async { server.await.map_err(|e| e.to_string()) }, async {
+                scheduler.await.map_err(|e| e.to_string())
+            })?;
+        } else {
+            server.await?;
+        }
         return Ok(());
     }
     let directory = tempfile::Builder::new()
