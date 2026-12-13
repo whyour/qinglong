@@ -94,11 +94,16 @@ module.exports = async function fixture(t, { nativeOnly = false } = {}) {
   });
   let db, reference;
   const exited = once(child, 'exit');
-  t.after(async () => {
+  const close = async () => {
     db?.close();
+    db = undefined;
     await reference?.stop();
-    if (child.exitCode === null) child.kill();
+    reference = undefined;
+    if (child.exitCode === null && child.signalCode === null) child.kill();
     await exited;
+  };
+  t.after(async () => {
+    await close();
     fs.rmSync(tmp, { recursive: true, force: true });
   });
   const lines = createInterface({ input: child.stdout });
@@ -147,5 +152,5 @@ module.exports = async function fixture(t, { nativeOnly = false } = {}) {
   reference = await require('./reference-panel.cjs')(base);
   await reference.language('en');
   const node = 'http://127.0.0.1:' + reference.port;
-  return { dir, db, node, rust, call, token };
+  return { dir, db, node, rust, call, token, close };
 };

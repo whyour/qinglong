@@ -2,6 +2,9 @@
 //! Uses develop's existing SQLite schema and supervisor authorization pipe.
 #[path = "calendar.rs"]
 mod calendar;
+#[path = "dashboard_audit.rs"]
+pub(in crate::panel) mod diagnostics;
+pub(in crate::panel) use control::execution_id;
 #[path = "native_control.rs"]
 mod control;
 #[path = "native_durable.rs"]

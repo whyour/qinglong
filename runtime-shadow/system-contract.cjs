@@ -250,6 +250,34 @@ module.exports = async function systems(t, ctx, mark) {
         'task',
         'echo "out:$*"\nif [[ "$1" == slow.sh ]]; then sleep 30;exit;fi\nsleep 0.25\necho err >&2\nsleep 0.25',
       );
+      // Receiving HTTP headers only proves a PID has been allocated. Wait for
+      // actual output before testing whether stopping preserves the stream.
+      const running = async (addr, command) => {
+        const response = await raw(addr, 'command-run', { command });
+        assert.equal(response.status, 200);
+        const pid = Number(response.headers.get('ql-task-pid'));
+        assert.ok(pid > 1);
+        const reader = response.body.getReader();
+        let text = '';
+        while (!text.includes('out:slow')) {
+          const { done, value } = await reader.read();
+          assert.equal(done, false, 'task closed before first output');
+          text += Buffer.from(value).toString();
+        }
+        assert.ok(fs.existsSync('/proc/' + pid));
+        return {
+          pid,
+          async finish() {
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              text += Buffer.from(value).toString();
+            }
+            assert.match(text, /out:slow/);
+            await until(() => !fs.existsSync('/proc/' + pid), 'task exit');
+          },
+        };
+      };
       const paths = [];
       for (const addr of both) {
         const response = await raw(addr, 'command-run', {
@@ -273,23 +301,29 @@ module.exports = async function systems(t, ctx, mark) {
         );
         const source = addr === rust ? 'Rust' : 'develop';
         t.diagnostic(source + ' stream and file received');
-        const slow = await raw(addr, 'command-run', { command: 'slow.sh' });
+        const { pid, finish } = await running(addr, 'slow.sh');
         t.diagnostic(source + ' streaming before termination');
-        const pid = Number(slow.headers.get('ql-task-pid'));
-        assert.ok(pid > 1);
         assert.deepEqual(await put(addr, 'command-stop', { pid }), {
           code: 200,
         });
         t.diagnostic(source + ' stop acknowledged');
-        assert.match(await slow.text(), /out:slow/);
-        await until(() => !fs.existsSync('/proc/' + pid), 'task exit');
+        await finish();
       }
       t.diagnostic('stop by command');
       assert.equal(...paths);
       await put(rust, 'command-stop', { pid: process.pid }, 400);
-      const slow = await raw(rust, 'command-run', { command: 'task slow.sh' });
+      const slow = await running(rust, 'task slow.sh');
       await put(rust, 'command-stop', { command: 'slow.sh' });
-      assert.match(await slow.text(), /out:slow/);
+      await slow.finish();
+      // Separately exercise cancellation before the first line is guaranteed.
+      const early = await raw(rust, 'command-run', { command: 'slow.sh' });
+      assert.equal(early.status, 200);
+      const pid = Number(early.headers.get('ql-task-pid'));
+      assert.ok(pid > 1);
+      await put(rust, 'command-stop', { pid });
+      await early.text();
+      await until(() => !fs.existsSync('/proc/' + pid), 'immediate stop');
+      t.diagnostic('Rust immediate stop exited');
       done('command-run');
       done('command-stop');
     },

@@ -16,16 +16,127 @@ fn rate(ok: i64, runs: i64) -> String {
 fn read(path: &str) -> String {
     fs::read_to_string(path).unwrap_or_default()
 }
-pub(super) fn cpus() -> f64 {
-    let n = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
-    let quota = read("/sys/fs/cgroup/cpu.max");
-    let mut i = quota
-        .split_whitespace()
-        .filter_map(|s| s.parse::<f64>().ok());
-    match (i.next(), i.next()) {
-        (Some(q), Some(p)) if p > 0. => n.min(q / p),
-        _ => n,
+
+// Node reports V8 allocation, not resident or virtual process size. Preserve
+// the MiB contract using the native allocator where that counter is available.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn heap_mib() -> (u64, u64) {
+    let info = unsafe { libc::mallinfo2() };
+    let mib = |bytes: usize| ((bytes + 524288) / 1048576) as u64;
+    (
+        mib(info.uordblks + info.hblkhd),
+        mib(info.arena + info.hblkhd),
+    )
+}
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn heap_mib() -> (u64, u64) {
+    (0, 0)
+}
+
+fn cpu_count(set: &str) -> Option<usize> {
+    let mut count = 0usize;
+    for part in set.trim().split(',') {
+        let (a, b) = part.split_once('-').unwrap_or((part, part));
+        let (lo, hi) = (a.parse::<usize>().ok()?, b.parse::<usize>().ok()?);
+        count = count.checked_add(hi.checked_sub(lo)?.checked_add(1)?)?;
     }
+    Some(count)
+}
+fn resources(host: u64, available: u64) -> (f64, u64, u64) {
+    let mut cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as f64;
+    let (mut total, mut free) = (host, available);
+    for group in read("/proc/self/cgroup").lines() {
+        let Some((_, rest)) = group.split_once(':') else {
+            continue;
+        };
+        let Some((controllers, path)) = rest.split_once(':') else {
+            continue;
+        };
+        let v2 = controllers.is_empty();
+        for kind in ["cpu", "cpuset", "memory"] {
+            if !v2 && !controllers.split(',').any(|c| c == kind) {
+                continue;
+            }
+            let roots = if v2 || kind == controllers {
+                vec![controllers]
+            } else {
+                vec![controllers, kind]
+            };
+            for root in roots {
+                let base = Path::new("/sys/fs/cgroup").join(root);
+                let mut dir = base.clone();
+                for p in Path::new(path).components() {
+                    if let std::path::Component::Normal(k) = p {
+                        dir.push(k);
+                    }
+                }
+                loop {
+                    let value = |file: &str| {
+                        fs::read_to_string(dir.join(file))
+                            .unwrap_or_default()
+                            .trim()
+                            .to_owned()
+                    };
+                    match kind {
+                        "cpu" => {
+                            let budget = if v2 {
+                                value("cpu.max")
+                            } else {
+                                format!(
+                                    "{} {}",
+                                    value("cpu.cfs_quota_us"),
+                                    value("cpu.cfs_period_us")
+                                )
+                            };
+                            if let Some((a, b)) = budget.split_once(' ')
+                                && let (Ok(q), Ok(p)) = (a.parse::<u64>(), b.parse::<u64>())
+                                && p > 0
+                                && q > 0
+                            {
+                                cpus = cpus.min(q as f64 / p as f64);
+                            }
+                        }
+                        "cpuset" => {
+                            if let Some(n) = cpu_count(&value(if v2 {
+                                "cpuset.cpus.effective"
+                            } else {
+                                "cpuset.cpus"
+                            })) {
+                                cpus = cpus.min(n as f64)
+                            }
+                        }
+                        _ => {
+                            if let Ok(limit) = value(if v2 {
+                                "memory.max"
+                            } else {
+                                "memory.limit_in_bytes"
+                            })
+                            .parse::<u64>()
+                                && limit > 0
+                                && limit <= total
+                                && let Ok(usage) = value(if v2 {
+                                    "memory.current"
+                                } else {
+                                    "memory.usage_in_bytes"
+                                })
+                                .parse::<u64>()
+                            {
+                                total = limit;
+                                free = total.saturating_sub(usage)
+                            }
+                        }
+                    }
+                    if dir == base || !dir.pop() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    (cpus, total, free)
+}
+pub(super) fn cpus() -> f64 {
+    resources(0, 0).0
 }
 fn system() -> Value {
     let mem = read("/proc/meminfo");
@@ -37,33 +148,18 @@ fn system() -> Value {
             * 1024
     };
     let host = size("MemTotal:");
-    let total = read("/sys/fs/cgroup/memory.max")
-        .trim()
-        .parse::<u64>()
-        .unwrap_or(host)
-        .min(host);
-    let free = read("/sys/fs/cgroup/memory.current")
-        .trim()
-        .parse::<u64>()
-        .map(|used| total.saturating_sub(used))
-        .unwrap_or_else(|_| size("MemAvailable:"));
+    let (cpus, total, free) = resources(host, size("MemAvailable:"));
+    let (used, heap) = heap_mib();
     let loads: Vec<f64> = read("/proc/loadavg")
         .split_whitespace()
         .take(3)
         .filter_map(|s| s.parse().ok())
         .collect();
-    let stat = read("/proc/self/status");
-    let kib = |s: &str| {
-        stat.lines()
-            .find_map(|l| l.strip_prefix(s))
-            .and_then(|s| s.split_whitespace().next()?.parse::<u64>().ok())
-            .unwrap_or(0)
-            / 1024
-    };
-    let start = read("/proc/self/stat")
-        .split_whitespace()
-        .nth(21)
-        .and_then(|s| s.parse::<f64>().ok())
+    let stat = read("/proc/self/stat");
+    let start = stat
+        .rsplit_once(") ")
+        .and_then(|(_, s)| s.split_whitespace().nth(19))
+        .and_then(|v| v.parse::<f64>().ok())
         .unwrap_or_default();
     let up = read("/proc/uptime")
         .split_whitespace()
@@ -71,7 +167,7 @@ fn system() -> Value {
         .and_then(|s| s.parse::<f64>().ok())
         .unwrap_or_default()
         - start / unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
-    json!({"platform":std::env::consts::OS,"uptime":up as u64,"cpus":cpus(),"hostCpus":unsafe{libc::sysconf(libc::_SC_NPROCESSORS_ONLN)},"hostMemory":host,"memTotal":total,"memFree":free,"memUsagePercent":format!("{:.1}",(1.-free as f64/total.max(1) as f64)*100.),"heapUsed":kib("VmRSS:"),"heapTotal":kib("VmSize:"),"loadAvg":loads})
+    json!({"platform":std::env::consts::OS,"uptime":up as u64,"cpus":cpus,"hostCpus":unsafe{libc::sysconf(libc::_SC_NPROCESSORS_ONLN)},"hostMemory":host,"memTotal":total,"memFree":free,"memUsagePercent":format!("{:.1}",(1.-free as f64/total.max(1) as f64)*100.),"heapUsed":used,"heapTotal":heap,"loadAvg":loads})
 }
 fn name(v: &Value, en: bool) -> String {
     v["name"]
@@ -119,7 +215,8 @@ pub(super) fn serve(db: &Connection, c: &Call, kind: &str) -> Result<Value> {
             queued["idleTasks"] = json!(idle);
             queued["oldestQueued"] = json!(rows(
                 db,
-                "SELECT t.id,t.cron_id cronId,t.queued_at queuedAt,c.name,c.command FROM CronTriggers t LEFT JOIN Crontabs c ON c.id=t.cron_id WHERE t.state='queued' AND t.dequeued_at IS NULL ORDER BY t.queued_at LIMIT 5"
+                "SELECT t.id,coalesce(nullif(c.name,''),c.command,printf('#%s',t.cron_id)) AS name,t.source,t.queued_at,t.queue_context,t.queue_live_context
+ FROM CronTriggers t LEFT JOIN Crontabs c ON c.id=t.cron_id WHERE t.state='queued' AND t.dequeued_at IS NULL AND t.queued_at IS NOT NULL ORDER BY t.queued_at,t.id LIMIT 25"
             )?);
             return Ok(success(queued));
         }
@@ -203,7 +300,7 @@ pub(super) fn serve(db: &Connection, c: &Call, kind: &str) -> Result<Value> {
             let mut v=db.query_row("SELECT count(*) total,count(*) FILTER(WHERE isDisabled=0) enabled,count(*) FILTER(WHERE isDisabled=1) disabled FROM Crontabs",[],crate::record)?;
             let times=db.query_row("SELECT CAST(unixepoch('subsec')*1000 AS INTEGER) sampledAt,unixepoch('now','localtime','start of day','utc')*1000 since,unixepoch('now','localtime','start of day','+1 day','utc')*1000 expiresAt",[],crate::record)?;
             let stats=db.query_row("SELECT sum(run_count) runs,sum(success_count) ok,sum(fail_count) fail,sum(total_time) total,sum(untimed_count) untimed FROM CrontabStats WHERE date=date('now','localtime')",[],crate::record)?;
-            let triggers = db.query_row(
+            let mut triggers = db.query_row(
                 include_str!("dashboard_metrics.sql"),
                 [n(&times, "since")],
                 crate::record,
@@ -214,6 +311,7 @@ pub(super) fn serve(db: &Connection, c: &Call, kind: &str) -> Result<Value> {
             v["serverNow"] = times["sampledAt"].clone();
             v["sampledAt"] = times["sampledAt"].clone();
             v["expiresAt"] = times["expiresAt"].clone();
+            crate::panel::native::diagnostics::overview(db, n(&times, "sampledAt"), &mut triggers)?;
             v["triggers"] = triggers;
             v["todayRuns"] = json!(runs);
             v["todaySuccess"] = json!(ok);
@@ -224,21 +322,84 @@ pub(super) fn serve(db: &Connection, c: &Call, kind: &str) -> Result<Value> {
             return Ok(success(v));
         }
         "schedule-anomalies" => {
-            if c.params.get("live").is_some_and(|v|v=="true") && c.params.get("at").and_then(|s|s.parse::<i64>().ok()).is_some_and(|at|at>0 && db.query_row("SELECT ?1 < unixepoch('now','localtime','start of day','utc')*1000",[at],|r|r.get::<_,bool>(0)).unwrap_or(false)){return Ok(success(json!({"status":"expired"})))}
-            return Ok(unsupported());
-        }
-        "record" => {
-            if c.body["ref_id"].is_null() {
-                return Ok(json!({"code":400,"message":"ref_id required"}));
-            }
-            if c.body["trigger_id"].is_null() && c.body["execution_id"].is_null() {
-                return Ok(success(
-                    json!({"counted":false,"reason":"missing_execution_identity"}),
-                ));
-            }
-            return Ok(unsupported());
+            return crate::panel::native::diagnostics::anomalies(db, &c.params, &c.data);
         }
         _ => return Ok(unsupported()),
     }
     Ok(success(Value::Array(out)))
+}
+
+pub(super) fn record(
+    tx: &rusqlite::Transaction<'_>,
+    body: &Value,
+    header: Option<&str>,
+) -> Result<Value> {
+    let invalid = json!({"code":400});
+    let task = &body["ref_id"];
+    if task.is_null() || task == false || task == 0 || task == "" {
+        return Ok(json!({"code":400,"message":"ref_id required"}));
+    }
+    let task = task.as_i64().or_else(|| task.as_str()?.trim().parse().ok());
+    let id = match (body.get("execution_id"), body.get("trigger_id")) {
+        (Some(v), None) => {
+            let Some(value) = v.as_str().and_then(crate::panel::native::execution_id) else {
+                return Ok(invalid);
+            };
+            value
+        }
+        (None, Some(Value::String(s)))
+            if !s.is_empty()
+                && s.len() <= 120
+                && s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') =>
+        {
+            s.clone()
+        }
+        (None, None | Some(Value::Null)) => {
+            return Ok(success(
+                json!({"counted":false,"reason":"missing_execution_identity"}),
+            ));
+        }
+        _ => return Ok(invalid),
+    };
+    let code = body["code"].as_i64().or_else(|| {
+        let raw = body["code"].as_str()?;
+        raw.strip_prefix('-')
+            .unwrap_or(raw)
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| raw.parse().ok())
+            .flatten()
+    });
+    let seconds = match &body["elapsed"] {
+        Value::Null => Some(0.0),
+        Value::String(s) if s.trim().is_empty() => Some(0.0),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        v => v.as_f64(),
+    };
+    let ms = seconds
+        .map(|n| n * 1000.)
+        .filter(|n| n.is_finite() && *n >= 0. && *n <= 9007199254740991. && n.fract() == 0.);
+    let (Some(code), Some(ms)) = (code, ms) else {
+        return Ok(json!({"code":400,"message":"invalid exit code or elapsed time"}));
+    };
+    let at = db_now(tx)?;
+    let finish = header
+        .filter(|s| s.len() <= 13 && s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|n| *n > 0 && *n <= at);
+    if let Some(task) = task
+        && crate::panel::receipts::record_stats(tx, &id, task, code, ms as i64, finish, at)?
+    {
+        Ok(json!({"code":200}))
+    } else {
+        Ok(json!({"code":500}))
+    }
+}
+fn db_now(db: &Connection) -> rusqlite::Result<i64> {
+    db.query_row(
+        "SELECT cast(unixepoch('subsec')*1000 AS INTEGER)",
+        [],
+        |r| r.get(0),
+    )
 }

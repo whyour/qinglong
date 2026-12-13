@@ -27,6 +27,9 @@ const ROOT: &str = "/api/system/";
 
 pub(super) fn handles(path: &str) -> bool {
     matches!(
+        path,
+        "/api/update/reload" | "/api/update/system" | "/api/update/data"
+    ) || matches!(
         path.strip_prefix(ROOT),
         Some(
             "command-run"
@@ -120,10 +123,19 @@ pub(super) async fn handle(db: Database, request: Request) -> Response {
     }
 }
 async fn dispatch(admin: &Admin, request: Request) -> Result<Response> {
-    let route = request.uri().path().strip_prefix(ROOT).unwrap().to_owned();
     if !admin.valid().await? {
         return Ok(denied());
     }
+    // Legacy URLs have a fixed target. Never take it from the request body.
+    if let Some(alias) = request.uri().path().strip_prefix("/api/update/") {
+        let payload = match alias {
+            "reload" => json!({}),
+            "system" | "data" => json!({"type":alias}),
+            _ => return Ok(bad()),
+        };
+        return update::execute(admin, "reload", &payload).await;
+    }
+    let route = request.uri().path().strip_prefix(ROOT).unwrap().to_owned();
     if route == "data/import" {
         return archive::import(admin, request).await;
     }

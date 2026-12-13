@@ -27,7 +27,7 @@ fn integer(v: &Value) -> Option<i64> {
         .or_else(|| v.as_str()?.trim().parse().ok())
         .filter(|n| n.unsigned_abs() <= 9007199254740991)
 }
-fn execution_id(id: &str) -> Option<String> {
+pub(in crate::panel) fn execution_id(id: &str) -> Option<String> {
     let key = if let Some(rest) = id.strip_prefix("legacy-system:") {
         let (time, key) = rest.split_once(':')?;
         if time.is_empty() || time.len() > 12 || !time.bytes().all(|b| b.is_ascii_digit()) {

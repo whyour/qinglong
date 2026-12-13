@@ -12,7 +12,7 @@ function read(p) {
 }
 test(
   'standalone panel route differential against develop',
-  { timeout: 245000 },
+  { timeout: 390000 },
   async (t) => {
     assert.ok(base && file && out && process.env.QL_SHADOW_BIN);
     const { summary, routes } = read(file);
@@ -132,50 +132,7 @@ test(
       'labels',
     ])
       await get('dashboard/' + p, 'dashboard/' + p, (x) => assert.ok(x.length));
-    await get(
-      'dashboard/runtime',
-      'dashboard/runtime',
-      (x) => assert.equal(x.runningCount, 0),
-      undefined,
-      'partial',
-    );
-    await get(
-      'dashboard/system',
-      'dashboard/system',
-      (x) => {
-        assert.equal(x.cpus, 1);
-        assert.equal(x.memTotal, Number(process.env.QL_TEST_MEMORY) * 1048576);
-      },
-      (v) => Object.keys(v.data).sort(),
-      'partial',
-    );
-    await get(
-      'dashboard/overview',
-      'dashboard/overview',
-      (x) => assert.equal(x.todayRuns, 4),
-      (v) => {
-        for (const k of ['serverNow', 'sampledAt']) delete v.data[k];
-        delete v.data.triggers.audit;
-        delete v.data.triggers.systemAudit;
-        return v;
-      },
-      'partial',
-    );
-    await get(
-      'dashboard/schedule-anomalies',
-      'dashboard/schedule-anomalies?source=panel&kind=missing&at=1&live=true',
-      (x) => assert.equal(x.status, 'expired'),
-      undefined,
-      'partial',
-    );
-    await compare(
-      'POST /api/dashboard/record',
-      '/api/dashboard/record',
-      { ref_id: 53 },
-      (x) => assert.equal(x.counted, false),
-      undefined,
-      'partial',
-    );
+    await require('./dashboard-contract.cjs')(t, context, mark);
     await get(
       'dependencies',
       'dependencies?type=nodejs&searchValue=local',
@@ -315,23 +272,6 @@ test(
       assert.equal(diagnose.body.data.clientIp, '192.0.2.2');
       mark('PUT ' + url, 'matched');
     });
-    await t.test(
-      'concurrency is applied to SQLite without Node scheduling',
-      async () => {
-        const url = '/api/system/config/cron-concurrency';
-        assert.equal(
-          (await call(rust, url, 'PUT', { cronConcurrency: -1 }, token)).status,
-          400,
-        );
-        const res = await call(rust, url, 'PUT', { cronConcurrency: 2 }, token);
-        assert.deepEqual(res, {
-          status: 200,
-          body: { code: 200, data: { cronConcurrency: 2 } },
-        });
-        assert.equal(info().cronConcurrency, 2);
-        mark('PUT ' + url, 'native');
-      },
-    );
     await t.test('dependency cache cleanup and status', async () => {
       const url = '/api/system/config/dependence-clean';
       const seed = () => {
@@ -402,30 +342,11 @@ test(
     await require('./subscription-contract.cjs')(t, context, mark);
     await require('./dependency-contract.cjs')(t, context, mark);
     await require('./system-contract.cjs')(t, context, mark);
-    const unavailable = {
-      'PUT /api/update/reload': {},
-      'PUT /api/update/system': {},
-      'PUT /api/update/data': {},
-    };
-    const snapshot = () =>
-      ['Auths', 'Dependences', 'Subscriptions', 'Crontabs'].map((table) =>
-        db.prepare('SELECT * FROM ' + table + ' ORDER BY id').all(),
-      );
-    for (const [k, payload] of Object.entries(unavailable)) {
-      await t.test('unimplemented ' + k, async () => {
-        const [method, url] = k.split(' ');
-        const before = snapshot();
-        const response = await call(rust, url, method, payload, context.token);
-        assert.equal(response.status, 501);
-        assert.equal(response.body.code, 501);
-        // Avoid exposing any credential in assertion diagnostics.
-        assert.ok(
-          require('node:util').isDeepStrictEqual(snapshot(), before),
-          k,
-        );
-        mark(k, 'blocked');
-      });
-    }
+    await context.close();
+    await t.test(
+      'standalone to develop concurrency and legacy reload aliases',
+      async (st) => require('./admin-contract.cjs')(st, mark),
+    );
     assert.equal(seen.size, 96);
     const totals = {};
     for (const r of missing) {

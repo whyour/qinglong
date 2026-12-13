@@ -153,6 +153,12 @@ async fn handle(State(db): State<Database>, request: Request) -> Response {
     }
     let (parts, body) = request.into_parts();
     let method = parts.method.to_string();
+    let stats = method == "POST" && parts.uri.path() == "/api/dashboard/record";
+    let finished = parts
+        .headers
+        .get("x-ql-finished-at")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     let payload = if method == "GET" {
         Value::Null
     } else {
@@ -242,7 +248,11 @@ async fn handle(State(db): State<Database>, request: Request) -> Response {
         if active_account(&tx, session)?.is_none() {
             return Ok(json!({"code":401}));
         }
-        let output = c.dispatch(&tx)?;
+        let output = if stats {
+            dashboard::record(&tx, &c.body, finished.as_deref())?
+        } else {
+            c.dispatch(&tx)?
+        };
         if output["code"] == 200 {
             if let Some(guard) = lock.as_ref() {
                 guard.check()?;
@@ -268,7 +278,7 @@ async fn handle(State(db): State<Database>, request: Request) -> Response {
                 Some(409) => StatusCode::CONFLICT,
                 Some(503) => StatusCode::SERVICE_UNAVAILABLE,
                 Some(404) => StatusCode::NOT_FOUND,
-                Some(400) if v["message"] == "param schedule error" => StatusCode::OK,
+                Some(400) if stats || v["message"] == "param schedule error" => StatusCode::OK,
                 Some(400) => StatusCode::BAD_REQUEST,
                 _ => StatusCode::OK,
             };
@@ -417,11 +427,9 @@ impl Call {
             "dependence-proxy" => "dependenceProxy",
             _ => "lang",
         };
-        if self
-            .body
-            .as_object()
-            .is_none_or(|p| p.len() != 1 || !p.contains_key(key))
-        {
+        if self.body.as_object().is_none_or(|p| {
+            !(key == "cronConcurrency" && p.is_empty()) && (p.len() != 1 || !p.contains_key(key))
+        }) {
             return Ok(invalid());
         }
         let arg = &self.body[key];

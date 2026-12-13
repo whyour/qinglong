@@ -416,3 +416,38 @@ pub(in crate::panel) fn shell_exit(
     settle(tx, id, &run, &state, end, changed && !counted, duration)?;
     Ok(())
 }
+
+// A stats-only receipt must never create a trigger or displace an active
+// supervisor. The owner and counted bit are checked under the caller's lock.
+pub(in crate::panel) fn record_stats(
+    tx: &Transaction,
+    id: &str,
+    task: i64,
+    code: i64,
+    elapsed: i64,
+    finished: Option<i64>,
+    now: i64,
+) -> Result<bool> {
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM CronBoundExitConflicts WHERE trigger_id=?1)",
+        [id],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(true);
+    }
+    let row=tx.query_row("SELECT state,owner IS NULL,started_at,coalesce(finished_at,?3),source,coalesce(stop_requested,0)
+  FROM CronTriggers WHERE id=?1 AND cron_id=?2",params![id,task,now],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?,r.get::<_,Option<i64>>(2)?,r.get::<_,i64>(3)?,r.get::<_,String>(4)?,r.get::<_,bool>(5)?))).optional()?;
+    let Some((state, unowned, start, end, source, stopped)) = row else {
+        return tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM CronHistoryRetention WHERE id=1 AND cutoff>?1)",
+            [finished],
+            |r| r.get(0),
+        );
+    };
+    if unowned&&matches!(state.as_str(),"running"|"unknown"){
+  shell_exit(tx,id,task,Some(code),false,Some(elapsed),finished,now)?;
+ }else if let Some(start)=start && tx.execute("UPDATE CronTriggers SET counted=1,exit_pending=NULL WHERE id=?1 AND cron_id=?2 AND counted=0 AND started_at IS NOT NULL AND state IN ('finished','failed','stopped')",params![id,task])?==1{
+   Run{task,source,start,stopped}.credit_duration(tx,id,&state,end,elapsed)?;
+ }
+    Ok(true)
+}

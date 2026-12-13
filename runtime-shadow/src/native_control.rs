@@ -8,6 +8,7 @@ mod plans;
 mod queries;
 #[path = "native_status.rs"]
 mod status;
+pub(in crate::panel) use status::execution_id;
 #[path = "native_views.rs"]
 mod views;
 use super::{Result, Selection, execution::Paths, manual, stop};
