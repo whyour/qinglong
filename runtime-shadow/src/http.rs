@@ -180,6 +180,10 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
         {
             route = route.trim_end_matches('/');
         }
+        let scripts = panel::scripts::is_route(route);
+        if scripts && route.ends_with('/') {
+            route = &route[..route.len() - 1];
+        }
         // Static images use file metadata and streaming bodies, not the JSON ETag adapter.
         if retrieval
             && let Some(name) = route.strip_prefix("/api/static/")
@@ -213,10 +217,12 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
             return StatusCode::BAD_REQUEST.into_response();
         };
         *request.uri_mut() = uri;
-        if matches!(
-            route,
-            "/api/auth/token" | "/open/auth/token" | "/open/auth/token/"
-        ) || (!retrieval && matches!(route, "/api/apps" | "/open/apps"))
+        if scripts
+            || matches!(
+                route,
+                "/api/auth/token" | "/open/auth/token" | "/open/auth/token/"
+            )
+            || (!retrieval && matches!(route, "/api/apps" | "/open/apps"))
             || route.ends_with("/reset-secret")
             || panel::initialization::is_credential_request(&request)
             || (request.method() == Method::PUT
@@ -275,6 +281,10 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    // Streaming files already carry a metadata-based ETag.
+    if response.headers().contains_key(header::CONTENT_DISPOSITION) {
+        return response;
+    }
     if response
         .headers()
         .get(header::CONTENT_TYPE)

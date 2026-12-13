@@ -84,12 +84,17 @@ test(
     let reference;
     let child;
     let exited;
+    let native;
+    let nativeExit;
     const stopRust = async () => {
       if (child && child.exitCode === null && !child.signalCode)
         child.kill('SIGTERM');
       if (exited) await exited;
     };
     t.after(async () => {
+      if (native && native.exitCode === null && !native.signalCode)
+        native.kill('SIGTERM');
+      if (nativeExit) await nativeExit;
       await stopRust();
       await reference?.stop();
       await Promise.all(
@@ -132,17 +137,17 @@ test(
       }),
     ]);
     assert.equal((await fs.stat(path.dirname(socket))).mode & 0o777, 0o700);
-    const native = spawn(
+    const scripts = require('./script-contract.cjs');
+    const task = await scripts.prepare(dir, referenceRoot);
+    native = spawn(
       binary,
       ['--http', path.join(dir, 'db/database.sqlite'), '0'],
-      { stdio: ['ignore', 'pipe', 'inherit'] },
+      {
+        env: { ...process.env, QL_EXPERIMENTAL_SCRIPT_TASK: task },
+        stdio: ['ignore', 'pipe', 'inherit'],
+      },
     );
-    const nativeExit = once(native, 'exit');
-    t.after(async () => {
-      if (native.exitCode === null && !native.signalCode)
-        native.kill('SIGTERM');
-      await nativeExit;
-    });
+    nativeExit = once(native, 'exit');
     const nativeLines = readline.createInterface({ input: native.stdout });
     const [listen] = await Promise.race([
       once(nativeLines, 'line'),
@@ -153,7 +158,13 @@ test(
     assert.match(listen, /^127\.0\.0\.1:\d+$/);
     addresses.native = Number(listen.split(':')[1]);
     await setLang('zh');
-    reference = await require('./reference-panel.cjs')(referenceRoot);
+    const originalPath = process.env.PATH;
+    try {
+      process.env.PATH = path.dirname(task) + path.delimiter + originalPath;
+      reference = await require('./reference-panel.cjs')(referenceRoot);
+    } finally {
+      process.env.PATH = originalPath;
+    }
     addresses.node = reference.port;
     process.env.QL_EXPERIMENTAL_RUST_HTTP_SOCKET = socket;
     const app = express();
@@ -173,6 +184,13 @@ test(
       record(key, res) {
         if (!observations.has(key)) observations.set(key, new Set());
         observations.get(key).add(res.status);
+      },
+      confirmBinary(key, res, expected) {
+        this.record(key, res);
+        assert.equal(res.status, 200, key);
+        assert.ok(expected.length > 0 && res.body.equals(expected), key);
+        assert.match(res.headers['content-disposition'], /^attachment;/);
+        nativeSuccess.add(key);
       },
       confirm(key, res) {
         this.record(key, res);
@@ -237,6 +255,16 @@ test(
     const save = (info) => shareStore.updateAuthInfo({ ...user, ...info });
     const who = '/api/user';
     const views = '/api/crons/views';
+    await scripts.exercise(t, {
+      sign,
+      addresses,
+      request,
+      token,
+      auth,
+      save,
+      dir,
+      nativeResponses,
+    });
     await t.test(
       'profile allowlist, Keyv escaping, HEAD, ETag and base URL',
       async () => {

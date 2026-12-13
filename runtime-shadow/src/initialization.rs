@@ -108,6 +108,9 @@ struct Windows {
 }
 impl Windows {
     fn hit(&mut self, source: String, now: u64) -> Option<(u32, u64)> {
+        self.hit_for(source, now, 900_000)
+    }
+    fn hit_for(&mut self, source: String, now: u64, duration: u64) -> Option<(u32, u64)> {
         while self.expiry.front().is_some_and(|(_, end)| *end <= now) {
             let (key, _) = self.expiry.pop_front()?;
             self.entries.remove(&key);
@@ -121,7 +124,7 @@ impl Windows {
         if self.entries.len() >= 10_000 || source.len() > 128 {
             return None;
         }
-        let until = now + 900_000;
+        let until = now + duration;
         self.expiry.push_back((source.clone(), until));
         self.entries.insert(source, (1, until));
         Some((1, until))
@@ -230,7 +233,14 @@ pub(super) async fn gate(
         }
         source = ip.to_owned();
     }
-    let limit = if matches!(
+    // Download aliases have their own shared Gate, separate from auth.
+    let download = matches!(
+        request.uri().path(),
+        "/api/scripts/download" | "/open/scripts/download"
+    );
+    let limit = if download {
+        600u32
+    } else if matches!(
         request.uri().path(),
         "/api/user/login" | "/open/auth/token" | "/open/auth/token/" | "/api/auth/token"
     ) {
@@ -241,12 +251,13 @@ pub(super) async fn gate(
     request
         .extensions_mut()
         .insert(ClientIp(super::normalize_ip(&source)));
-    let Some((count, until)) = state
-        .windows
-        .lock()
-        .ok()
-        .and_then(|mut w| w.hit(source, now))
-    else {
+    let Some((count, until)) = state.windows.lock().ok().and_then(|mut w| {
+        if download {
+            w.hit_for(source, now, 60_000)
+        } else {
+            w.hit(source, now)
+        }
+    }) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let mut response = if count > limit {

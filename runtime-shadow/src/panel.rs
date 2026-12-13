@@ -9,6 +9,8 @@ pub(crate) mod initialization;
 mod open_read;
 #[path = "realtime.rs"]
 pub(crate) mod realtime;
+#[path = "scripts.rs"]
+pub(crate) mod scripts;
 use super::{ApiResult, Database, PanelJson, open, record, views};
 use axum::{
     Extension, Router,
@@ -72,6 +74,7 @@ pub(super) fn router(db: Database, native: bool) -> Result<Router, Box<dyn Error
             .put(applications::edit)
             .delete(applications::edit);
         routes = routes
+            .merge(scripts::routes(&db))
             .route("/api/auth/token", token.clone())
             .route("/open/auth/token", token.clone())
             // Express matches this variant after the exact public whitelist.

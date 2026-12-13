@@ -182,12 +182,24 @@ pub(crate) async fn read(
         mime
     };
     let path = directory(db, false).await?.join(name.as_ref());
-    let mut file = fs::OpenOptions::new()
+    let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .await
         .ok()?;
+    file_response(file, mime, headers, head, no_cache).await
+}
+
+// The caller has already checked access and opened this file. Stream from
+// that descriptor so a path change cannot switch the download mid-response.
+pub(crate) async fn file_response(
+    mut file: File,
+    mime: &str,
+    headers: &HeaderMap,
+    head: bool,
+    no_cache: bool,
+) -> Option<Response> {
     let meta = file.metadata().await.ok()?;
     if !meta.is_file() {
         return None;

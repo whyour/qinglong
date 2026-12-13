@@ -112,7 +112,7 @@ pub(super) fn required_fields<const N: usize>(
 }
 
 #[derive(Clone)]
-pub(crate) struct Input(pub(super) Value);
+pub(crate) struct Input(pub(in crate::panel) Value);
 
 fn parse_error(status: StatusCode, message: impl Into<String>) -> Response {
     (
@@ -136,6 +136,7 @@ pub(crate) async fn validate_body(
     let app_form = matches!(request.uri().path(), "/api/apps" | "/open/apps");
     let limit = if setup { 16 * 1024 } else { BODY_LIMIT };
     let write = setup
+        || super::super::scripts::has_body(request.method(), request.uri().path())
         || (request.method() == Method::PUT && request.uri().path().ends_with("/reset-secret"))
         || matches!(
             (request.method(), request.uri().path()),

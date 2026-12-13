@@ -65,6 +65,11 @@ pub(super) async fn authorize(db: &Database, request: &mut Request) -> Access {
                     .is_some_and(|s| s.iter().any(|v| v == name))
             };
             let allowed = match request.uri().path() {
+                path if path.starts_with("/open/scripts/") || path == "/open/scripts" => {
+                    has("scripts")
+                        || (has("scripts:read")
+                            && super::scripts::read_only(request.method(), path))
+                }
                 "/open/crons/views" => has("crons") || has("crons:read"),
                 "/open/system/notify" => {
                     request.method() == axum::http::Method::PUT && has("system")

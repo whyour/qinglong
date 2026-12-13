@@ -235,7 +235,6 @@ impl Hub {
 
     // Called only by internal producers. Browser writes are echoed to the
     // originating peer and never enter this broadcast path.
-    #[allow(dead_code)]
     pub(crate) fn publish(&self, event: &Value) {
         let msg: Arc<str> = event.to_string().into();
         for peer in self.peers.lock().unwrap().iter() {
