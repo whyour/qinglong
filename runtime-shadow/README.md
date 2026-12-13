@@ -49,6 +49,22 @@ node -r ts-node/register/transpile-only runtime-shadow/standalone-contract.test.
 
 检查脚本通过仅表示观测符合当前清单。设置 `QL_REQUIRE_STANDALONE=1` 后，脚本先写报告，有任何局部覆盖、只有 Rust 证据或未实现的接口就失败。默认 `migration-gate.cjs --require-native` 的严格判定保持独立。分类和边界见[替换清单](NODE-PANEL-COVERAGE.md)。
 
+### 依赖管理
+
+在 `QL_RUST_PANEL=1` 下，依赖 API 沿用 `Dependences` 表和原有状态码。登录校验、批量修改及 `RustDependencyQueue` 写入共用事务。包管理命令以参数数组执行，依赖代理从面板配置读取，不运行用户构造的 Shell 命令。包管理器和依赖本身仍能执行安装脚本，实验必须使用隔离数据和可信包。
+
+- 同时只运行一个安装或卸载。重装清空日志并跳过已安装探测。修改、重装或删除正在执行的项会返回 409。取消等待项会撤销入队，取消运行项只终止本进程持有的进程组，等待回收后再响应。普通卸载失败保留记录，强制卸载失败仍删除记录。
+- Node 和 Python 共用一个刷新任务。相同类型复用 UUID，类型不同返回 409。最多并行检查 5 项，跳过无法通过包名探测的 Python 来源，使用原 ID、类型、名称、状态和更新时间检查是否可以写回。活动及详情查询设置 `no-store`，仅保留最近 20 个刷新任务。
+- Rust 重启后继续处理未领取项。中断的安装、卸载和刷新会标记失败，已取消的项保持取消。文件系统可能已发生变化，需核实实际包状态再决定是否重试。存在未清空的依赖队列时阻止直接交回 Node。与 develop 的 `initData` 不同，Rust 暂不在每次启动后把已有依赖全部重新排队。切换前应排空原有队列。
+- 在上述 dev 隔离容器中，`dependency-contract.cjs` 随独立模式对照套件执行，含 pip 离线 wheel 安装与卸载、可控进程取消和探测冲突。真实 pnpm 用例使用回环仓库。Debian 用例仅在无网络的一次性 root 容器内运行，使用独立本地 apt 索引，生成只含一个文本文件的测试包。分别在两个全新容器中运行下列命令。
+
+```sh
+QL_OFFLINE_PACKAGE_TEST=1 node -r ts-node/register/transpile-only runtime-shadow/dependency-offline.test.cjs
+QL_OFFLINE_PACKAGE_TEST=1 node -r ts-node/register/transpile-only runtime-shadow/dependency-debian.test.cjs
+```
+
+尚未验证外部源、代理链、Alpine、不同 Python 虚拟环境、真实 Git 和工程文件的安装及中断后包管理器的自动修复。独立模式无需 Node 面板进程，执行 pnpm 仍需要 Node 运行时。
+
 ### 订阅调度与执行
 
 在 `QL_RUST_PANEL=1` 下，文件与公开仓库订阅使用同一个 Rust 计时器。新增、修改、普通删除沿用 `scripts.subscriptions.lock` 协调配置写入。登录会话、订阅行、下一次时间和队列的更新在 SQLite 事务内完成。服务直接向 `ql raw` 或 `ql repo` 传入参数及 `SUB_ID`，响应中的 `command` 仅用于显示。订阅前后钩子仍按 Shell 语义执行。需要镜像提供原有的 ql、Shell、Git、Python 等任务依赖。
@@ -71,7 +87,7 @@ runtime-shadow/target/release/qinglong-runtime-shadow --http "$QL_DATA_DIR/db/da
 
 连接按设备和签名令牌绑定。每轮只为当时已接入的会话读取一次 Keyv 快照，按令牌与设备复用结果。账户写入后唤醒检查，其他变动按秒检查。读取失败关闭本轮连接。没有连接时停止轮询。HTTP 接收中断保留 5 秒重连窗口，SockJS 空闲 25 秒后，HTTP 发送文本心跳，WebSocket 发送 Ping。后者等待 Pong 超过 10 秒会断开。
 
-小机器实验暂限 256 个会话，每个会话最多排队 16 条、合计 128 KiB，消息上限也为 128 KiB。超出队列预算会关闭该会话。客户端消息只回显给自己。手动执行脚本已接入服务端广播。订阅、依赖安装和系统变更推送，以及旧式 iframe、JSONP、跨代理重连及日志 SSE 仍需验收。这些实验限制和缺口会影响切换，SockJS 也不计入 Express 路由数。
+小机器实验暂限 256 个会话，每个会话最多排队 16 条、合计 128 KiB，消息上限也为 128 KiB。超出队列预算会关闭该会话。客户端消息只回显给自己。手动执行脚本已接入服务端广播。另测了订阅完成和依赖装卸推送。系统变更推送、旧式 iframe、JSONP、跨代理重连及日志 SSE 仍需验收。这些实验限制和缺口会影响切换，SockJS 也不计入 Express 路由数。
 
 独立 HTTP 模式从数据库同级的上层数据目录找到 `scripts/`，例如 `data/db/database.sqlite` 对应 `data/scripts/`。目前面向 Linux，目录访问需要 `/proc/self/fd`。已对照目录树、分页搜索、版本检查、脚本内容和流式下载。下载与头像共用已打开的文件描述符处理逻辑，分块上限 64 KiB。下载限流为每来源每分钟 600 次，两个别名共享。应用权限 `scripts:read` 包含下载和版本检查，运行及停止需要 `scripts` 或有效面板会话。
 

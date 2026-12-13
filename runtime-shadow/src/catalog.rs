@@ -1,6 +1,6 @@
 //! Catalog query and state transitions for existing develop records.
 use super::*;
-const DEP: &str = "id,name,type,timestamp,status,log,remark,createdAt,updatedAt";
+pub(super) const DEP: &str = "id,name,type,timestamp,status,log,remark,createdAt,updatedAt";
 pub(super) const SUB: &str = "id,name,url,schedule,interval_schedule,type,whitelist,blacklist,status,dependences,extensions,sub_before,sub_after,branch,pull_type,pull_option,pid,is_disabled,log_path,schedule_type,alias,proxy,autoAddCron,autoDelCron,createdAt,updatedAt";
 pub(super) fn item(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let mut v = crate::record(row)?;
@@ -68,11 +68,8 @@ pub(super) fn serve(db: &Connection, c: &Call) -> Result<Value> {
         return Ok(success(Value::Array(out)));
     }
     if c.method == "GET" {
-        if dep && tail == "/refresh/active" {
-            return Ok(success(Value::Null));
-        }
         if dep && tail.starts_with("/refresh/") {
-            return Ok(json!({"code":404,"message":"Dependency refresh job not found"}));
+            return dependencies::serve(db, c, tail);
         }
         let mut parts = tail.trim_start_matches('/').split('/');
         let id = parts.next().ok_or("id")?.parse::<i64>()?;
@@ -109,29 +106,8 @@ pub(super) fn serve(db: &Connection, c: &Call) -> Result<Value> {
             _ => unsupported(),
         });
     }
-    if dep && c.method == "DELETE" {
-        if !ids(&c.body) {
-            return Ok(invalid());
-        }
-        let values = c.body.to_string();
-        let results = db
-            .prepare(&format!(
-                "SELECT {DEP} FROM Dependences WHERE id IN (SELECT value FROM json_each(?1))"
-            ))?
-            .query_map([&values], item)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        // Never delete an installed package's ledger entry in lieu of uninstalling it.
-        if results
-            .iter()
-            .any(|r| !matches!(r["status"].as_i64(), Some(4 | 7)))
-        {
-            return Ok(unsupported());
-        }
-        db.execute(
-            "DELETE FROM Dependences WHERE id IN (SELECT value FROM json_each(?1))",
-            [values],
-        )?;
-        return Ok(success(Value::Array(results)));
+    if dep {
+        return dependencies::serve(db, c, tail);
     }
     if !dep && tail != "/status" {
         return subscriptions::write(db, c, tail);

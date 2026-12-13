@@ -411,6 +411,7 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
     let mut timers = Timers::load(&mut db, &scope, &owner, &Timers::default(), all)?;
     manual::restore(&mut db, &scope, &owner)?;
     let mut subscriptions = crate::panel::operations::subscriptions::Worker::start(&mut db, path)?;
+    let mut dependencies = crate::panel::operations::dependencies::Worker::start(&mut db, path)?;
     if rollback && spool.is_some() {
         // The target gRPC worker is still empty and crond is held by the
         // entrypoint. Publish the system file *before* releasing any live
@@ -456,6 +457,10 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
                     settle = true;
                     break;
                 }
+            }
+            if (refresh || stopping) && let Some(worker)=dependencies.as_mut(){
+                let v=version(&db)?;
+                worker.tick(&mut db,v,stopping)?;
             }
             if (refresh || stopping) && let Some(worker)=subscriptions.as_mut(){
                 let v=version(&db)?;

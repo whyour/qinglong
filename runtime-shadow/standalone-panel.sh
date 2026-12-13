@@ -19,6 +19,20 @@ set -eu
 echo "$SUB_ID" >> /ql/data/subscriptions.started
 if [[ "$2" == */inflight.sh ]]; then exec sleep 180; fi
 SH
+cat > "$volume/bin/pnpm" <<'SH'
+#!/bin/bash
+set -eu
+if [[ "$1" == ls ]];then
+  if [[ -e /ql/data/hold-refresh ]];then
+    touch /ql/data/checking
+    exec sleep 180
+  fi
+  exit 0
+fi
+[[ "$1" == add && "$2" == -g ]]
+echo "$3" >> /ql/data/dep.started
+if [[ "$3" == busy-fixture ]]; then exec sleep 180;fi
+SH
 chmod 700 "$volume"/bin/*
 cid=
 cleanup(){
@@ -99,7 +113,34 @@ assert api('/api/user',token=token)['username']=='isolated'
 assert api('/api/system/config',token=token)['info']['panelTitle']=='persisted'
 db=sqlite3.connect(root/'db/database.sqlite')
 assert db.execute('pragma integrity_check').fetchone()[0]=='ok'
+dep='/api/dependencies'
+if fresh:
+    ids=[r['id'] for r in api(dep,'POST',[{'name':name,'type':0} for name in ['first-fixture','busy-fixture','queued-fixture']],token)]
+    for i in range(120):
+        if (root/'dep.started').exists() and 'busy-fixture' in (root/'dep.started').read_text():break
+        time.sleep(.1)
+    else:raise AssertionError('dependency did not launch')
+    assert [r[0] for r in db.execute("SELECT status FROM Dependences ORDER BY id")]==[1,0,6]
+    (root/'hold-refresh').touch()
+    job=api(dep+'/refresh','POST',{'type':'nodejs'},token)
+    for i in range(100):
+        if (root/'checking').exists():break
+        time.sleep(.1)
+    else:raise AssertionError('refresh did not launch')
+    (root/'hold-refresh').unlink()
+    (root/'dep-job').write_text(job['id'])
+else:
+    for i in range(120):
+        if not db.execute("SELECT 1 FROM RustDependencyQueue").fetchone():break
+        time.sleep(.1)
+    assert [r[0] for r in db.execute("SELECT status FROM Dependences ORDER BY id")]==[1,2,1]
+    assert 'interrupted' in db.execute("SELECT log FROM Dependences WHERE name='busy-fixture'").fetchone()[0]
+    assert api(dep+'/refresh/active',token=token) is None
+    assert api(dep+'/refresh/'+(root/'dep-job').read_text(),token=token)['state']=='failed'
+    assert (root/'dep.started').read_text().splitlines()==['first-fixture','busy-fixture','queued-fixture']
+    print('interrupted dependency not replayed, queued once, stale refresh failed')
 route='/api/subscriptions'
+
 trace=root/'subscriptions.started'
 if fresh:
     sub={'type':'file','alias':'periodic','url':'https://example.invalid/periodic.sh','schedule_type':'interval','interval_schedule':{'type':'seconds','value':5}}

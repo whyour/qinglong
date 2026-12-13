@@ -191,13 +191,6 @@ test(
     await get('dependencies/:id', 'dependencies/50', (x) =>
       assert.equal(x.name, 'local-dep'),
     );
-    await get(
-      'dependencies/refresh/active',
-      'dependencies/refresh/active',
-      (x) => assert.equal(x, null),
-      undefined,
-      'partial',
-    );
     await get('subscriptions', 'subscriptions?ids=%5B51%5D', (x) =>
       assert.equal(x[0].id, 51),
     );
@@ -383,7 +376,6 @@ test(
           expected,
         );
         assert.ok(!db.prepare('SELECT id FROM Dependences WHERE id=52').get());
-        mark('DELETE ' + url, 'partial');
       });
     await t.test('subscription status callback', async () => {
       const url = '/api/subscriptions/status';
@@ -410,19 +402,13 @@ test(
         const a = await call(node, url, 'GET', undefined, token);
         assert.equal(a.status, 404);
         assert.deepEqual(await call(rust, url, 'GET', undefined, token), a);
-        mark('GET /api/dependencies/refresh/:id', 'partial');
       },
     );
     // Keep gaps explicit. New routes and broken successes cannot silently
     // turn into expected rejections. Never run a real update or fetch.
     await require('./subscription-contract.cjs')(t, context, mark);
-    const dep = { name: 'local-dep', type: 0 };
+    await require('./dependency-contract.cjs')(t, context, mark);
     const unavailable = {
-      'POST /api/dependencies/refresh': { type: 'nodejs' },
-      'POST /api/dependencies': [dep],
-      'PUT /api/dependencies': { ...dep, id: 50 },
-      'PUT /api/dependencies/reinstall': [50],
-      'PUT /api/dependencies/cancel': [50],
       'PUT /api/system/config/log-remove-frequency': { logRemoveFrequency: 7 },
       'PUT /api/system/config/node-mirror': {
         nodeMirror: 'https://example.invalid',

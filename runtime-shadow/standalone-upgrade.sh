@@ -85,8 +85,26 @@ if native:
     api('subscriptions/disable','PUT',[sub_id],token)
     assert not db.execute('SELECT due FROM RustSubscriptionClock WHERE id=?',(sub_id,)).fetchone()
     assert not db.execute('SELECT id FROM RustSubscriptionQueue').fetchone()
+    dep=api('dependencies','POST',[{'name':'bash','type':2,'remark':'probe-installed'}],token)[0]
+    (base/'dependency-id').write_text(str(dep['id']))
+    for i in range(120):
+        if api('dependencies/'+str(dep['id']),token=token)['status']==1:break
+        time.sleep(.1)
+    else:raise AssertionError('installed package probe')
+    assert not db.execute('SELECT id FROM RustDependencyQueue').fetchone()
     (base/'session').write_text(token)
 if role in ('rollback','restart'):
+    # Node initData resets every row and schedules probes five seconds later.
+    # HTTP readiness does not imply that the dependency queue has drained.
+    for i in range(200):
+        dep=api('dependencies/'+(base/'dependency-id').read_text(),token=token)
+        if dep['status']==1 and len(dep['log'])>=2:break
+        assert dep['status'] in (6,0,1), (role,dep['status'])
+        time.sleep(.1)
+    else:raise AssertionError('Node did not finish dependency startup')
+    assert dep['name']=='bash' and dep['type']==2 and dep['remark']=='probe-installed'
+    assert dep['status']==1 and len(dep['log'])>=2
+    print(role,'dependency row and log OK')
     assert row[1]==1
     assert not db.execute("SELECT 1 FROM sqlite_master WHERE name IN ('RustCronFence','RustCronProduction','RustCronRollback')").fetchone()
 if role=='restart':

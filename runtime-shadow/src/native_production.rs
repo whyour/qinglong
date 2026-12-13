@@ -39,6 +39,12 @@ pub(super) fn check(db: &Connection) -> Result<()> {
     {
         return Err("cannot return unresolved subscriptions to Node".into());
     }
+    if returning()
+        && db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='RustDependencyQueue')",[],|r|r.get::<_,bool>(0))?
+        && db.query_row("SELECT EXISTS(SELECT 1 FROM RustDependencyQueue)",[],|r|r.get::<_,bool>(0))?
+    {
+        return Err("cannot return pending dependency operations to Node".into());
+    }
     if !durable::enabled()
         || env::var("QL_RUST_CRON_HANDOFF").as_deref()
             != Ok(if returning() { "node" } else { "standalone" })

@@ -22,6 +22,8 @@ use std::{
 mod catalog;
 #[path = "dashboard.rs"]
 mod dashboard;
+#[path = "dependencies.rs"]
+pub(crate) mod dependencies;
 #[path = "subscriptions.rs"]
 pub(crate) mod subscriptions;
 #[path = "system_logs.rs"]
@@ -201,6 +203,7 @@ async fn handle(State(db): State<Database>, request: Request) -> Response {
             _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
     }
+    let no_store = c.method == "GET" && c.path.starts_with("/api/dependencies/refresh/");
     let result = tokio::task::spawn_blocking(move || -> Result<Value> {
         if c.method == "GET" {
             let mut conn = crate::open(&db.path)?;
@@ -228,6 +231,11 @@ async fn handle(State(db): State<Database>, request: Request) -> Response {
                 guard.check()?;
             }
             tx.commit()?;
+            if c.path == "/api/dependencies/cancel" && !dependencies::wait_cancel(&db, &c.body)? {
+                return Ok(
+                    json!({"code":503,"message":"Dependency cancellation is still pending"}),
+                );
+            }
             if c.path == "/api/subscriptions/stop" && !subscriptions::wait_for_stop(&db, &c)? {
                 return Ok(json!({"code":503,"message":"Subscription stop is still pending"}));
             }
@@ -247,7 +255,14 @@ async fn handle(State(db): State<Database>, request: Request) -> Response {
                 Some(400) => StatusCode::BAD_REQUEST,
                 _ => StatusCode::OK,
             };
-            (status, PanelJson(v)).into_response()
+            let mut response = (status, PanelJson(v)).into_response();
+            if no_store && status == StatusCode::OK {
+                response.headers_mut().insert(
+                    axum::http::header::CACHE_CONTROL,
+                    axum::http::HeaderValue::from_static("no-store"),
+                );
+            }
+            response
         }
         _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
