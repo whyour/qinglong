@@ -1,4 +1,4 @@
-//! Interoperate with OpenService's proper-lockfile marker. Keep the directory
+//! Interoperate with Node's proper-lockfile marker. Keep the directory
 //! empty so Node can reclaim it after a killed writer's 10 second lease.
 use std::{
     fs::{self, File, Permissions},
@@ -18,7 +18,7 @@ fn identity(meta: &fs::Metadata) -> Identity {
     (meta.dev(), meta.ino())
 }
 
-pub(super) struct Lock {
+pub(in crate::panel) struct Lock {
     path: PathBuf,
     owner: Identity,
     pulse: Option<(mpsc::Sender<()>, thread::JoinHandle<io::Result<()>>)>,
@@ -30,12 +30,19 @@ impl Lock {
         if !fs::symlink_metadata(dir)?.is_dir() {
             return Err(io::Error::other("invalid config directory"));
         }
-        let path = dir.join(".apps-state.lock");
+        Self::at(dir.join(".apps-state.lock"), 12, Duration::from_secs(3))
+    }
+
+    pub(in crate::panel) fn script(path: PathBuf) -> io::Result<Self> {
+        Self::at(path, 20, Duration::from_millis(250))
+    }
+
+    fn at(path: PathBuf, retries: usize, max_wait: Duration) -> io::Result<Self> {
         let mut wait = Duration::from_millis(50);
-        for retry in 0..=12 {
+        for retry in 0..=retries {
             match fs::create_dir(&path) {
                 Ok(()) => break,
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists && retry < 12 => {
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists && retry < retries => {
                     let meta = match fs::symlink_metadata(&path) {
                         Ok(m) => m,
                         Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -57,7 +64,7 @@ impl Lock {
                         }
                     }
                     thread::sleep(wait);
-                    wait = (wait * 2).min(Duration::from_secs(3));
+                    wait = (wait * 2).min(max_wait);
                 }
                 Err(err) => return Err(err),
             }
@@ -74,7 +81,7 @@ impl Lock {
         // Touch the acquired inode, never a replacement writer's directory.
         let (tx, rx) = mpsc::channel();
         let pulse = thread::Builder::new()
-            .name("apps-lease".into())
+            .name("panel-lease".into())
             .spawn(move || {
                 while let Err(mpsc::RecvTimeoutError::Timeout) =
                     rx.recv_timeout(Duration::from_secs(3))
@@ -87,7 +94,7 @@ impl Lock {
         Ok(guard)
     }
 
-    pub(super) fn check(&self) -> io::Result<()> {
+    pub(in crate::panel) fn check(&self) -> io::Result<()> {
         if identity(&fs::symlink_metadata(&self.path)?) != self.owner
             || self.pulse.as_ref().is_some_and(|(_, h)| h.is_finished())
         {

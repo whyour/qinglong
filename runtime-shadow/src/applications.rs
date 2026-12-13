@@ -1,7 +1,7 @@
 //! OpenService compatibility. Serialize all writers across the old and new
 //! processes. Apps and Keyv must become visible together at commit.
 #[path = "app_lock.rs"]
-mod app_lock;
+pub(in crate::panel) mod app_lock;
 #[path = "app_input.rs"]
 mod validation;
 

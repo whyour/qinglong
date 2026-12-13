@@ -12,6 +12,7 @@ libc = "0.2"
 futures-util = { version = "0.3", default-features = false }
 flate2 = "1.1.5"
 form_urlencoded = "1.2"
+brotli = { version = "8", default-features = false, features = ["std"] }
 base64 = "0.22"
 ryu-js = "1.0.4"
 ring = "0.17"

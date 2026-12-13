@@ -11,13 +11,13 @@
 | 实验 Express 入口 | 通过私有 Unix socket 执行上述五条受保护读取，以及规范小写 `/api/` 非公开路径的 HS384 验签、时效、平台、Keyv 会话和撤销检查 | 公共路径、`/open` 应用令牌及范围策略、请求解析、其余业务处理器和写入 |
 | 原生登录与审计 | `POST /api/user/login` 和 `PUT /api/user/two-factor/login` 支持来源限流、封禁、旧密码升级、挑战、动态码去重和 HS384 会话。原生读取登录日志和通知日志 | 未知渠道类型仍需保留 Node 入口 |
 | 实时会话 | 原生 `/api/ws` 支持 SockJS 握手、WebSocket、XHR 轮询和流、EventSource、文本回显及会话撤销。已对照手动执行脚本的实时输出和撤销 | 订阅、依赖安装、系统变更推送、代理及浏览器端到端验收、旧式 iframe 和 JSONP 回退 |
-| 脚本 | 目录树、分页搜索、目录版本检查、详情、下载、手动执行和停止。生产 Shell 包装器在隔离数据目录下运行，WebSocket 和 XHR 均能收到 `manuallyRunScript` | 编辑与历史、兼容旧路径、并发排队、崩溃恢复、日志目录清理和跨平台文件访问。功能限制详见[实验说明](README.md) |
+| 脚本 | 目录树、分页搜索、目录版本检查、详情、下载、创建、上传、保存、另存为、历史列表和预览、恢复、重命名、删除、手动执行和停止。生产 Shell 包装器在隔离数据目录下运行，WebSocket 和 XHR 均能收到 `manuallyRunScript` | 兼容旧路径和特殊文件名、上传限制、跨进程写入中断、并发排队、崩溃恢复、日志目录清理和跨平台文件访问。功能限制详见[实验说明](README.md) |
 | 通知 | `PUT /api/user/notification` 测试并保存，`PUT /api/system/notify` 和 `PUT /open/system/notify` 发送。登录异步投递，配置与审计沿用 Auths | 其他业务中的通知触发点、脚本内通知库 |
 | 头像 | `PUT /api/user/avatar`、`GET/HEAD /api/static/<头像文件名>`，验证跨版本读写、缓存、单段请求、事务失败和会话撤销 | 完整静态站点、其他目录和文件类型 |
 | 开放应用写入 | `POST/PUT/DELETE /api/apps`、`PUT /api/apps/:id/reset-secret`，以及受保护的 `GET /api/auth/token` 和公开的 `GET /open/auth/token`。独立命令支持内置应用初始化和系统令牌获取、续签 | 生产启动、Shell 调用和定时续签任务接线 |
 | 开放应用读取 | `/open/crons/views` 和 `/open/system/notify-log` 支持已签发应用令牌及现存面板会话。后者的应用令牌仅限具备 system 权限的内置 system 应用 | 其他别名及特殊方法的权限策略 |
 
-163 条注册方法和路径中，32 条有原生业务成功样本，其中 29 条也通过原生未登录拒绝对照，另外 3 条为公开入口。余下 131 条尚缺原生成功证据。`env.js`、HEAD 和 `/open` 别名不重复计数。`crons/detail` 的私有实验仅覆盖 log_path 条件，不能替代完整的查询接口。
+163 条注册方法和路径中，39 条有原生业务成功样本，其中 36 条也通过原生未登录拒绝对照，另外 3 条为公开入口。余下 124 条尚缺原生成功证据。`env.js`、HEAD 和 `/open` 别名不重复计数。`crons/detail` 的私有实验仅覆盖 log_path 条件，不能替代完整的查询接口。
 
 `route-inventory.cjs` 枚举实际注册的 Express 路由。差分套件对其中 158 条受保护路径逐项核对未登录时的状态、正文和响应头，并另外验证有会话的读写、密码核验、双因素、退出后的撤销，以及 socket 中断返回 503。逐路由的未登录检查仅覆盖鉴权边界，各业务操作的成功响应和副作用仍需分别验收。
 
@@ -64,7 +64,7 @@
 | log | 7 | Node |
 | open | 6 | 6 条均有原生成功样本。系统令牌自动续签仍由 Node 调度 |
 | retention | 3 | Node |
-| script | 15 | Rust 有 7 条成功样本。旧版 `GET /api/scripts/:file` 返回业务码 410，不计成功。保存、上传、历史列表及详情、恢复、重命名和删除待迁移 |
+| script | 15 | Rust 有 14 条成功样本。旧版 `GET /api/scripts/:file` 返回业务码 410，已对照，不计成功。两端共用格式 1 的历史归档，切换前仍需验证异常退出和文件系统差异 |
 | subscription | 12 | Node |
 | system | 26 | Rust 已验证 GET /api/system/notify-log 和 PUT /api/system/notify，其余 Node |
 | update | 3 | Node |

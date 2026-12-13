@@ -259,7 +259,13 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
             )
                 .into_response();
         }
-        if res.status() == StatusCode::INTERNAL_SERVER_ERROR {
+        // A corrupt script archive has a localized public diagnostic. Mask all other 500s.
+        if res.status() == StatusCode::INTERNAL_SERVER_ERROR
+            && res
+                .extensions()
+                .get::<panel::scripts::HistoryError>()
+                .is_none()
+        {
             let msg = if english(&state).await {
                 "Unknown error"
             } else {

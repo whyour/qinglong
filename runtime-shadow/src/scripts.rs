@@ -4,6 +4,10 @@
 mod directory;
 #[path = "script_download.rs"]
 mod download;
+#[path = "script_edit.rs"]
+mod edit;
+#[derive(Clone)]
+pub(crate) struct HistoryError;
 #[path = "script_runner.rs"]
 mod runner;
 
@@ -76,10 +80,25 @@ pub(super) fn routes(db: &Database) -> Router<Database> {
         super::initialization::Gate::new(db.clone()),
         super::initialization::gate,
     ));
+    let rename = put(edit::write).route_layer(axum::middleware::from_fn_with_state(
+        super::initialization::Gate::new(db.clone()),
+        super::initialization::gate,
+    ));
     let mut router = Router::new();
     for base in ["/api/scripts", "/open/scripts"] {
         router = router
-            .route(base, get(read))
+            .route(
+                base,
+                get(read)
+                    .put(edit::write)
+                    .delete(edit::write)
+                    .post(edit::write)
+                    .layer(axum::extract::DefaultBodyLimit::max(50 * 1024 * 1024)),
+            )
+            .route(&format!("{base}/rename"), rename.clone())
+            .route(&format!("{base}/history"), get(edit::history))
+            .route(&format!("{base}/history/detail"), get(edit::history))
+            .route(&format!("{base}/history/restore"), put(edit::write))
             .route(&format!("{base}/entries"), get(read))
             .route(&format!("{base}/entries/check"), post(check))
             .route(&format!("{base}/detail"), get(read))
@@ -91,11 +110,7 @@ pub(super) fn routes(db: &Database) -> Router<Database> {
     router.layer(Extension(state))
 }
 
-async fn retired(Extension(en): Extension<bool>, uri: Uri) -> Response {
-    // Do not claim the history API before its storage contract is implemented.
-    if uri.path().ends_with("/history") {
-        return StatusCode::NOT_FOUND.into_response();
-    }
+async fn retired(Extension(en): Extension<bool>) -> Response {
     let message = if en {
         "This endpoint has been retired. Use /scripts/detail instead."
     } else {
