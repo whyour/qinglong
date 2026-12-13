@@ -7,6 +7,8 @@ pub(crate) use account::avatar;
 pub(crate) mod initialization;
 #[path = "open_read.rs"]
 mod open_read;
+#[path = "realtime.rs"]
+pub(crate) mod realtime;
 use super::{ApiResult, Database, PanelJson, open, record, views};
 use axum::{
     Extension, Router,
@@ -141,12 +143,16 @@ pub(super) fn router(db: Database, native: bool) -> Result<Router, Box<dyn Error
             get(|| async { StatusCode::NO_CONTENT }),
         );
     }
-    let routes = routes.route_layer(middleware::from_fn_with_state(sessions, authenticate));
+    let routes = routes.route_layer(middleware::from_fn_with_state(
+        sessions.clone(),
+        authenticate,
+    ));
     let routes = if native {
-        routes.layer(middleware::from_fn_with_state(
+        let api = routes.layer(middleware::from_fn_with_state(
             Arc::new(tokio::sync::Semaphore::new(1)),
             account::validate_body,
-        ))
+        ));
+        realtime::mount(api, sessions)
     } else {
         routes
     };
@@ -210,6 +216,45 @@ fn live(auth: &Value, token: &str, platform: &str, now: f64) -> bool {
                     .is_none_or(|v| v.as_f64().is_some_and(|exp| exp > now))
         }),
         _ => false,
+    }
+}
+
+fn valid_at(claims: &Value, now: f64) -> bool {
+    claims["exp"].as_f64().is_some_and(|exp| now.floor() < exp)
+        && claims
+            .get("nbf")
+            .is_none_or(|v| v.as_f64().is_some_and(|nbf| now.floor() >= nbf))
+}
+
+fn now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+}
+
+impl Sessions {
+    async fn snapshot(&self) -> ApiResult {
+        self.db
+            .read(|conn| {
+                let raw: Option<String> = conn
+                    .query_row(
+                        "SELECT value FROM keyv WHERE key=?1",
+                        ["keyv:authInfo"],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                raw.map_or(Ok(Value::Null), |raw| {
+                    serde_json::from_str(&raw).map_err(|err| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Text,
+                            Box::new(err),
+                        )
+                    })
+                })
+            })
+            .await
     }
 }
 
@@ -290,22 +335,7 @@ async fn authenticate(
     let Ok(jwt) = decode::<Value>(token, &sessions.key, &sessions.validation) else {
         return denied("invalid_token");
     };
-    let valid_at = |now: f64| {
-        jwt.claims["exp"]
-            .as_f64()
-            .is_some_and(|exp| now.floor() < exp)
-            && jwt
-                .claims
-                .get("nbf")
-                .is_none_or(|v| v.as_f64().is_some_and(|nbf| now.floor() >= nbf))
-    };
-    let now = || {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs_f64()
-    };
-    if !valid_at(now()) {
+    if !valid_at(&jwt.claims, now()) {
         return denied("invalid_token");
     }
     if parts[0] != "Bearer" {
@@ -317,27 +347,7 @@ async fn authenticate(
         return denied("invalid_token");
     }
     let device = platform(request.headers());
-    let result = sessions
-        .db
-        .read(|conn| {
-            let raw: Option<String> = conn
-                .query_row(
-                    "SELECT value FROM keyv WHERE key=?1",
-                    ["keyv:authInfo"],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            raw.map_or(Ok(Value::Null), |raw| {
-                serde_json::from_str(&raw).map_err(|err| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        0,
-                        rusqlite::types::Type::Text,
-                        Box::new(err),
-                    )
-                })
-            })
-        })
-        .await;
+    let result = sessions.snapshot().await;
     let Ok(PanelJson(record)) = result else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -346,7 +356,7 @@ async fn authenticate(
     if record["expires"]
         .as_f64()
         .is_some_and(|ms| ms < instant.mul_add(1000., 0.).floor())
-        || !valid_at(instant)
+        || !valid_at(&jwt.claims, instant)
         || !live(auth, token, device, instant)
     {
         return denied("invalid_token");

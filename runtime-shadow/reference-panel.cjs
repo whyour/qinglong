@@ -11,6 +11,7 @@ async function serve() {
   fromBase('./back/loaders/express').default({ app });
   const server = app.listen(0, '127.0.0.1');
   await once(server, 'listening');
+  await fromBase('./back/loaders/sock').default({ server });
   process.on('message', (message) => {
     if (message.lang === 'zh' || message.lang === 'en') {
       fromBase('./back/shared/i18n').setLang(message.lang, false);

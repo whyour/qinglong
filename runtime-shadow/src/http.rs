@@ -122,6 +122,21 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
                 .any(|v| v.trim().eq_ignore_ascii_case("no-cache"))
         });
     let path = request.uri().path().to_owned();
+    // SockJS is mounted only below the configured base. Keep session IDs
+    // case-sensitive and never buffer an upgrade or a long-lived response.
+    if let Some(suffix) = path.strip_prefix(&state.prefix)
+        && (suffix == "/api/ws" || suffix.starts_with("/api/ws/"))
+    {
+        let target = &request.uri().path_and_query().unwrap().as_str()[state.prefix.len()..];
+        let Ok(uri) = target.parse::<Uri>() else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        *request.uri_mut() = uri;
+        return next.run(request).await;
+    }
+    if path == "/api/ws" || path.starts_with("/api/ws/") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let lower = path.to_ascii_lowercase();
     let mut response = if path != lower
         && (lower.starts_with("/api/") || lower.starts_with("/open/"))

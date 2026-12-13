@@ -49,7 +49,7 @@ function request(address, pathname, method, headers = {}, body) {
 
 test(
   'production Node and Rust panel reads share the live panel session contract',
-  { timeout: 180000 },
+  { timeout: 240000 },
   async (t) => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ql-panel-'));
     const secret = randomBytes(32).toString('hex');
@@ -674,6 +674,13 @@ test(
       nativeResponses,
       reference,
       setLang,
+    });
+    await require('./realtime-contract.cjs')(t, {
+      addresses,
+      token,
+      save,
+      sign,
+      request,
     });
     await t.test(
       'all migrated protected methods deny unauthenticated requests directly on the native listener',

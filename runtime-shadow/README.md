@@ -14,6 +14,12 @@ cargo build --release --locked --manifest-path runtime-shadow/Cargo.toml
 runtime-shadow/target/release/qinglong-runtime-shadow --http "$QL_DATA_DIR/db/database.sqlite" 0
 ```
 
+独立 HTTP 模式在 `QlBaseUrl` 下提供 `/api/ws`。差分套件使用项目的 `sockjs-client` 连接原版 Node 和 Rust，覆盖 WebSocket、XHR 轮询、XHR 流和 EventSource，原始文本帧测试使用 Node 内置 WebSocket。运行此套件需要提供全局 `WebSocket` 的 Node 版本，dev 使用 Node 24。不要在日志中记录含令牌的连接地址。
+
+连接按设备和签名令牌绑定。每轮只为当时已接入的会话读取一次 Keyv 快照，按令牌与设备复用结果。账户写入后唤醒检查，其他变动按秒检查。读取失败关闭本轮连接。没有连接时停止轮询。HTTP 接收中断保留 5 秒重连窗口，SockJS 空闲 25 秒后，HTTP 发送文本心跳，WebSocket 发送 Ping。后者等待 Pong 超过 10 秒会断开。
+
+小机器实验暂限 256 个会话，每个会话最多排队 16 条、合计 128 KiB，消息上限也为 128 KiB。超出队列预算会关闭该会话。客户端消息只回显给自己。服务端广播已做模块测试，尚未接入脚本、订阅、依赖安装和系统变更事件。旧式 iframe、JSONP、跨代理重连及实际日志流仍需验收。这些实验限制和缺口会影响切换，SockJS 也不计入 Express 路由数。
+
 混合模式使用私有 Unix socket。启动 Rust 后，在 Node 实验实例上显式设置 `NODE_ENV=production`，并将输出的路径设为 `QL_EXPERIMENTAL_RUST_HTTP_SOCKET`。重启 Rust 会生成新的私有目录，需要同步 Node 的 socket 配置。
 
 ```sh
