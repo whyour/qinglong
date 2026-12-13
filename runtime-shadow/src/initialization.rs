@@ -236,7 +236,9 @@ pub(super) async fn gate(
     // Each limited file operation has a separate minute window shared by its aliases.
     let download = matches!(
         request.uri().path(),
-        "/api/scripts/download"
+        "/api/logs/download"
+            | "/open/logs/download"
+            | "/api/scripts/download"
             | "/open/scripts/download"
             | "/api/scripts/rename"
             | "/open/scripts/rename"

@@ -63,7 +63,16 @@ fn disposition(name: &str) -> Result<HeaderValue, Response> {
 pub(super) async fn serve(
     Extension(scripts): Extension<Scripts>,
     Extension(en): Extension<bool>,
+    req: Request,
+) -> Result<Response, Response> {
+    send(scripts.root, scripts.readers, en, req, false).await
+}
+pub(super) async fn send(
+    root: std::path::PathBuf,
+    readers: std::sync::Arc<tokio::sync::Semaphore>,
+    en: bool,
     mut req: Request,
+    logs: bool,
 ) -> Result<Response, Response> {
     let input = req.extensions_mut().remove::<Input>().ok_or_else(failure)?;
     let filename = required(&input.0, "body", "filename")?.to_owned();
@@ -75,13 +84,16 @@ pub(super) async fn serve(
         .ok_or_else(|| forbidden(en))?;
     let attachment = disposition(name)?;
     let mime = media(name);
-    let permit = scripts
-        .readers
+    let permit = readers
         .try_acquire_owned()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
     let file = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        open_file(&scripts.root, &parent, &filename)
+        if logs {
+            super::logs::file(&root, &parent, &filename)
+        } else {
+            open_file(&root, &parent, &filename)
+        }
     })
     .await
     .map_err(|_| failure())?

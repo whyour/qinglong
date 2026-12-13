@@ -72,11 +72,19 @@ pub(super) async fn authorize(db: &Database, request: &mut Request) -> Access {
                 }
                 path if super::data::namespace(path).is_some() => {
                     let key = super::data::namespace(path).unwrap();
-                    has(key)
-                        || (matches!(
-                            *request.method(),
-                            axum::http::Method::GET | axum::http::Method::HEAD
-                        ) && has(&format!("{key}:read")))
+                    if key == "system" {
+                        has(key) && app["name"] == "system"
+                    } else if key == "logs" {
+                        has(key)
+                            || (has("logs:read")
+                                && super::scripts::read_only(request.method(), path))
+                    } else {
+                        has(key)
+                            || (matches!(
+                                *request.method(),
+                                axum::http::Method::GET | axum::http::Method::HEAD
+                            ) && has(&format!("{key}:read")))
+                    }
                 }
                 "/open/crons/views" => has("crons") || has("crons:read"),
                 "/open/system/notify" => {

@@ -3,6 +3,8 @@
 mod config;
 #[path = "environment.rs"]
 mod envs;
+#[path = "retention.rs"]
+mod retention;
 
 use super::{
     Database, PanelJson,
@@ -29,6 +31,8 @@ pub(crate) fn namespace(path: &str) -> Option<&'static str> {
         .or_else(|| path.strip_prefix("/open/"))?;
     match sub.split('/').next()? {
         "envs" => Some("envs"),
+        "logs" => Some("logs"),
+        "system" if sub.starts_with("system/storage-retention/") => Some("system"),
         "configs" => Some("configs"),
         _ => None,
     }
@@ -53,7 +57,7 @@ pub(super) enum Writer {
 // Neither the request's initial snapshot nor a permit obtained before a long
 // upload/lock wait is sufficient to publish a change after revocation.
 impl Writer {
-    fn active(&self, db: &Path) -> rusqlite::Result<bool> {
+    pub(in crate::panel) fn active(&self, db: &Path) -> rusqlite::Result<bool> {
         use rusqlite::OptionalExtension;
         let cache = crate::open(&db.with_file_name("keyv.sqlite"))?;
         let key = match self {
@@ -80,9 +84,10 @@ impl Writer {
                     && super::live(value, &session.token, session.device, now)
             }
             Self::App { token, scope } => value.as_array().into_iter().flatten().any(|app| {
-                app["scopes"]
-                    .as_array()
-                    .is_some_and(|s| s.iter().any(|v| v == *scope))
+                (*scope != "system" || app["name"] == "system")
+                    && app["scopes"]
+                        .as_array()
+                        .is_some_and(|s| s.iter().any(|v| v == *scope))
                     && app["tokens"].as_array().is_some_and(|tokens| {
                         tokens.iter().any(|t| {
                             t["value"] == token.as_str()
@@ -148,5 +153,5 @@ pub(super) fn routes(db: &Database) -> Router<Database> {
             router = router.route(&format!("{envs}/{path}"), put(envs::write));
         }
     }
-    router
+    router.merge(retention::routes())
 }

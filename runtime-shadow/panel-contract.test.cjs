@@ -53,7 +53,14 @@ test(
   async (t) => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ql-panel-'));
     const secret = randomBytes(32).toString('hex');
+    const probePort = http.createServer().listen(0, '127.0.0.1');
+    await once(probePort, 'listening');
+    const grpcPort = probePort.address().port;
+    await new Promise((resolve) => probePort.close(resolve));
     Object.assign(process.env, {
+      GRPC_PORT: String(grpcPort),
+      BIND_HOST: '127.0.0.1',
+      BIND_HOST_GRPC: '127.0.0.1',
       QL_DIR: dir,
       QL_DATA_DIR: dir,
       JWT_SECRET: secret,
@@ -277,6 +284,19 @@ test(
       setLang,
     });
     await require('./data-contract.cjs')(t, {
+      addresses,
+      request,
+      token,
+      auth,
+      save,
+      dir,
+      nativeResponses,
+      reference,
+      setLang,
+      referenceRoot,
+      sequelize,
+    });
+    await require('./storage-contract.cjs')(t, {
       addresses,
       request,
       token,
@@ -811,6 +831,64 @@ test(
           (await request(addresses.native, who, 'GET', auth)).status,
           401,
         );
+      },
+    );
+
+    await t.test(
+      'Storage and logs operate with both Node HTTP listeners closed and report scheduler loss',
+      async () => {
+        await save({ token });
+        const port = addresses.native;
+        const name = 'native-only.log';
+        const file = path.join(dir, 'log', name);
+        await fs.writeFile(file, '本地日志\n');
+        const detail = await request(
+          port,
+          '/api/logs/detail?follow=true&file=' + name,
+          'GET',
+          auth,
+        );
+        assert.equal(detail.status, 200);
+        assert.equal(JSON.parse(detail.body).data, '本地日志\n');
+        const send = (url, method, body) =>
+          request(
+            port,
+            url,
+            method,
+            { ...auth, 'content-type': 'application/json' },
+            JSON.stringify(body),
+          );
+        const deleted = await send('/api/logs', 'DELETE', { filename: name });
+        assert.equal(JSON.parse(deleted.body).code, 200);
+        await assert.rejects(fs.stat(file), { code: 'ENOENT' });
+        const root = path.join(dir, 'dep_cache', 'node');
+        await fs.mkdir(root, { recursive: true });
+        await fs.writeFile(path.join(root, 'package'), 'standalone');
+        const zero = {
+          runningInstanceRetentionDays: 0,
+          cronStatRetentionDays: 0,
+          dependenceCacheTypes: ['node'],
+          compactDatabase: true,
+        };
+        const url = '/api/system/storage-retention/';
+        const preview = await send(url + 'preview', 'POST', zero);
+        assert.equal(JSON.parse(preview.body).data.dependenceCacheBytes, 10);
+        const result = await send(url + 'cleanup', 'POST', {
+          ...zero,
+          confirmation: 'CLEAN',
+        });
+        assert.equal(result.status, 200);
+        const data = JSON.parse(result.body).data;
+        assert.equal(data.compactedDatabase, false);
+        assert.equal(data.deleted.dependenceCacheBytes, 10);
+        await assert.rejects(fs.stat(root), { code: 'ENOENT' });
+        const health = await request(port, '/api/health', 'GET');
+        assert.equal(health.status, 503);
+        assert.deepEqual(JSON.parse(health.body).data.services, {
+          http: true,
+          grpc: false,
+        });
+        await save({ tokens: {} });
       },
     );
 

@@ -6,6 +6,8 @@ mod directory;
 mod download;
 #[path = "script_edit.rs"]
 mod edit;
+#[path = "logs.rs"]
+mod logs;
 #[derive(Clone)]
 pub(crate) struct HistoryError;
 #[path = "script_runner.rs"]
@@ -107,7 +109,7 @@ pub(super) fn routes(db: &Database) -> Router<Database> {
             .route(&format!("{base}/stop"), put(runner::stop))
             .route(&format!("{base}/{{file}}"), get(retired));
     }
-    router.layer(Extension(state))
+    router.layer(Extension(state)).merge(logs::routes(db))
 }
 
 async fn retired(Extension(en): Extension<bool>) -> Response {

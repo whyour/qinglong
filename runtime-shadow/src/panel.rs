@@ -7,6 +7,8 @@ mod files;
 use account::applications;
 pub(crate) use account::applications::system_command;
 pub(crate) use account::avatar;
+#[path = "health.rs"]
+mod health;
 #[path = "initialization.rs"]
 pub(crate) mod initialization;
 #[path = "open_read.rs"]
@@ -79,6 +81,7 @@ pub(super) fn router(db: Database, native: bool) -> Result<Router, Box<dyn Error
             .delete(applications::edit);
         routes = routes
             .merge(scripts::routes(&db))
+            .merge(health::routes(&db))
             .merge(data::routes(&db))
             .route("/api/auth/token", token.clone())
             .route("/open/auth/token", token.clone())
@@ -297,7 +300,8 @@ async fn authenticate(
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let public = initialization::is_credential_request(&request);
+    let public =
+        initialization::is_credential_request(&request) || request.uri().path() == "/api/health";
     if public {
         // Public credential endpoints skip express-jwt. An explicitly supplied
         // Bearer token still goes through the live-session check.

@@ -7,6 +7,26 @@ use axum::{http::StatusCode, response::IntoResponse};
 use serde_json::{Value, json};
 use std::{cmp::Ordering, fs, io, os::unix::fs::MetadataExt, path::Path, time::UNIX_EPOCH};
 
+#[derive(Clone, Copy)]
+pub(super) enum Browser {
+    Scripts,
+    Logs,
+}
+impl Browser {
+    fn blocked(self) -> &'static [&'static str] {
+        match self {
+            Self::Scripts => &BLOCKED,
+            Self::Logs => &[".tmp"],
+        }
+    }
+    fn order(self, folder: bool, cmp: Ordering) -> Ordering {
+        if matches!(self, Self::Logs) && !folder {
+            cmp.reverse()
+        } else {
+            cmp
+        }
+    }
+}
 const PAGE: usize = 50;
 const SCAN: usize = 512;
 
@@ -18,12 +38,14 @@ fn denied() -> Failure {
         .into_response()
 }
 
-fn directory(root: &Path, parent: &str) -> Result<Option<Directory>, Failure> {
+fn directory(browser: Browser, root: &Path, parent: &str) -> Result<Option<Directory>, Failure> {
     let path = relative(parent).ok_or_else(denied)?;
     if (!parent.is_empty() && path.as_os_str().is_empty())
-        || path
-            .iter()
-            .any(|part| BLOCKED.contains(&part.to_string_lossy().to_lowercase().as_str()))
+        || path.iter().any(|part| {
+            browser
+                .blocked()
+                .contains(&part.to_string_lossy().to_lowercase().as_str())
+        })
     {
         return Err(denied());
     }
@@ -67,6 +89,9 @@ fn version(directory: Option<&Directory>) -> Result<Option<String>, Failure> {
 }
 
 pub(super) fn check(root: &Path, values: &Value) -> Reply {
+    check_for(Browser::Scripts, root, values)
+}
+pub(super) fn check_for(browser: Browser, root: &Path, values: &Value) -> Reply {
     let error = |what: &str| invalid("body", "", format!("\"value\" {what}"));
     let list = values.as_array().ok_or_else(|| error("must be an array"))?;
     if list.is_empty() {
@@ -95,7 +120,7 @@ pub(super) fn check(root: &Path, values: &Value) -> Reply {
         {
             return Err(bad());
         }
-        match directory(root, path) {
+        match directory(browser, root, path) {
             Ok(d) => current &= version(d.as_ref())?.as_deref() == expected.as_str(),
             Err(e) if e.status() == StatusCode::FORBIDDEN => current = false,
             Err(e) => return Err(e),
@@ -135,7 +160,12 @@ impl Entry {
     }
 }
 
-fn entries(dir: &Directory, folders: bool, legacy: bool) -> Result<Vec<Entry>, Failure> {
+fn entries(
+    browser: Browser,
+    dir: &Directory,
+    folders: bool,
+    legacy: bool,
+) -> Result<Vec<Entry>, Failure> {
     let mut items = vec![];
     for result in fs::read_dir(dir.path()).map_err(|_| failure())? {
         let entry = result.map_err(|_| failure())?;
@@ -143,9 +173,9 @@ fn entries(dir: &Directory, folders: bool, legacy: bool) -> Result<Vec<Entry>, F
             continue;
         };
         if if legacy {
-            BLOCKED.contains(&name.as_str())
+            browser.blocked().contains(&name.as_str())
         } else {
-            BLOCKED.contains(&name.to_lowercase().as_str())
+            browser.blocked().contains(&name.to_lowercase().as_str())
         } {
             continue;
         }
@@ -161,6 +191,7 @@ fn entries(dir: &Directory, folders: bool, legacy: bool) -> Result<Vec<Entry>, F
 }
 
 struct Page<'a> {
+    browser: Browser,
     root: &'a Path,
     folders: bool,
     search: String,
@@ -172,7 +203,7 @@ struct Page<'a> {
 
 impl Page<'_> {
     fn open(&mut self, parent: &str) -> Result<Option<Directory>, Failure> {
-        let dir = directory(self.root, parent)?;
+        let dir = directory(self.browser, self.root, parent)?;
         self.versions.push(json!([parent, version(dir.as_ref())?]));
         Ok(dir)
     }
@@ -181,16 +212,22 @@ impl Page<'_> {
         let Some(dir) = self.open(parent)? else {
             return Ok(());
         };
-        let mut items = entries(&dir, self.folders, false)?;
+        let mut items = entries(self.browser, &dir, self.folders, false)?;
         items.sort_by(|a, b| {
             b.folder
                 .cmp(&a.folder)
-                .then_with(|| compare(&a.name, &b.name))
+                .then_with(|| self.browser.order(a.folder, compare(&a.name, &b.name)))
         });
         let mut cursor = None;
         for entry in items {
             let key = entry.cursor();
-            if compare(&key, after) != Ordering::Greater {
+            if !after.is_empty()
+                && (if key.as_bytes()[0] == after.as_bytes()[0] {
+                    self.browser.order(entry.folder, compare(&key, after))
+                } else {
+                    compare(&key, after)
+                }) != Ordering::Greater
+            {
                 continue;
             }
             if self.data.len() == PAGE {
@@ -216,7 +253,7 @@ impl Page<'_> {
             Err(e) if depth != 0 && e.status() == StatusCode::FORBIDDEN => return Ok(()),
             Err(e) => return Err(e),
         };
-        let mut items = entries(&dir, self.folders, false)?;
+        let mut items = entries(self.browser, &dir, self.folders, false)?;
         items.sort_by(|a, b| compare(&a.name, &b.name));
         for entry in items {
             let cmp = resume.first().map(|part| compare(&entry.name, part));
@@ -249,6 +286,9 @@ impl Page<'_> {
 }
 
 pub(super) fn page(root: &Path, values: &Value, parent: &str) -> Reply {
+    page_for(Browser::Scripts, root, values, parent)
+}
+pub(super) fn page_for(browser: Browser, root: &Path, values: &Value, parent: &str) -> Reply {
     let after = param(values, "query", "after")?;
     let search = param(values, "query", "search")?.to_lowercase();
     let folders = match values.get("folders") {
@@ -269,6 +309,7 @@ pub(super) fn page(root: &Path, values: &Value, parent: &str) -> Reply {
         &["path", "after", "search", "folders", "t"],
     )?;
     let mut page = Page {
+        browser,
         root,
         search,
         folders,
@@ -293,6 +334,7 @@ pub(super) fn page(root: &Path, values: &Value, parent: &str) -> Reply {
 }
 
 fn tree(
+    browser: Browser,
     root: &Path,
     parent: &str,
     recurse: bool,
@@ -311,7 +353,7 @@ fn tree(
         Err(err) if err.kind() == io::ErrorKind::NotFound && !recurse => return Ok(vec![]),
         Err(_) => return Err(forbidden(en)),
     };
-    let mut items = entries(&dir, false, true)?;
+    let mut items = entries(browser, &dir, false, true)?;
     items.sort_by(|a, b| {
         if recurse {
             b.folder
@@ -341,7 +383,7 @@ fn tree(
         let key = entry.key(parent);
         if entry.folder {
             let children = if recurse {
-                tree(root, &key, true, en, depth + 1)?
+                tree(browser, root, &key, true, en, depth + 1)?
             } else {
                 vec![]
             };
@@ -350,10 +392,24 @@ fn tree(
             data.push(json!({"title":entry.name,"type":"file","key":key,"parent":parent,"size":meta.len(),"createTime":time}));
         }
     }
+    if matches!(browser, Browser::Logs) {
+        // readDirs uses birth time for files, unlike the paged browser.
+        // fs.readdir supplies filename order for equal timestamps.
+        let first_file = data.partition_point(|row| row["type"] == "directory");
+        data[first_file..].sort_by(|a, b| {
+            b["createTime"]
+                .as_u64()
+                .cmp(&a["createTime"].as_u64())
+                .then_with(|| a["title"].as_str().cmp(&b["title"].as_str()))
+        });
+    }
     Ok(data)
 }
 
 pub(super) fn legacy(root: &Path, parent: &str, en: bool) -> Reply {
-    let rows = tree(root, parent, parent.is_empty(), en, 0)?;
+    legacy_for(Browser::Scripts, root, parent, en)
+}
+pub(super) fn legacy_for(browser: Browser, root: &Path, parent: &str, en: bool) -> Reply {
+    let rows = tree(browser, root, parent, parent.is_empty(), en, 0)?;
     Ok(PanelJson(json!({"code":200,"data":rows})))
 }

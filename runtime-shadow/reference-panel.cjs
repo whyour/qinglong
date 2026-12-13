@@ -9,16 +9,41 @@ async function serve() {
   fromBase('typedi').Container.set('logger', console);
   const app = fromBase('express')();
   fromBase('./back/loaders/express').default({ app });
-  const server = app.listen(0, '127.0.0.1');
-  await once(server, 'listening');
+  const { HttpServerService } = fromBase('./back/services/http');
+  const server = await fromBase('typedi')
+    .Container.get(HttpServerService)
+    .initialize(app, 0);
+  let grpc;
   await fromBase('./back/loaders/sock').default({ server });
-  process.on('message', (message) => {
+  process.on('message', async (message) => {
+    if (message.scheduler) {
+      if (message.scheduler === 'stop') {
+        grpc?.getServer().forceShutdown();
+        grpc = undefined;
+      } else {
+        const { GrpcServerService } = fromBase('./back/services/grpc');
+        grpc = new GrpcServerService();
+        await grpc.initialize();
+        const { readiness } = fromBase('./back/schedule/client').default;
+        // As in the upgrade probe, this isolated scheduler has no plans to restore.
+        readiness.configure(async () => {});
+        for (let attempt = 0; !(await readiness.recover()); attempt++) {
+          if (attempt === 9) {
+            process.send({ scheduler: message.scheduler, failed: true });
+            return;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 300));
+        }
+      }
+      process.send({ scheduler: message.scheduler });
+    }
     if (message.lang === 'zh' || message.lang === 'en') {
       fromBase('./back/shared/i18n').setLang(message.lang, false);
       process.send({ lang: message.lang });
     }
   });
   process.on('disconnect', async () => {
+    grpc?.getServer().forceShutdown();
     await new Promise((resolve) => server.close(resolve));
     await fromBase('./back/shared/store').keyvStore.disconnect();
     await fromBase('./back/data').sequelize.close();
@@ -72,10 +97,17 @@ if (require.main === module) {
     const { port } = await receive((m) => m.port);
     return {
       port,
+      async scheduler(mode) {
+        const ack = receive((m) => m.scheduler === mode);
+        child.send({ scheduler: mode });
+        if ((await ack).failed)
+          throw Error('Reference scheduler did not recover');
+      },
       async language(lang) {
         const ack = receive((m) => m.lang === lang);
         child.send({ lang });
-        await ack;
+        if ((await ack).failed)
+          throw Error('Reference scheduler did not recover');
       },
       async stop() {
         if (child.connected) child.disconnect();
