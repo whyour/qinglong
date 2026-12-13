@@ -156,6 +156,14 @@ async fn detail(State(db): State<Database>, Query(query): Query<DetailQuery>) ->
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
+    let result = run_panel().await;
+    if let Err(error) = &result {
+        panel::operations::system::release::rollback(&error.to_string())
+            .map_err(|e| e.to_string())?;
+    }
+    result
+}
+async fn run_panel() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if let [mode] = args.as_slice()
         && mode == "--cron-slots"
@@ -216,6 +224,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let _volume = if bootstrap::enabled() && http_port.is_some() {
         let guard =
             panel::operations::system::restore::acquire(&path).map_err(|e| e.to_string())?;
+        panel::operations::system::release::boot().map_err(|e| e.to_string())?;
         bootstrap::prepare(&path)?;
         Some(guard)
     } else {
@@ -234,7 +243,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let mut app = http::router(database)?;
         let (control, inbox) = panel::native::channel();
         if native {
-            app = app.layer(axum::Extension(control));
+            app = app.layer(axum::Extension(control.clone()));
         }
         let bind: std::net::IpAddr = if bootstrap::enabled() {
             env::var("BIND_HOST")
@@ -254,9 +263,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
         if native {
             let selection = env::var("QL_RUST_CRON_IDS")?;
             let scheduler = panel::native::run(&path, &selection, Some(inbox));
-            tokio::try_join!(async { server.await.map_err(|e| e.to_string()) }, async {
-                scheduler.await.map_err(|e| e.to_string())
-            })?;
+            tokio::try_join!(
+                async { server.await.map_err(|e| e.to_string()) },
+                async { scheduler.await.map_err(|e| e.to_string()) },
+                async {
+                    panel::operations::system::release::confirm(control)
+                        .await
+                        .map_err(|e| e.to_string())
+                }
+            )?;
             panel::operations::system::restore::restart()?;
         } else {
             server.await?;

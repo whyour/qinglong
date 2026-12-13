@@ -347,6 +347,38 @@ test(
       'standalone to develop concurrency and legacy reload aliases',
       async (st) => require('./admin-contract.cjs')(st, mark),
     );
+    // A normal HTTP response only verifies admission. Require separate PID 1
+    // evidence for activation, rollback, interrupted preparation and restart.
+    if (process.env.QL_RELEASE_REPORT) {
+      await t.test(
+        'native activation evidence for this binary and memory limit',
+        () => {
+          const report = read(process.env.QL_RELEASE_REPORT);
+          const digest = require('node:crypto')
+            .createHash('sha256')
+            .update(fs.readFileSync(process.env.QL_SHADOW_BIN))
+            .digest('hex');
+          assert.equal(
+            report.bytes,
+            Number(process.env.QL_TEST_MEMORY) * 1048576,
+          );
+          assert.equal(report.original, digest);
+          assert.match(report.candidate, /^[a-f0-9]{64}$/);
+          assert.notEqual(report.candidate, digest);
+          assert.ok(report.settled >= 10);
+          for (const field of ['rollback', 'interrupted', 'reopened'])
+            assert.equal(report[field], true);
+          assert.deepEqual(report.routes, {
+            'PUT /api/system/reload': report.candidate,
+            'PUT /api/update/system': report.original,
+          });
+          for (const route of Object.keys(report.routes)) {
+            assert.equal(seen.get(route), 'partial');
+            seen.set(route, 'release');
+          }
+        },
+      );
+    }
     assert.equal(seen.size, 96);
     const totals = {};
     for (const r of missing) {
@@ -359,7 +391,10 @@ test(
     console.log('standalone outcomes', totals);
     if (process.env.QL_REQUIRE_STANDALONE === '1') {
       const pending = missing.filter(
-        (r) => !['matched', 'specialist', 'retired'].includes(r.standalone),
+        (r) =>
+          !['matched', 'specialist', 'release', 'retired'].includes(
+            r.standalone,
+          ),
       );
       assert.deepEqual(pending.map(key), [], 'standalone compatibility gaps');
     }

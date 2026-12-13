@@ -149,6 +149,14 @@ jobs.startJob({root,tmp,env:process.env},process.argv[1]).then(
  state=>process.stdout.write(JSON.stringify(state)),()=>{process.exitCode=1;});"#;
 
 async fn start(admin: &Admin, action: &str) -> Option<Value> {
+    if action == "apply" {
+        // Finish admission even if the HTTP client disconnects.
+        return tokio::spawn(release::apply(admin.clone())).await.ok()?.ok();
+    }
+    if action != "download" || release::busy() || restore::restarting() {
+        return None;
+    }
+
     let result = tokio::time::timeout(
         Duration::from_secs(30),
         Command::new("node")

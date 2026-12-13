@@ -45,10 +45,13 @@ for suite in views events plans control; do
     "runtime-shadow/$suite-contract.test.cjs" > "$prefix.log" 2>&1
 done
 # 使用下文系统管理小节的容器、回环 TLS 和环境设置
+# 先在同一规格下运行原生升级专项，将生成的 JSON 挂载到容器
+export QL_RELEASE_REPORT="/work/release$QL_TEST_MEMORY.json"
+export QL_REQUIRE_STANDALONE=1
 QL_OFFLINE_SYSTEM_TEST=1 node -r ts-node/register/transpile-only runtime-shadow/standalone-contract.test.cjs
 ```
 
-检查脚本通过仅表示观测符合当前清单。设置 `QL_REQUIRE_STANDALONE=1` 后，脚本先写报告，有任何局部覆盖、只有 Rust 证据或未实现的接口就失败。默认 `migration-gate.cjs --require-native` 的严格判定保持独立。分类和边界见[替换清单](NODE-PANEL-COVERAGE.md)。
+检查脚本通过仅表示观测符合当前清单。设置 `QL_REQUIRE_STANDALONE=1` 后，脚本先写报告，有任何局部覆盖、缺少专项证据或未实现的接口就失败。默认 `migration-gate.cjs --require-native` 的严格判定保持独立。分类和边界见[替换清单](NODE-PANEL-COVERAGE.md)。
 
 ### 系统管理
 
@@ -67,7 +70,40 @@ node -r ts-node/register/transpile-only runtime-shadow/system-restart.test.cjs
 - 手动命令按参数调用 `task`，不解释 Shell 管道或重定向。响应直接流式发送，保留 PID、日志路径及落盘内容。只停止当前面板持有的进程组。账户重置通过两库事务保存，凭据和双因素变更撤销会话。测试使用一次性凭据及受控任务。
 - 默认归档数据库和上传目录，脚本附带已存在的历史。借助 Python 3 读写 gzip tar。导入请求上限 1 GiB，解包限制 2 GiB 和 5 万项，拒绝链接、特殊文件和越界路径。解包后先放入 `$QL_DIR/.tmp/data`，不会直接覆盖运行中的数据库。
 - 普通重启排空 HTTP 和调度后重新执行面板二进制。`type=data` 先复制到同卷暂存目录，检查两份 SQLite、表结构及账户一致性。下次启动在打开数据库之前根据 `.rust-restore-pending/next` 继续未完成的目录切换。仅替换导入包含的目录，旧目录保存在同卷 `.rust-previous-*/previous`。请预留暂存及备份空间，核验后自行处理含敏感信息的旧副本。此流程有意保留未选择的数据。仍需验证真实断电、大归档、任务在途和跨版本数据。
-- 版本检查通过 HTTPS 读取约定格式的版本文件。更新与 `type=system` 复用现有 Node 维护 CLI 的锁和校验，按需启动短时进程。已核对异步任务启动、离线失败、活动任务复用、互斥、缺包拒绝和状态日志。线上下载、成功应用发布包及升级后进程交接没有验收，不能用于生产升级。独立入口的 `PUT /api/update/{reload,data,system}` 按路径指定目标，忽略请求体中的目标。旧维护工具仍按 PM2 或 Node 方式控制面板，系统升级还需验证 Rust 进程重启、健康身份、调度权交接与失败回滚。
+- 版本检查通过 HTTPS 读取约定格式的版本文件。下载仍按需启动 Node 维护工具。普通重启和数据恢复由 Rust 负责。独立入口的 `PUT /api/update/{reload,data,system}` 按路径指定目标，忽略请求体中的目标。
+
+### 原生版本切换
+
+`PUT /api/system/reload` 的 `type=system` 和 `PUT /api/update/system` 使用同一条升级路径。只在独立实验面板启用。旧面板的 CLI 下载、校验及手工升级路径没有改变。
+
+1. 运行中的 Rust 通过短时 Node 子进程调用已安装 CLI 的升级锁与 `selectedUpgrade`。在原构建清单之外，要求清单的 `files` 包含 `build/qinglong-runtime-shadow` 的 SHA-256。发布二进制编译时设置 `QL_RUST_SOURCE_COMMIT` 与清单 `sourceCommit` 一致。支持在面板进程上设置 `QL_RUST_RELEASE_SHA256` 以限定候选摘要。清单校验本身不提供发布者身份认证，只可使用可信包。
+2. 安装根目录须与数据卷分开。复制已选源码、静态文件和运行依赖到原安装目录的 `.rust-releases/<任务 UUID>`，重新校验静态文件，复用原数据卷。依赖未变化时链接到原有依赖目录。旧版只带 Node 的包、缺件或校验失败的包不能触发进程切换。
+3. 复核会话后，排空 HTTP 和原生调度，原 PID 通过 `exec` 切换版本。候选在打开业务数据库之前校验版本、内嵌提交和正在运行的文件摘要。监听器绑定并通过原生调度健康探针后才原子替换 `.rust-releases/active.json`。启动失败时回到此前确认的版本。冷启动仍用原入口，按指针进入已确认目录。准备阶段的中断在下次启动时标为失败。
+4. 本路径保留旧目录和原有暂存包。不可直接清除可能被链接复用的依赖。激活指针位于可写安装目录，重新创建容器或换镜像时须另行处理这个目录。切换不回滚数据库结构。尚未验证正式发布链路、跨架构和破坏性 schema 迁移、整机掉电及候选在确认后崩溃时的自动降级。
+
+在上述 dev 专用目录中准备 `base` 和 `base/docker/build-manifest.cjs`。以下命令仅用于生成离线测试包。两份二进制使用相同源码，内嵌不同的 40 位测试标识。测试包包含真实可执行文件、测试首页和占位的 Node 后端文件。脚本由宿主执行，所有面板和故障注入均在一次性断网容器内。
+
+```sh
+export QL_DEV_FIXTURE="$PWD"
+export CARGO_TARGET_DIR="$PWD/target"
+for id in a b; do
+  QL_RUST_SOURCE_COMMIT="$(printf '%040d' 0 | tr 0 "$id")" \
+    cargo build --release --locked --offline --manifest-path runtime-shadow/Cargo.toml
+  cp target/release/qinglong-runtime-shadow "target/release/native-$id"
+done
+for mem in 512 1024; do
+  bash runtime-shadow/standalone-release.sh "$mem"
+done
+```
+
+严格差分中的 `QL_SHADOW_BIN` 指向 `native-a`。专项逐次检查健康身份、PID 1 可执行文件、原会话和面板配置、回退、准备阶段强杀后的恢复、正常重启、每 3 秒的槽位和退出计数。仅在全部断言通过后写入 `release512.json` 或 `release1024.json`。独立门禁复核内存档位、两份摘要与入口对应关系并要求中断、回退、重开均有证据。
+
+### 同批任务资源对照
+
+在独立回退实验的 dev 目录内，使用 `build/release/qinglong-runtime-shadow` 和编译的 develop 后端。所有回归容器退出后逐次执行 `bash runtime-shadow/standalone-benchmark.sh 512 develop` 与 `bash runtime-shadow/standalone-benchmark.sh 512 native`，也可将 512 换为 1024。结果写入当前 dev 目录，测试结束应清理整个临时目录。
+
+- `benchmark/tasks.json` 及三个解释器脚本沿用先前的 48 项负载。并发上限 4，所有任务同一秒到期。逐条核验计划时间、确定性触发 ID、成功状态、退出码和计数，校验 1,632 行输出的顺序及归一化摘要。
+- 容器启动时间含 Docker 启动及 HTTP 探测开销。空闲 PSS 汇总容器中除采样器外的进程，取六次中位数。批次 CPU 读取 cgroup 的 `usage_usec`，减去采样器自身消耗，包含脚本、解释器和监护进程。延迟以脚本输出 START 时间减去计划时间计算，包含队列等待。结果不能直接与不同主机上的最小计时器或其他语言的原型比较。
 
 ### 仪表盘与旧版入口验证
 

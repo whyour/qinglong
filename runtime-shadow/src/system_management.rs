@@ -11,6 +11,8 @@ use tokio::{process::Command, task::JoinHandle};
 mod archive;
 #[path = "system_commands.rs"]
 mod commands;
+#[path = "release.rs"]
+pub(crate) mod release;
 #[path = "system_restore.rs"]
 pub(crate) mod restore;
 #[path = "system_settings.rs"]

@@ -145,7 +145,7 @@ fn stage(admin: &Admin) -> Result<tempfile::TempDir> {
 }
 pub(super) async fn request(admin: &Admin, data: bool) -> Result<Response> {
     let _lock = archive::IMPORT.lock().await;
-    if RESTART.load(Ordering::SeqCst) {
+    if restarting() || release::busy() {
         return Ok(fail(admin.en, "正在重启", "Restart in progress"));
     }
     if data {
@@ -160,6 +160,13 @@ pub(super) async fn request(admin: &Admin, data: bool) -> Result<Response> {
         let _ = job.keep();
         sync(&admin.data)?;
     }
+    schedule();
+    Ok(reply(json!({"code":200})))
+}
+pub(super) fn restarting() -> bool {
+    RESTART.load(Ordering::SeqCst)
+}
+pub(super) fn schedule() {
     RESTART.store(true, Ordering::SeqCst);
     tokio::spawn(async {
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -167,7 +174,6 @@ pub(super) async fn request(admin: &Admin, data: bool) -> Result<Response> {
             libc::raise(libc::SIGTERM);
         }
     });
-    Ok(reply(json!({"code":200})))
 }
 
 pub(crate) fn restart() -> io::Result<()> {
@@ -175,7 +181,9 @@ pub(crate) fn restart() -> io::Result<()> {
     if !RESTART.load(Ordering::SeqCst) {
         return Ok(());
     }
+    release::switch().map_err(|e| io::Error::other(e.to_string()))?;
     let error = std::process::Command::new(std::env::current_exe()?)
+        .env_remove("QL_RUST_TRIAL")
         .args(std::env::args_os().skip(1))
         .exec();
     Err(error)
