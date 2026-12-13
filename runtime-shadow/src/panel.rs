@@ -1,5 +1,6 @@
 #[path = "account.rs"]
 mod account;
+pub(crate) use account::{matching_snapshot, operations};
 #[path = "panel_data.rs"]
 pub(crate) mod data;
 #[path = "script_files.rs"]
@@ -78,6 +79,9 @@ pub(super) fn router(db: Database, native: bool) -> Result<Router, Box<dyn Error
     if native {
         if env::var("QL_RUST_SCHEDULER").as_deref() == Ok("native") {
             routes = routes.merge(scheduler::native::routes());
+        }
+        if crate::bootstrap::enabled() {
+            routes = routes.merge(operations::routes());
         }
         let login = account::LoginState::create(&secret);
         let token = get(applications::issue).route_layer(middleware::from_fn_with_state(
@@ -308,8 +312,11 @@ async fn authenticate(
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let public =
-        initialization::is_credential_request(&request) || request.uri().path() == "/api/health";
+    let public = initialization::is_credential_request(&request)
+        || matches!(
+            request.uri().path(),
+            "/api/health" | "/api/system" | "/open/system"
+        );
     if public {
         // Public credential endpoints skip express-jwt. An explicitly supplied
         // Bearer token still goes through the live-session check.
@@ -403,7 +410,8 @@ async fn authenticate(
             | "/api/user/two-factor/deactivate"
             | "/api/user/two-factor/init"
             | "/api/user/two-factor/active"
-    ) || request.uri().path().ends_with("/reset-secret")
+    ) || operations::matches(request.uri().path())
+        || request.uri().path().ends_with("/reset-secret")
         || (matches!(
             request.uri().path(),
             "/api/user" | "/api/user/notification" | "/api/user/avatar"

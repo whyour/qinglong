@@ -173,7 +173,9 @@ test(
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: AbortSignal.timeout(12000),
       });
-      return { status: response.status, body: await response.json() };
+      const result = await response.json();
+      require('./observe-cron.cjs')(response, method, result);
+      return { status: response.status, body: result };
     };
     const health = () => request('/api/health', undefined, null, null, 'GET');
     const start = async (scope, options = {}) => {

@@ -8,6 +8,8 @@ pub(crate) mod avatar;
 mod login;
 #[path = "notifications.rs"]
 pub(super) mod notifications;
+#[path = "operations.rs"]
+pub(crate) mod operations;
 pub(super) use audit::{login_history, notification_history};
 pub(super) use login::{LoginState, login};
 // Only mounted on the independent HTTP listener. The hybrid process continues
@@ -172,6 +174,12 @@ fn sequelize_json(value: &mut Value) -> rusqlite::Result<()> {
         _ => {}
     }
     Ok(())
+}
+
+pub(crate) fn matching_snapshot(auth: &Value, envelope: &Value) -> rusqlite::Result<bool> {
+    let mut cached = envelope["value"].clone();
+    sequelize_json(&mut cached)?;
+    Ok(envelope["expires"].is_null() && &cached == auth)
 }
 
 fn open_writer(path: &Path) -> rusqlite::Result<Connection> {

@@ -107,6 +107,11 @@ ensure_ql_permissions
 log_with_style "INFO" "🚀  1. 检测配置文件..."
 load_ql_envs
 export_ql_envs
+# The standalone panel owns the HTTP socket and the native timer.
+if [[ ${QL_RUST_PANEL:-} == 1 ]]; then
+  export QL_RUST_STARTUP=1
+  [[ -n ${JWT_SECRET:-} ]] || { echo "Set JWT_SECRET for the standalone panel" >&2; exit 1; }
+fi
 # Opt-in only. The foreground Rust child owns the existing BusyBox spool.
 # Keep the logical boot identity across PM2 worker and scheduler restarts.
 if [[ ${QL_RUST_STARTUP:-} == 1 && ${QL_RUST_ROLLBACK:-} == 1 ]]; then
@@ -123,6 +128,7 @@ if [[ ${QL_RUST_STARTUP:-} == 1 || ( ${QL_RUST_ROLLBACK:-} == 1 && -d "$dir_conf
     [[ -d $QL_RUST_CROND_DIR ]] && command -v crond >/dev/null || { echo "Missing BusyBox crond or spool" >&2; exit 1; }
   fi
   if [[ ${QL_RUST_STARTUP:-} == 1 ]]; then
+    mkdir -p "$dir_config" || exit 1
     export QL_SCHEDULER=node
     mkdir -p "$dir_config/.rust-scheduler" || exit 1
   fi
@@ -137,6 +143,15 @@ if [[ ${QL_RUST_STARTUP:-} == 1 ]]; then
   export QL_SCHEDULER=node
 fi
 fix_config
+
+if [[ ${QL_RUST_PANEL:-} == 1 ]]; then
+  export QL_RUST_SCHEDULER=native QL_RUST_CRON_IDS=all
+  export QL_RUST_DURABLE=1 QL_RUST_CRON_HANDOFF=standalone
+  export QL_DATA_DIR="$dir_data" QlBaseUrl="$ql_base_url"
+  unset QL_RUST_PARENT_PID
+  exec "$QL_RUST_BIN" --http "$dir_db/database.sqlite" "$BACK_PORT"
+  exit 1
+fi
 
 # Try to initialize PM2, but don't fail if it doesn't work
 pm2 l &>/dev/null || log_with_style "WARN" "PM2 初始化可能失败，将在启动时尝试使用备用方案"

@@ -137,6 +137,16 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
     if path == "/api/ws" || path.starts_with("/api/ws/") {
         return StatusCode::NOT_FOUND.into_response();
     }
+    if retrieval && crate::bootstrap::enabled() {
+        let route = path
+            .strip_prefix(&state.prefix)
+            .filter(|s| s.starts_with('/'))
+            .unwrap_or(&path);
+        if !matches!(route.split('/').nth(1),Some(p) if p.eq_ignore_ascii_case("api") || p.eq_ignore_ascii_case("open"))
+        {
+            return crate::frontend::page(route, request.headers(), head).await;
+        }
+    }
     let lower = path.to_ascii_lowercase();
     let mut response = if path != lower
         && (lower.starts_with("/api/") || lower.starts_with("/open/"))
@@ -185,7 +195,12 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
         let crons = matches!(route, "/api/crons" | "/open/crons")
             || route.starts_with("/api/crons/")
             || route.starts_with("/open/crons/");
-        if (scripts || data || crons || route == "/api/health/" || route == "/open/health/")
+        if (scripts
+            || data
+            || crons
+            || panel::operations::matches(route)
+            || route == "/api/health/"
+            || route == "/open/health/")
             && route.ends_with('/')
         {
             route = &route[..route.len() - 1];
@@ -233,6 +248,7 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
             || (!retrieval && matches!(route, "/api/apps" | "/open/apps"))
             || route.ends_with("/reset-secret")
             || panel::initialization::is_credential_request(&request)
+            || super::panel::operations::matches(route)
             || (request.method() == Method::PUT
                 && matches!(
                     request.uri().path(),

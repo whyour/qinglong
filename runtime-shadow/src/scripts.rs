@@ -8,7 +8,7 @@ mod download;
 mod edit;
 #[path = "logs.rs"]
 mod logs;
-pub(in crate::panel) use logs::cron_logs;
+pub(in crate::panel) use logs::{cron_logs, subscription_log};
 #[derive(Clone)]
 pub(crate) struct HistoryError;
 #[path = "script_runner.rs"]

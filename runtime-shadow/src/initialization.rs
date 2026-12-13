@@ -15,7 +15,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-enum Trust {
+pub(super) enum Trust {
     Hops(usize),
     Networks(Vec<(IpAddr, u32)>),
 }
@@ -41,8 +41,7 @@ fn subnet(text: &str) -> Option<(IpAddr, u32)> {
 }
 
 impl Trust {
-    fn configured() -> Option<Self> {
-        let raw = std::env::var("QL_TRUST_PROXY").unwrap_or_default();
+    pub(super) fn parse(raw: &str) -> Option<Self> {
         let value = raw.trim();
         if value == "false" {
             return Some(Self::Hops(0));
@@ -71,7 +70,7 @@ impl Trust {
         Some(Self::Networks(ranges))
     }
 
-    fn permits(&self, value: &str, hop: usize) -> bool {
+    pub(super) fn permits(&self, value: &str, hop: usize) -> bool {
         match self {
             Self::Hops(n) => hop < *n,
             Self::Networks(nets) => {
@@ -134,14 +133,14 @@ impl Windows {
 #[derive(Clone)]
 pub(super) struct Gate {
     store: Database,
-    trust: Arc<Option<Trust>>,
+
     windows: Arc<Mutex<Windows>>,
 }
 impl Gate {
     pub(super) fn new(store: Database) -> Self {
         Self {
             store,
-            trust: Arc::new(Trust::configured()),
+
             windows: Default::default(),
         }
     }
@@ -206,7 +205,18 @@ pub(super) async fn gate(
             Err(s) => return s.into_response(),
         }
     }
-    let Some(trust) = state.trust.as_ref() else {
+    let mut setting = std::env::var("QL_TRUST_PROXY").unwrap_or_default();
+    if setting.trim().is_empty() && crate::bootstrap::enabled() {
+        let db = Database {
+            path: state.store.path.with_file_name("database.sqlite"),
+            slots: state.store.slots.clone(),
+        };
+        let Ok(PanelJson(value))=db.read(|conn|{
+            conn.query_row("SELECT json_extract(info,'$.trustProxy') FROM Auths WHERE type='systemConfig' LIMIT 1",[],|r| Ok(json!(r.get::<_,Option<String>>(0)?)))
+        }).await else{return StatusCode::SERVICE_UNAVAILABLE.into_response()};
+        setting = value.as_str().unwrap_or_default().to_string();
+    }
+    let Some(trust) = Trust::parse(&setting) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let Some(ConnectInfo(peer)) = request.extensions().get::<ConnectInfo<SocketAddr>>() else {

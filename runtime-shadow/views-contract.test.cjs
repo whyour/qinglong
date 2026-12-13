@@ -207,7 +207,10 @@ test(
         },
       );
       const raw = await response.text();
-      return { status: response.status, body: raw ? JSON.parse(raw) : null };
+      const result = raw ? JSON.parse(raw) : null;
+      if (url === address)
+        require('./observe-cron.cjs')(response, method, result);
+      return { status: response.status, body: result };
     };
     const rust = async (method, route, body, auth = token, status = 200) => {
       const result = await call(address, method, route, body, auth);

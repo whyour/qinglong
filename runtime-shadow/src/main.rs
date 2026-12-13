@@ -1,4 +1,6 @@
+mod bootstrap;
 mod credentials;
+mod frontend;
 mod http;
 mod panel;
 mod password;
@@ -211,6 +213,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     };
     let path = PathBuf::from(path);
+    if bootstrap::enabled() && http_port.is_some() {
+        bootstrap::prepare(&path)?;
+    }
     let connection = open(&path)?;
     connection.prepare(&format!("SELECT {VIEW_COLUMNS} FROM CrontabViews LIMIT 0"))?;
     connection.prepare(&format!("SELECT {TASK_COLUMNS} FROM Crontabs LIMIT 0"))?;
@@ -226,7 +231,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
         if native {
             app = app.layer(axum::Extension(control));
         }
-        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+        let bind: std::net::IpAddr = if bootstrap::enabled() {
+            env::var("BIND_HOST")
+                .unwrap_or_else(|_| "0.0.0.0".into())
+                .parse()?
+        } else {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        };
+        let listener = tokio::net::TcpListener::bind((bind, port)).await?;
         let shutdown = shutdown_signal()?;
         println!("{}", listener.local_addr()?);
         let server = axum::serve(

@@ -6,9 +6,52 @@
 cargo build --release --locked --manifest-path runtime-shadow/Cargo.toml
 ```
 
+## 独立面板入口（实验开关）
+
+仅在隔离的 Linux 单实例副本启用。准备本分支的容器入口、上述 release 二进制、`$QL_DIR/static/dist`、`version.yaml` 和原任务运行环境。默认镜像没有安装该二进制。先停止旧服务及其他定时源，保存数据、配置、密钥和系统计划的一致备份。通过容器环境传入以下设置。
+
+- `QL_RUST_PANEL=1` 和 `QL_RUST_BIN` 的绝对路径。入口在 PM2 初始化前用 `exec` 启动 Rust，由同一进程监听 HTTP 和运行全库持久调度。无 Node HTTP、gRPC 及 PM2 常驻进程。默认入口维持原状。
+- `JWT_SECRET` 必须与原面板一致。复用 `QL_DIR`、`QL_DATA_DIR`、`BACK_PORT`、`QlBaseUrl` 和原时区。独立模式默认监听所有 IPv4 地址，实验设置 `BIND_HOST=127.0.0.1` 并使用隔离网络。在容器外设置重启策略，Rust 退出后由容器管理器重启。
+- 新空卷用 `panel_schema.sql` 创建 develop 的表及迁移记录。旧卷只接受已迁移的结构及回滚日志模式。账户恢复副本与 Keyv 快照不一致、缺失或附带过期时间时中止，避免覆盖撤销记录。不支持从任意旧版本直接升级。
+- 沿用下文的系统计划接管与显式回退流程。回退先停止 Rust，删除环境中的 `QL_RUST_PANEL` 和 `QL_RUST_STARTUP`，保留原密钥、数据卷和二进制，使用本分支入口和编译后端设置 `QL_RUST_ROLLBACK=1`。确认交接完成后移除回退开关再正常重启。禁止手动删除所有权标记或并行启动第二个写入者。
+- Python 任务监护、异常退出的 Node 报告器及任务自身依赖仍存在。已验证的案例不覆盖完整 UI 浏览器操作、多副本、物理掉电、全部更新与任务副作用。未实现的管理写入明确拒绝，禁止将该模式作为生产默认入口。
+
+### 独立入口回归与验收
+
+在 env-access dev 的独立 `/tmp/ql-rustpanel.*` 目录使用无网络、无额外 swap、单核的测试容器。准备 `build/release`、`docker/docker-entrypoint.sh`、`runtime-shadow` 和含 UI 的 dev 镜像。另准备 develop 入口 `develop.sh`、编译的 develop 后端 `old-panel`、实验分支后端 `compiled` 与 `extra/node_modules`。以下两个脚本各自创建一次性数据卷，退出后清理容器。记录结果后清理测试目录。
+
+```sh
+export QL_DEV_FIXTURE="$PWD"
+for mem in 512 1024; do
+  bash runtime-shadow/standalone-panel.sh "$mem"
+  bash runtime-shadow/standalone-upgrade.sh "$mem"
+done
+```
+
+前者拦截 PATH 中的 node 和 pm2，检查 PID 1、前端前缀、缓存、gzip、鉴权、健康、强杀后补跑、退出结算及快照冲突拒绝启动。后者在同一卷上经过 develop、Rust、显式回退和正常 Node 重启，核对会话、配置、任务、撤销、交接表清理和 SQLite 完整性。
+
+在上述规格的测试容器内，沿用下文差分套件的 develop 参考目录、测试依赖、模拟通知及 TLS 环境。每档在单独目录保存观测文件。`QL_TEST_MEMORY` 的值与容器上限一致，单位 MiB。先生成默认清单，再逐套运行实际原生调度测试。最后合并证据并按方法和路径检查余下 96 条。测试中的 Node 是参考服务和测试驱动。独立启动另由上述脚本验证。
+
+```sh
+set -eu
+export QL_TEST_MEMORY=512
+out=$(mktemp -d)
+export QL_DEFAULT_REPORT="$out/default.json"
+export QL_STANDALONE_REPORT="$out/standalone.json"
+node runtime-shadow/migration-gate.cjs "$QL_DEFAULT_REPORT"
+for suite in views events plans control; do
+  prefix="$out/$suite$QL_TEST_MEMORY"
+  QL_CRON_OBSERVATIONS="$prefix.routes" node -r ts-node/register/transpile-only \
+    "runtime-shadow/$suite-contract.test.cjs" > "$prefix.log" 2>&1
+done
+node -r ts-node/register/transpile-only runtime-shadow/standalone-contract.test.cjs
+```
+
+检查脚本通过仅表示观测符合当前清单。设置 `QL_REQUIRE_STANDALONE=1` 后，脚本先写报告，有任何局部覆盖、只有 Rust 证据或未实现的接口就失败。默认 `migration-gate.cjs --require-native` 的严格判定保持独立。分类和边界见[替换清单](NODE-PANEL-COVERAGE.md)。
+
 ## 独立 HTTP 和混合面板
 
-启动时给 Rust 注入实验面板当前有效的 `JWT_SECRET`。独立 HTTP 模式绑定回环地址，传 0 时由系统分配端口，启动后输出监听地址。设置与面板一致的 `QlBaseUrl`、`DeployEnv`、`QL_DIR` 可对照公开前端配置。已实现的接口见[替换清单](NODE-PANEL-COVERAGE.md)。
+启动时给 Rust 注入实验面板当前有效的 `JWT_SECRET`。未启用独立面板开关时，直接运行的 HTTP 模式绑定回环地址，传 0 时由系统分配端口，启动后输出监听地址。设置与面板一致的 `QlBaseUrl`、`DeployEnv`、`QL_DIR` 可对照公开前端配置。已实现的接口见[替换清单](NODE-PANEL-COVERAGE.md)。
 
 ```sh
 runtime-shadow/target/release/qinglong-runtime-shadow --http "$QL_DATA_DIR/db/database.sqlite" 0
@@ -214,7 +257,7 @@ QL_SCHEDULER=node GRPC_PORT=5500 QL_RUST_CRON_HANDOFF=node \
 #### 显式回退到 Node 与原系统 crond
 
 1. 单实例停机，先保留一致备份。核对未决退出回执，处理仍待执行的扩展 `@once 时间戳` 任务。旧调度器无法表示这些计划，存在未消费的扩展计划时回退会停止。
-2. 复用同一数据卷、原时区、原调度模式和 BusyBox 目录。去掉 `QL_RUST_STARTUP`，通过容器环境设置 `QL_RUST_ROLLBACK=1`，保留同版本的 `QL_RUST_BIN`。两个开关同时打开会拒绝启动。回退使用此分支的容器入口及编译后端，目标为 Node 调度模式。
+2. 复用同一数据卷、原时区、原调度模式和 BusyBox 目录。去掉 `QL_RUST_STARTUP` 和 `QL_RUST_PANEL`，通过容器环境设置 `QL_RUST_ROLLBACK=1`，保留同版本的 `QL_RUST_BIN`。两个开关同时打开会拒绝启动。回退使用此分支的容器入口及编译后端，目标为 Node 调度模式。
 3. 入口暂缓系统 crond。Node 启动空的目标 gRPC 服务。Rust 持锁时先由 Node 生成并安装系统计划，核验磁盘内容后通过专用管道确认。Rust 再排空在途工作，按原始游标补齐停机窗口，通过 mTLS 移交即时快照，覆盖到确认时刻。随后 Node 复核系统文件、按原调度模式注册计划并恢复并发额度。系统模式保留原用户条目，核对实际安装内容和配置副本。重试共用 SQLite 中的回退启动标识。
 4. 注册、健康检查和文件核验均通过后，在事务中撤销系统写入限制、接管记录和游标，保留历史、特殊任务去重记录和外部条目。移除 `config/.rust-scheduler` 后允许 crond 启动。确认健康、任务执行和用户条目，再去掉回退开关与二进制挂载。下次可直接以相同的 Node 模式启动。
 5. 如中途断电或发布失败，保持相同配置重新执行回退。文件内容与已记录版本不符时应先人工核对，禁止直接删除接管标记。外部副作用缺少回执时仍需使用触发 ID 对账。恢复流程无法覆盖存储设备丢写或多实例同时抢占。

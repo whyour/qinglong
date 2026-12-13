@@ -7,7 +7,7 @@ use axum::extract::State;
 mod chunk;
 #[path = "cron_logs.rs"]
 mod cron;
-pub(in crate::panel) use cron::routes as cron_logs;
+pub(in crate::panel) use cron::{routes as cron_logs, subscription_log};
 
 #[derive(Clone)]
 struct Logs {

@@ -257,3 +257,29 @@ async fn read(
     .await
     .map_err(|_| failure())?
 }
+
+pub(in crate::panel) fn subscription_log(
+    root: &Path,
+    path: &str,
+    query: &Value,
+    list: bool,
+) -> Option<Value> {
+    if list {
+        return listing(root, path).ok().map(|r| r.0);
+    }
+    let handle = match file(root, "", path) {
+        Ok(f) => Some(f),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => return None,
+    };
+    let mut out = chunk::read(
+        handle,
+        chunk::Options::parse(query).ok()?,
+        false,
+        &chunk::Ends::default(),
+    )
+    .ok()?
+    .0;
+    out["content"] = out["data"].clone();
+    Some(out)
+}

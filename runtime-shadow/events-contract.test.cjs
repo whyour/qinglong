@@ -218,7 +218,14 @@ test(
         },
       );
       const raw = await res.text();
-      return { status: res.status, body: raw ? JSON.parse(raw) : null };
+      const result = raw ? JSON.parse(raw) : null;
+      if (url === address)
+        require('./observe-cron.cjs')(
+          res,
+          body === undefined ? 'GET' : 'PUT',
+          result,
+        );
+      return { status: res.status, body: result };
     };
     const get = async (route, auth = token) => {
       const expected = await http(origin, route);

@@ -40,6 +40,9 @@ pub(super) fn check(db: &Connection) -> Result<()> {
     {
         return Err("incomplete production scheduler configuration".into());
     }
+    if crate::bootstrap::enabled() && !returning() && env::var_os("QL_RUST_PARENT_PID").is_none() {
+        return Ok(());
+    }
     let parent = env::var("QL_RUST_PARENT_PID")?.parse::<u32>()?;
     bind_parent(parent)?;
     Ok(())
