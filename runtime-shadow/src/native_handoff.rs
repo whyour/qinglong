@@ -1,7 +1,7 @@
 //! Opt-in handoff from a live develop Node scheduler. The same scheduler
 //! mutation lease fences HTTP re-registration until the final acknowledgement.
 use super::super::{Lock, Snapshot, number, rpc, scheduler};
-use super::{Result, calendar::Calendar, durable, now};
+use super::{Result, calendar::Calendar, durable, now, production, spool::Spool};
 use rusqlite::{Connection, OpenFlags};
 use std::{
     env,
@@ -15,7 +15,12 @@ pub(super) struct Handoff {
     detached: bool,
 }
 impl Handoff {
-    pub(super) fn take(db: &Connection, path: &Path, all: bool) -> Result<Option<Self>> {
+    pub(super) fn take(
+        db: &Connection,
+        path: &Path,
+        all: bool,
+        spool: Option<&Spool>,
+    ) -> Result<Option<Self>> {
         let Some(mode) = env::var_os("QL_RUST_CRON_HANDOFF") else {
             return Ok(None);
         };
@@ -66,8 +71,10 @@ impl Handoff {
         number(&mut empty, 2, 1);
         // A lost reply is ambiguous. Re-register on error, in serialized RPC
         // order, even if the server may have already applied the withdrawal.
-        durable::withdrawing(db)?;
-        guard.detached = true;
+        production::withdraw(db, path, spool)?;
+        // The persistent launcher resumes Rust even after a lost reply.
+        // Only a temporary handoff may restore the old timers on drop.
+        guard.detached = !production::enabled();
         guard.replace(&empty, 5)?;
         Self::drained(db)?;
         Ok(Some(guard))

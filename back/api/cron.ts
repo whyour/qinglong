@@ -1,3 +1,4 @@
+import { nativeCrons, nativeStartup } from '../cron/scheduling/nativeScheduler';
 import { readCronLogResponse } from '../shared/logResponse';
 import {
   executionIdPattern,
@@ -23,6 +24,10 @@ import cronClient from '../schedule/client';
 const route = Router();
 
 export default (app: Router) => {
+  if (nativeStartup) {
+    app.use('/crons', nativeCrons);
+    return;
+  }
   app.use('/crons', route);
 
   route.use(async (req, res, next) => {

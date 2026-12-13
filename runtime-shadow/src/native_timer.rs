@@ -12,6 +12,8 @@ mod execution;
 mod handoff;
 #[path = "native_manual.rs"]
 mod manual;
+#[path = "native_production.rs"]
+mod production;
 #[path = "native_queue.rs"]
 mod queue;
 #[path = "native_spool.rs"]
@@ -391,9 +393,12 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
     let mut interrupt = signal(SignalKind::interrupt())?;
     let version = |db: &Connection| db.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0));
     let mut seen = version(&db)?;
+    production::check(&db)?;
     durable::initialize(&db, all)?;
     let spool = spool::Spool::open()?;
-    let mut handoff = handoff::Handoff::take(&db, &paths.db, all)?;
+    let mut handoff = handoff::Handoff::take(&db, &paths.db, all, spool.as_ref())?;
+    production::retire(&db, &paths.db)?;
+    let mut daemon: Option<production::Daemon> = None;
     let mut scope = selection(&db, spec, all)?;
     let mut inherited = execution::settle(path, &mut db, &scope, &owner)?;
     let mut timers = Timers::load(&mut db, &scope, &owner, &Timers::default(), all)?;
@@ -462,8 +467,17 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
                     }
                 }
             }
+            if !stopping && production::enabled() && let Some(system)=&spool{
+                if !timers.published{
+                    system.install(&timers.tasks,&db)?;
+                    timers.published=true;
+                }
+                if daemon.as_mut().map(|d|d.alive()).transpose()?!=Some(true){
+                    daemon=Some(production::Daemon::launch(system)?);
+                }
+            }
             if !timers.published && let Some(system)=&spool{
-                match system.install(&timers.tasks){
+                match system.install(&timers.tasks,&db){
                     Ok(())=>timers.published=true,
                     Err(err)=>{
                         eprintln!("crond publish failed, using calendar fallback: {err}");
@@ -489,7 +503,7 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
                 settle = false;
                 pumping = true;
             }
-            if stopping && durable::enabled() && cutoff.is_none() && let Some(guard)=&mut handoff{
+            if stopping && !production::enabled() && durable::enabled() && cutoff.is_none() && let Some(guard)=&mut handoff{
                 // Hold the shared lock through the last RPC. Cover the interval
                 // up to its acknowledgement with the same deterministic IDs.
                 guard.release()?;
@@ -517,7 +531,8 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
             pumping = true;
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
-        let handing_back = stopping && handoff.is_some() && durable::enabled();
+        let handing_back =
+            stopping && handoff.is_some() && durable::enabled() && !production::enabled();
         let drained = cutoff.is_some_and(|at| {
             !timers.next.peek().is_some_and(|e| e.0.0 <= at)
                 && !timers.once.values().any(|time| *time <= at)
@@ -526,7 +541,9 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
         });
         if stopping && children.is_empty() && !settle && !cancelling && (!handing_back || drained) {
             queue::shutdown(&mut db, &owner)?;
-            if let Some(guard) = &mut handoff {
+            if !production::enabled()
+                && let Some(guard) = &mut handoff
+            {
                 if handing_back {
                     guard.finish(&mut db)?
                 } else {

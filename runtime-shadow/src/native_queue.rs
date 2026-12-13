@@ -44,6 +44,20 @@ pub(super) fn publish(
     owner: &str,
     source: &str,
 ) -> Result<()> {
+    // Legacy BusyBox uses random trigger IDs. A previously authorized
+    // dispatch for this exact task, rule and minute already owns the slot.
+    if super::production::enabled()
+        && super::spool::portable(task)
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM CronTriggers WHERE cron_id=?1 AND source='system'
+            AND owner IS NOT 'rust-timer' AND system_rule=?2 AND system_dispatch_at>=?3
+            AND system_dispatch_at<?3+60000 AND started_at IS NOT NULL)",
+            params![task.id, task.rules[0], slot],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Ok(());
+    }
     if tx.execute(
         "INSERT INTO CronTriggers(id,cron_id,source,state,owner,observed_at,queued_at,scheduled_at)
  VALUES(?1,?2,?3,'queued','rust-timer',?4,?4,?5)

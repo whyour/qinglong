@@ -10,12 +10,12 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-const MARKER: &str = "# Qinglong Rust managed pulse spool\n";
+pub(super) const MARKER: &str = "# Qinglong Rust managed pulse spool\n";
 pub(super) struct Spool {
     dir: PathBuf,
     _lock: File,
 }
-fn portable(task: &Task) -> bool {
+pub(super) fn portable(task: &Task) -> bool {
     if task.catchup != 0 || task.wait != 0 || task.skip_pending || task.rules.len() != 1 {
         return false;
     }
@@ -46,7 +46,13 @@ impl Spool {
             || dir.canonicalize()? != dir
             || !meta.is_dir()
             || meta.uid() != 0
-            || meta.mode() & 0o077 != 0
+            || meta.mode()
+                & (if super::production::enabled() {
+                    0o022
+                } else {
+                    0o077
+                })
+                != 0
             || !dir
                 .as_os_str()
                 .as_encoded_bytes()
@@ -62,13 +68,22 @@ impl Spool {
         spool.read()?;
         Ok(Some(spool))
     }
-    fn read(&self) -> Result<Option<String>> {
+    pub(super) fn directory(&self) -> &std::path::Path {
+        &self.dir
+    }
+    pub(super) fn read(&self) -> Result<Option<String>> {
         let root = self.dir.join("root");
         match fs::symlink_metadata(&root) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Ok(m) if m.is_file() && m.uid() == 0 && m.nlink() == 1 => {
+            Ok(m)
+                if m.is_file()
+                    && m.uid() == 0
+                    && m.nlink() == 1
+                    && m.mode() & 0o022 == 0
+                    && m.len() <= 4 * 1024 * 1024 =>
+            {
                 let text = fs::read_to_string(root)?;
-                if !text.starts_with(MARKER) {
+                if !super::production::enabled() && !text.starts_with(MARKER) {
                     return Err("refusing unmanaged crontab".into());
                 }
                 Ok(Some(text))
@@ -76,7 +91,7 @@ impl Spool {
             _ => Err("invalid crond spool entry".into()),
         }
     }
-    fn write(&self, name: &str, text: &str) -> Result<()> {
+    pub(super) fn write(&self, name: &str, text: &str) -> Result<()> {
         let mut temp = tempfile::NamedTempFile::new_in(&self.dir)?;
         temp.write_all(text.as_bytes())?;
         temp.as_file().sync_all()?;
@@ -84,7 +99,7 @@ impl Spool {
         self._lock.sync_all()?;
         Ok(())
     }
-    pub(super) fn install(&self, tasks: &Tasks) -> Result<()> {
+    pub(super) fn install(&self, tasks: &Tasks, db: &rusqlite::Connection) -> Result<()> {
         let mut text = MARKER.to_string();
         for task in tasks.values().filter(|t| portable(t)) {
             text.push_str(&format!(
@@ -93,6 +108,9 @@ impl Spool {
                 self.dir.display(),
                 task.id
             ));
+        }
+        if super::production::enabled() {
+            return super::production::publish(db, self, &text);
         }
         if self.read()?.as_deref() != Some(&text) {
             self.write("root", &text)?;

@@ -107,8 +107,29 @@ ensure_ql_permissions
 log_with_style "INFO" "🚀  1. 检测配置文件..."
 load_ql_envs
 export_ql_envs
+# Opt-in only. The foreground Rust child owns the existing BusyBox spool.
+# Keep the logical boot identity across PM2 worker and scheduler restarts.
+if [[ ${QL_RUST_STARTUP:-} == 1 ]]; then
+  export QL_RUST_BIN="${QL_RUST_BIN:-$QL_DIR/bin/qinglong-runtime-shadow}"
+  [[ $QL_RUST_BIN = /* && -x $QL_RUST_BIN ]] || { echo "Missing Rust scheduler binary" >&2; exit 1; }
+  export QL_RUST_START_AT="$(date +%s)000"
+  export QL_RUST_BOOT_ID="${QL_RUST_BOOT_ID:-$(cat /proc/sys/kernel/random/boot_id)-$(awk '{print $22}' /proc/1/stat)}"
+  if [[ ${QL_SCHEDULER:-} == system ]] || { [[ -z ${QL_SCHEDULER:-} ]] && command -v crond >/dev/null; }; then
+    export QL_RUST_CROND_DIR="${QL_RUST_CROND_DIR:-$(readlink -f /etc/crontabs)}"
+    [[ -d $QL_RUST_CROND_DIR ]] && command -v crond >/dev/null || { echo "Missing BusyBox crond or spool" >&2; exit 1; }
+  fi
+  export QL_SCHEDULER=node
+  mkdir -p "$dir_config/.rust-scheduler" || exit 1
+elif [[ -e "$dir_config/.rust-scheduler" ]]; then
+  echo "Persistent Rust ownership. Restore the scheduler configuration before starting." >&2
+  exit 1
+fi
 . $dir_shell/env.sh
 import_config "$@"
+# Imported legacy config must not start a second dispatcher.
+if [[ ${QL_RUST_STARTUP:-} == 1 ]]; then
+  export QL_SCHEDULER=node
+fi
 fix_config
 
 # Try to initialize PM2, but don't fail if it doesn't work
@@ -138,7 +159,7 @@ if [ -z "$QL_SCHEDULER" ]; then
   fi
 fi
 
-if [ "$QL_SCHEDULER" = "system" ]; then
+if [ "$QL_SCHEDULER" = "system" ] && [[ ${QL_RUST_STARTUP:-} != 1 ]]; then
   crond -f > /dev/null
 else
   tail -f /dev/null

@@ -1,0 +1,277 @@
+//! Persistent ownership for the opt-in production launcher. A worker restart
+//! is never a request to hand the schedule back to Node.
+use super::{Result, Task, durable, now, spool::Spool};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use std::{
+    collections::BTreeSet,
+    env,
+    fs::{self, File},
+    io::{self, Write},
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    process::{Child, Command},
+};
+
+pub(super) fn enabled() -> bool {
+    env::var("QL_RUST_STARTUP").as_deref() == Ok("1")
+}
+
+pub(super) fn check(db: &Connection) -> Result<()> {
+    if !enabled() {
+        if db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='RustCronProduction')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(
+                "persistent production scheduler requires the original startup mode".into(),
+            );
+        }
+        return Ok(());
+    }
+    if !durable::enabled()
+        || env::var("QL_RUST_CRON_HANDOFF").as_deref() != Ok("node")
+        || env::var_os("QL_RUST_BOOT_ID").is_none()
+    {
+        return Err("incomplete production scheduler configuration".into());
+    }
+    let parent = env::var("QL_RUST_PARENT_PID")?.parse::<u32>()?;
+    bind_parent(parent)?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn bind_parent(parent: u32) -> io::Result<()> {
+    // The parent may already have exited between fork and prctl.
+    unsafe {
+        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::getppid() as u32 != parent {
+            return Err(io::Error::other("scheduler parent changed"));
+        }
+    }
+    Ok(())
+}
+#[cfg(not(target_os = "linux"))]
+fn bind_parent(_: u32) -> io::Result<()> {
+    Err(io::Error::other("production scheduling requires Linux"))
+}
+
+fn legacy_line(task: &Task) -> String {
+    let rule = &task.rules[0];
+    let mut escaped = String::new();
+    for ch in task.command.chars() {
+        if matches!(ch, '\\' | '\n' | '\r' | '#' | '%') {
+            escaped.push_str(&format!("\\0{:03o}", ch as u32))
+        } else {
+            escaped.push(ch)
+        }
+    }
+    format!(
+        r#"{rule} QL_SYSTEM_DISPATCHED=$(date +\%s) QL_SYSTEM_RULE={} ID={} QL_TRIGGER_SOURCE=system bash "$QL_DIR/shell/system-cron.sh" --command-octal {}"#,
+        super::super::quote(rule),
+        task.id,
+        super::super::quote(&escaped)
+    )
+}
+
+// Compare whole lines, including command quoting and revision. Never parse or
+// execute the command in an old spool. Preserve external entries byte-for-byte.
+fn filter(text: &str, expected: &BTreeSet<String>, comment: bool) -> Result<String> {
+    let mut keep = String::new();
+    for line in text.split_inclusive('\n') {
+        let s = line.trim_end_matches('\n');
+        if expected.contains(s) {
+            if comment {
+                keep.push_str("# retired by Rust: ");
+                keep.push_str(line)
+            }
+            continue;
+        }
+        if !s.trim_start().starts_with('#')
+            && (s.contains("QL_TRIGGER_SOURCE=")
+                || s.contains("system-cron.sh")
+                || s.contains("QL_SYSTEM_RULE=")
+                || s.contains("real_time=false no_tee=true ID="))
+        {
+            return Err("unrecognized Qinglong schedule; original crontab retained".into());
+        }
+        keep.push_str(line)
+    }
+    Ok(keep)
+}
+fn read(path: &Path) -> Result<Option<String>> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Ok(m) if m.is_file() && m.nlink() == 1 && m.len() <= 4 * 1024 * 1024 => {
+            Ok(Some(fs::read_to_string(path)?))
+        }
+        _ => Err("unsafe or oversized crontab".into()),
+    }
+}
+fn config(database: &Path) -> Result<PathBuf> {
+    Ok(database
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("invalid database path")?
+        .join("config/crontab.list"))
+}
+
+pub(super) fn withdraw(db: &Connection, path: &Path, spool: Option<&Spool>) -> Result<()> {
+    if !enabled() {
+        return durable::withdrawing(db);
+    }
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    let dir = spool
+        .map(|s| s.directory().to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // A legacy wrapper inserts a random ID *before* acquiring its permit.
+    // Fence that insert in the same transaction that establishes our floor.
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS RustCronProduction(
+        id INTEGER PRIMARY KEY CHECK(id=1),directory TEXT NOT NULL,original TEXT,original_list TEXT,
+        external TEXT NOT NULL, retired TEXT,installed TEXT,pending TEXT);
+        CREATE TRIGGER IF NOT EXISTS RustCronFence BEFORE INSERT ON CronTriggers
+        WHEN NEW.source='system' AND NEW.owner IS NOT 'rust-timer'
+        AND EXISTS(SELECT 1 FROM RustCronProduction WHERE id=1)
+        BEGIN SELECT RAISE(IGNORE); END;",
+    )?;
+    if tx.query_row("SELECT EXISTS(SELECT 1 FROM RustCronProduction)", [], |r| {
+        r.get::<_, bool>(0)
+    })? {
+        if !tx.query_row(
+            "SELECT directory=?1 FROM RustCronProduction WHERE id=1",
+            [&dir],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err("changed production crond directory".into());
+        }
+    } else {
+        let mut known = BTreeSet::new();
+        for id in super::selection(&tx, "all", true)? {
+            if let Some(task) = Task::load(&tx, id)?
+                && super::spool::portable(&task)
+            {
+                known.insert(legacy_line(&task));
+            }
+        }
+        let original = match spool {
+            Some(s) => s.read()?,
+            None => None,
+        };
+        let list = read(&config(path)?)?;
+        let external = filter(original.as_deref().unwrap_or_default(), &known, false)?;
+        let retired = list
+            .as_deref()
+            .map(|s| filter(s, &known, true))
+            .transpose()?;
+        if external.contains(super::spool::MARKER) {
+            return Err("untracked managed spool".into());
+        }
+        if tx.query_row("SELECT EXISTS(SELECT 1 FROM CronTriggers WHERE state IN ('queued','running') AND owner IS NOT 'rust-timer')",[],|r|r.get::<_,bool>(0))?{
+            return Err("legacy jobs still draining".into())
+        }
+        tx.execute("INSERT INTO RustCronProduction(id,directory,original,original_list,external,retired) VALUES(1,?1,?2,?3,?4,?5)",params![dir,original,list,external,retired])?;
+        // Container entrypoint holds crond down until this transaction. The
+        // old service may have already dispatched deterministic Node slots.
+        let start = env::var("QL_RUST_START_AT")?.parse::<i64>()?;
+        if start <= 0 || start > now() {
+            return Err("invalid startup boundary".into());
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO RustCronTransfer VALUES(1,'withdrawing',?1)",
+            [start],
+        )?;
+    }
+    durable::withdrawing(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn retire(db: &Connection, path: &Path) -> Result<()> {
+    if !enabled() {
+        return Ok(());
+    }
+    let (before, after): (Option<String>, Option<String>) = db.query_row(
+        "SELECT original_list,retired FROM RustCronProduction WHERE id=1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let list = config(path)?;
+    let current = read(&list)?;
+    if current == after {
+        return Ok(());
+    }
+    if current != before {
+        return Err("crontab.list changed during cutover".into());
+    }
+    let dir = list.parent().ok_or("missing crontab directory")?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(after.ok_or("missing retired plan")?.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(&list)?;
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+pub(super) fn publish(db: &Connection, spool: &Spool, pulses: &str) -> Result<()> {
+    let current = spool.read()?;
+    let mut text: String = db
+        .query_row(
+            "SELECT external FROM RustCronProduction WHERE id=1
+        AND (?1 IS NULL OR ?1 IS original OR ?1 IS installed OR ?1 IS pending)",
+            [&current],
+            |r| r.get(0),
+        )
+        .map_err(|_| "unrecognized root plan; refusing to overwrite concurrent changes")?;
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n')
+    }
+    text.push_str(pulses);
+    // Both sides of the atomic rename are valid recovery images. A second
+    // interruption must not erase the only record of the on-disk version.
+    db.execute(
+        "UPDATE RustCronProduction SET installed=?1,pending=?2 WHERE id=1",
+        params![current, text],
+    )?;
+    if current.as_ref() != Some(&text) {
+        if spool.read()? != current {
+            return Err("root plan changed".into());
+        }
+        spool.write("root", &text)?;
+    }
+    if spool.read()?.as_ref() != Some(&text) {
+        return Err("root plan verification failed".into());
+    }
+    spool.write("cron.update", "root\n")?;
+    db.execute(
+        "UPDATE RustCronProduction SET installed=pending,pending=NULL WHERE id=1",
+        [],
+    )?;
+    Ok(())
+}
+
+pub(super) struct Daemon(Child);
+impl Daemon {
+    pub(super) fn launch(spool: &Spool) -> Result<Self> {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = Command::new("crond");
+        let pid = std::process::id();
+        cmd.arg("-f").arg("-c").arg(spool.directory());
+        // Only the liveness check and prctl are used on the successful path.
+        unsafe {
+            cmd.pre_exec(move || bind_parent(pid));
+        }
+        Ok(Self(cmd.spawn()?))
+    }
+    pub(super) fn alive(&mut self) -> Result<bool> {
+        Ok(self.0.try_wait()?.is_none())
+    }
+}
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}

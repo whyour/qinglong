@@ -1,3 +1,7 @@
+import {
+  nativeHealthy,
+  nativeStartup,
+} from '../cron/scheduling/nativeScheduler';
 import { Service } from 'typedi';
 import Logger from '../loaders/logger';
 import cronClient from '../schedule/client';
@@ -56,7 +60,10 @@ export class HealthService {
     }
 
     try {
-      if (!(await cronClient.readiness.check())) {
+      if (
+        !(await cronClient.readiness.check()) ||
+        (nativeStartup && !(await nativeHealthy()))
+      ) {
         status.services.grpc = false;
         status.status = 'error';
       }

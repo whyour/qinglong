@@ -1,3 +1,8 @@
+import {
+  nativeStartup,
+  nativeHealthy,
+  startNativeScheduler,
+} from '../cron/scheduling/nativeScheduler';
 import DependenceService from '../services/dependence';
 import { exec } from 'child_process';
 import { Container } from 'typedi';
@@ -20,6 +25,16 @@ import Logger from './logger';
 import cronClient from '../schedule/client';
 import { TriggerHistory } from '../cron/history';
 import { setLang, systemLang } from '../shared/i18n';
+
+function configureNodeRecovery(
+  cronService: CronService,
+  systemService: SystemService,
+) {
+  cronClient.readiness.configure(async () => {
+    await cronService.autosave_crontab(true);
+    await systemService.restoreCronConcurrency();
+  });
+}
 
 export default async () => {
   const cronService = Container.get(CronService);
@@ -61,6 +76,10 @@ export default async () => {
     });
   }
 
+  let dependenciesReady: () => void;
+  const installed = new Promise<void>((resolve) => {
+    dependenciesReady = resolve;
+  });
   const installDependencies = async () => {
     const docs = await DependenceModel.findAll({
       where: {},
@@ -79,6 +98,10 @@ export default async () => {
     setTimeout(async () => {
       await dependenceService.installDependenceOneByOne(docs);
 
+      if (nativeStartup) {
+        dependenciesReady();
+        return;
+      }
       const bootAfterLoader = await import('./bootAfter');
       bootAfterLoader.default();
     }, 5000);
@@ -219,13 +242,17 @@ export default async () => {
   // Replace legacy task environment files before recovered tasks can run.
   await envService.set_envs();
 
-  // 初始化保存一次ck和定时任务数据
-  cronClient.readiness.configure(async () => {
-    await cronService.autosave_crontab(true);
-    await systemService.restoreCronConcurrency();
-  });
+  if (nativeStartup) {
+    void installed.then(startNativeScheduler);
+    cronClient.readiness.configure(async () => {
+      if (!(await nativeHealthy()))
+        throw new Error('Native scheduler is starting');
+    });
+  } else {
+    configureNodeRecovery(cronService, systemService);
+  }
   await cronClient.readiness.recover();
-  await cronService.recoverQueuedTasks();
+  if (!nativeStartup) await cronService.recoverQueuedTasks();
 
   const authInfo = await userService.getAuthInfo();
   await shareStore.updateAuthInfo(authInfo);

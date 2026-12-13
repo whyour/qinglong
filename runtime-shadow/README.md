@@ -185,7 +185,7 @@ QL_SCHEDULER=node GRPC_PORT=5500 QL_RUST_CRON_HANDOFF=node \
 
 接管期间持有 develop 的 `crontab.list.scheduler.lock`。预检通过后经 mTLS 提交空的全量快照，收到确认才启动 Rust 计时器。正常退出等待本地子进程结算，按最新数据库交还已启用的周期计划。撤销注册后启动失败也会尝试交还。保留原服务时禁止并行直接调用注册 RPC。未启用持久调度时，锁失效、强杀、断网或 Node 重启后需要人工核对所有权和在途任务，再从数据库恢复单个调度器，不能假设已自动交还。
 
-默认配置仍拒绝新增或启用特殊计划，返回 409。生产入口和异常退出时的 Node 报告器保持原样。在同一隔离环境执行 `node -r ts-node/register/transpile-only runtime-shadow/plans-contract.test.cjs`，测试会启动真实 develop gRPC 调度器、Rust 服务和临时任务，退出后销毁副本。
+默认配置仍拒绝新增或启用特殊计划，返回 409。未启用下述开关时，原启动流程和异常退出时的 Node 报告器保持原样。在同一隔离环境执行 `node -r ts-node/register/transpile-only runtime-shadow/plans-contract.test.cjs`，测试会启动真实 develop gRPC 调度器、Rust 服务和临时任务，退出后销毁副本。
 
 ### 持久调度与中断恢复（仅限隔离副本）
 
@@ -199,6 +199,19 @@ QL_SCHEDULER=node GRPC_PORT=5500 QL_RUST_CRON_HANDOFF=node \
 - 仅在进程身份、未授权证明和退出证据一致时才重新投递未启动的任务。已经授权且没有明确退出信息的任务保留 `unknown` 状态，需结合外部结果核对。SQLite 无法与任意脚本的外部副作用原子提交。具有外部写入的脚本应使用 `QL_TRIGGER_ID` 做幂等处理。
 
 隔离 Linux 测试使用 `QL_TEST_BUSYBOX` 目录中的 musl 加载器 `ld` 和 `busybox`，执行 `node -r ts-node/register/transpile-only runtime-shadow/transfer-contract.test.cjs`。测试创建临时数据库和独立 spool，启动 develop 的 mTLS 调度器，在撤下及交还已应用但尚未回复时强杀 Rust 进程，同时验证队列积压、开机和一次性任务、真实分钟边界、授权证明和缺失回执。
+
+### 容器启动与原系统计划切换（实验开关，默认关闭）
+
+限 Linux 单实例隔离副本。先保存一致的数据库、配置和系统计划备份，停用外部调度源并排空旧任务。使用本分支入口与编译后的 Node 面板。镜像尚未自动安装 Rust 二进制。
+
+- 通过容器环境传入 `QL_RUST_STARTUP=1` 和可执行文件绝对路径 `QL_RUST_BIN`，默认路径为 `$QL_DIR/bin/qinglong-runtime-shadow`。系统调度沿用 `QL_SCHEDULER=system` 或自动检测，`QL_RUST_CROND_DIR` 指定原 BusyBox 目录，默认解析 `/etc/crontabs`，要求 root 持有且组和其他用户不可写。
+- 入口记录秒级启动边界，默认以内核启动标识和容器 PID 1 创建时刻区分开机。PM2 或调度进程重启不重复执行开机任务。重建容器算一次新启动，需要跨容器沿用同次启动时显式复用 `QL_RUST_BOOT_ID`。
+- Node 准备环境与依赖后拉起 Rust，原有任务注册、开机和队列恢复路径停用。Express 认证后转发任务接口，恢复期间不会改走旧写入路径。PM2 和 HTTP 进程分别负责重启 gRPC 和 Rust，Rust 单独管理前台 crond。仍需 Node gRPC 参与 mTLS 交接与健康检查。
+- 在 SQLite 写事务中核对 develop 生成的完整命令，保存原计划与清退后的配置到 `RustCronProduction`。未知青龙命令、未排空的旧任务或目录变化会阻止接管。`RustCronFence` 拒绝旧系统入口迟到的写入。已启动的旧任务按任务、规则和派发分钟排重。
+- 收到撤下 Node 快照的确认后，注释配置中的旧命令，原子替换系统计划中的青龙命令为到期信号，保留其他条目与注释。发布前后记录磁盘版本，重启核对后再确认。Rust 按游标和触发 ID 补齐托管任务。外部条目仍沿用 crond 语义。
+- 此模式不会自动交还 Node。`config/.rust-scheduler` 防止误关开关。退回旧环境须先停机核对执行结果，从一致备份恢复并对账备份后的任务，不能只删标记或直接换回旧镜像。
+
+在 env-access dev 临时目录运行 `QL_DEV_FIXTURE="$PWD" bash runtime-shadow/startup-contract.sh 512 power512`，另测 1024。目录须以 `/tmp/ql-startup.` 开头，包含 develop 副本 `base`、本分支入口与 `runtime-shadow`、后端编译目录 `compiled`、`build/release`、`tools` 和 `extra` 的 Node 依赖与 `musl/{ld,busybox}`。禁网容器使用记录启动 ID 的测试命令。在任务运行中强杀两套调度器，再在 SQLite 有未提交写入且模拟计划文件已替换未确认时强停容器，复用数据卷重建。核对计划时间、命令启动、退出结算、开机次数和数据库完整性。模拟中断无法覆盖存储设备丢写。回执缺失时仍需业务幂等和人工核对。
 
 ### 任务执行历史、日志和状态回执
 
