@@ -54,21 +54,25 @@ class Application {
         ) === 6)
         ? 120000
         : 30000;
-    // Fork gRPC worker first and wait for it to be ready
-    const grpcWorker = this.forkWorker('grpc');
+    if (process.env.QL_RUST_STARTUP === '1') {
+      this.httpWorker = this.forkWorker('http');
+    } else {
+      // Fork gRPC worker first and wait for it to be ready
+      const grpcWorker = this.forkWorker('grpc');
 
-    // Wait for gRPC worker to signal it's ready before starting HTTP worker
-    this.waitForWorkerReady(grpcWorker, readyTimeout)
-      .then(() => {
-        Logger.info('[boot] gRPC worker is ready, starting HTTP worker');
-        this.httpWorker = this.forkWorker('http');
-      })
-      .catch((error) => {
-        Logger.error(
-          `[boot] Failed to wait for gRPC worker:\n${errStack(error)}`,
-        );
-        process.exit(1);
-      });
+      // Wait for gRPC worker to signal it's ready before starting HTTP worker
+      this.waitForWorkerReady(grpcWorker, readyTimeout)
+        .then(() => {
+          Logger.info('[boot] gRPC worker is ready, starting HTTP worker');
+          this.httpWorker = this.forkWorker('http');
+        })
+        .catch((error) => {
+          Logger.error(
+            `[boot] Failed to wait for gRPC worker:\n${errStack(error)}`,
+          );
+          process.exit(1);
+        });
+    }
 
     cluster.on('exit', (worker, code, signal) => {
       const metadata = this.workerMetadataMap.get(worker.id);
@@ -324,12 +328,14 @@ class Application {
   }
 
   private async startHttpService() {
-    // 在导入任何 gRPC 客户端模块之前初始化 mTLS 证书
-    const { initGrpcCerts } = await startupStage(
-      'certificates.import',
-      () => import('./config/grpcCerts'),
-    );
-    await startupStage('certificates.initialize', () => initGrpcCerts());
+    if (process.env.QL_RUST_STARTUP !== '1') {
+      // 在导入任何 gRPC 客户端模块之前初始化 mTLS 证书
+      const { initGrpcCerts } = await startupStage(
+        'certificates.import',
+        () => import('./config/grpcCerts'),
+      );
+      await startupStage('certificates.initialize', () => initGrpcCerts());
+    }
 
     const app = await startupStage('http.middleware', () =>
       this.setupMiddlewares(),

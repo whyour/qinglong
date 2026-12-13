@@ -94,6 +94,160 @@ function children() {
   }
   return found;
 }
+async function legacy(db, rows, one) {
+  const ready = async () => {
+    const r = await fetch('http://127.0.0.1:5700/api/health', {
+      signal: AbortSignal.timeout(3000),
+    });
+    const p = children();
+    return (
+      r.status === 200 &&
+      p.grpc &&
+      !p.rust &&
+      !fs.existsSync(root + '/config/.rust-scheduler') &&
+      p
+    );
+  };
+  const current = await until(ready, 'legacy readiness');
+  console.log('ready', cmd, current);
+  const plan = fs.readFileSync(spool, 'utf8');
+  assert.equal(plan, fs.readFileSync(root + '/config/crontab.list', 'utf8'));
+  assert.equal(plan.split(external).length, 2);
+  assert.equal(plan.includes('.pulse-'), false);
+  assert.equal(plan.split('QL_SYSTEM_DISPATCHED=').length, 2);
+  assert.ok(plan.includes('task restored'));
+  assert.equal(
+    one(
+      "SELECT 1 FROM sqlite_master WHERE name IN ('RustCronFence','RustCronProduction','RustCronRollback')",
+    ),
+    undefined,
+  );
+  for (const t of ['RustCronTransfer', 'RustCronCursors'])
+    assert.equal(one('SELECT count(*) AS n FROM ' + t).n, 0);
+  assert.equal(one('SELECT isPinned FROM Crontabs WHERE id=200').isPinned, 1);
+  const began = Date.now();
+  await until(
+    () =>
+      rows().some(
+        (r) =>
+          r.cron_id === 200 &&
+          r.owner !== 'rust-timer' &&
+          r.started_at >= began &&
+          r.counted === 1,
+      ),
+    'Node dispatch',
+  );
+  if (cmd === 'restart') {
+    assert.equal(one('PRAGMA integrity_check').integrity_check, 'ok');
+    console.log('normal Node restart OK');
+    return;
+  }
+  await until(
+    () =>
+      rows().some(
+        (r) =>
+          r.cron_id === 201 &&
+          r.owner !== 'rust-timer' &&
+          r.source === 'system' &&
+          r.counted === 1,
+      ),
+    'legacy BusyBox dispatch',
+  );
+  await until(
+    () =>
+      !one("SELECT 1 FROM CronTriggers WHERE state IN ('queued','running')") &&
+      Date.now() % 3000 >= 500 &&
+      Date.now() % 3000 < 2100 &&
+      Date.now() % 60000 > 3000,
+    'legacy settled',
+  );
+  const end = Date.now();
+  const { since } = JSON.parse(
+    fs.readFileSync(root + '/native-cutoff', 'utf8'),
+  );
+  const all = rows();
+  const starts = fs
+    .readFileSync(root + '/events', 'utf8')
+    .trim()
+    .split('\n');
+  assert.deepEqual(
+    starts.sort(),
+    all.map((r) => r.cron_id + ' ' + r.id).sort(),
+  );
+  assert.equal(new Set(starts).size, starts.length);
+  assert.ok(all.every((r) => r.state === 'finished' && r.counted === 1));
+  assert.equal(all.filter((r) => r.cron_id === 202).length, 3);
+  const cron = all.filter((r) => r.cron_id === 200);
+  const ids = new Set(cron.map((r) => r.id));
+  assert.equal(cron.length, Math.floor(end / 3000) - Math.floor(since / 3000));
+  for (let at = (Math.floor(since / 3000) + 1) * 3000; at <= end; at += 3000) {
+    assert.ok(
+      ids.has(
+        createHash('sha256')
+          .update(JSON.stringify(['200', 0, '*/3 * * * * *', at]))
+          .digest('hex'),
+      ),
+      'missing slot ' + at,
+    );
+  }
+  const expectedMinutes = Math.floor(end / 60000) - Math.floor(since / 60000);
+  const system = all.filter((r) => r.cron_id === 201);
+  assert.equal(
+    new Set(
+      system.map(
+        (r) =>
+          r.scheduled_at ?? Math.floor(r.system_dispatch_at / 60000) * 60000,
+      ),
+    ).size,
+    expectedMinutes,
+  );
+  assert.equal(system.length, expectedMinutes);
+  assert.equal(
+    one(
+      "SELECT json_extract(info,'$.cronConcurrency') AS n FROM Auths WHERE type='systemConfig'",
+    ).n,
+    2,
+  );
+  const audit = all.map(
+    ({
+      id,
+      cron_id,
+      source,
+      scheduled_at,
+      system_dispatch_at,
+      started_at,
+      finished_at,
+      counted,
+      state,
+    }) => ({
+      id,
+      cron_id,
+      source,
+      scheduled_at,
+      system_dispatch_at,
+      started_at,
+      finished_at,
+      counted,
+      state,
+    }),
+  );
+  fs.writeFileSync(
+    root + '/audit.json',
+    JSON.stringify({ since, end, starts, records: audit }),
+  );
+  console.log(
+    'RETURN_RESULT ' +
+      JSON.stringify({
+        since,
+        end,
+        launches: starts.length,
+        system: system.length,
+        boots: 3,
+        duplicates: 0,
+        missing: 0,
+      }),
+  );
+}
 async function probe() {
   const db = new DatabaseSync(database);
   db.exec('PRAGMA busy_timeout=1000');
@@ -107,7 +261,7 @@ async function probe() {
     const p = children();
     return (
       r.status === 200 &&
-      p.grpc &&
+      !p.grpc &&
       p.rust &&
       one('SELECT phase FROM RustCronTransfer WHERE id=1').phase === 'active' &&
       p
@@ -116,7 +270,33 @@ async function probe() {
   const drained = () =>
     !one("SELECT 1 FROM CronTriggers WHERE state IN ('queued','running')") &&
     one('SELECT min(next_at) AS n FROM RustCronCursors').n > Date.now() + 700;
+  if (cmd === 'interrupted') {
+    assert.equal(one('SELECT phase FROM RustCronTransfer').phase, 'publishing');
+    // Wait across a real deadline. There must be no early gRPC claims.
+    await sleep(3300);
+    assert.equal(
+      one("SELECT 1 FROM CronTriggers WHERE owner='grpc'"),
+      undefined,
+    );
+    assert.equal(
+      one('SELECT pending FROM RustCronProduction').pending,
+      fs.readFileSync(spool, 'utf8'),
+    );
+    assert.ok(one("SELECT 1 FROM sqlite_master WHERE name='RustCronFence'"));
+    const attempt = one('SELECT boot FROM RustCronRollback WHERE id=1');
+    assert.ok(
+      one(
+        "SELECT 1 FROM RustCronSpecial WHERE kind='boot' AND epoch=?",
+        createHash('sha256').update(attempt.boot).digest('hex'),
+      ),
+    );
+    console.log('rollback interrupted before acknowledgement');
+    return;
+  }
+  if (cmd === 'legacy' || cmd === 'restart') return legacy(db, rows, one);
   const current = await until(ready, 'native readiness');
+  assert.equal(current.grpc, undefined);
+  assert.equal(fs.existsSync(root + '/config/grpc'), false);
   console.log('ready', cmd, current);
   if (cmd === 'dual') {
     const saved = fs.readFileSync(spool, 'utf8');
@@ -169,6 +349,21 @@ async function probe() {
     });
     assert.equal(pin.status, 200);
     assert.equal(one('SELECT isPinned FROM Crontabs WHERE id=200').isPinned, 1);
+    const budget = await fetch(
+      'http://127.0.0.1:5700/open/system/config/cron-concurrency',
+      {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({ cronConcurrency: 2 }),
+      },
+    );
+    assert.equal(budget.status, 200);
+    assert.equal(
+      one(
+        "SELECT json_extract(info,'$.cronConcurrency') AS n FROM Auths WHERE type='systemConfig'",
+      ).n,
+      2,
+    );
     console.log('authorized Open API read and write OK');
     await until(
       () =>
@@ -177,7 +372,7 @@ async function probe() {
         drained(),
       'first dispatch',
     );
-    // The supervisor survives both schedulers. Its receipt must settle this
+    // The supervisor survives a Rust crash. Its receipt must settle this
     // exact trigger without executing the user's command a second time.
     fs.writeFileSync(root + '/hold', '');
     const readId = (name) => fs.readFileSync(root + '/' + name, 'utf8').trim();
@@ -186,16 +381,21 @@ async function probe() {
       one('SELECT state FROM CronTriggers WHERE id=?', running).state,
       'running',
     );
-    process.kill(current.grpc, 'SIGKILL');
+    process.kill(current.rust, 'SIGSTOP');
+    const down = await fetch('http://127.0.0.1:5700/api/health', {
+      signal: AbortSignal.timeout(5000),
+    });
+    assert.equal(down.status, 503);
+    assert.equal((await down.json()).data.services.grpc, false);
+    assert.equal(children().grpc, undefined);
+    console.log('stopped Rust returns 503 without gRPC');
     process.kill(current.rust, 'SIGKILL');
     fs.unlinkSync(root + '/hold');
     const next = await until(async () => {
       const p = children();
-      return (
-        p.grpc !== current.grpc && p.rust !== current.rust && (await ready())
-      );
-    }, 'dual restart');
-    console.log('dual restart', next);
+      return !p.grpc && p.rust !== current.rust && (await ready());
+    }, 'native restart');
+    console.log('native restart', next);
     assert.equal(rows().filter((r) => r.cron_id === 202).length, 1);
     await until(drained, 'dual recovery');
     assert.equal(readId('completed'), running);
@@ -291,6 +491,12 @@ async function probe() {
   }
   for (const table of ['CronConcurrencyLeases', 'CronConcurrencyWaiters'])
     assert.equal(one('SELECT COUNT(*) AS n FROM ' + table).n, 0);
+  fs.writeFileSync(
+    root + '/native-cutoff',
+    JSON.stringify({ since, launches: starts.length }),
+  );
+  // Rebuild from the latest definitions, never restore the stale command.
+  db.exec("UPDATE Crontabs SET command='task restored' WHERE id=201");
   console.log(
     'POWER_RESULT ' +
       JSON.stringify({

@@ -16,6 +16,10 @@ pub(super) fn enabled() -> bool {
     env::var("QL_RUST_STARTUP").as_deref() == Ok("1")
 }
 
+pub(super) fn returning() -> bool {
+    enabled() && env::var("QL_RUST_ROLLBACK").as_deref() == Ok("1")
+}
+
 pub(super) fn check(db: &Connection) -> Result<()> {
     if !enabled() {
         if db.query_row(
@@ -30,7 +34,8 @@ pub(super) fn check(db: &Connection) -> Result<()> {
         return Ok(());
     }
     if !durable::enabled()
-        || env::var("QL_RUST_CRON_HANDOFF").as_deref() != Ok("node")
+        || env::var("QL_RUST_CRON_HANDOFF").as_deref()
+            != Ok(if returning() { "node" } else { "standalone" })
         || env::var_os("QL_RUST_BOOT_ID").is_none()
     {
         return Err("incomplete production scheduler configuration".into());
@@ -126,6 +131,29 @@ pub(super) fn withdraw(db: &Connection, path: &Path, spool: Option<&Spool>) -> R
     let dir = spool
         .map(|s| s.directory().to_string_lossy().into_owned())
         .unwrap_or_default();
+    // Rollback may only resume an existing, journalled owner. A changed
+    // crontab is never a valid target, even if no daemon is running.
+    if returning() {
+        let current = spool.map(Spool::read).transpose()?.flatten();
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM RustCronProduction WHERE id=1 AND directory=?1
+             AND (?2 IS NULL OR ?2 IS original OR ?2 IS installed OR ?2 IS pending))",
+            params![dir, current],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err("unknown rollback plan or scheduler directory".into());
+        }
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM Crontabs WHERE isDisabled IS NOT 1
+            AND schedule GLOB '@once *' AND NOT EXISTS(SELECT 1 FROM RustCronSpecial
+            WHERE kind='once' AND (epoch=Crontabs.id||':'||substr(schedule,7)
+            OR epoch=Crontabs.id||':'||substr(schedule,7)||'000')))",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err("pending timed once cannot be handed to Node".into());
+        }
+    }
     // A legacy wrapper inserts a random ID *before* acquiring its permit.
     // Fence that insert in the same transaction that establishes our floor.
     tx.execute_batch(

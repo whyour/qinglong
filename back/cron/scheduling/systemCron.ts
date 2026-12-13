@@ -34,7 +34,13 @@ export class SystemCronAdapter {
   ) {
     const rules: SystemRule[] = [];
     var crontab_string = '';
-    crons.forEach((tab) => {
+    // crontabs() sorts by mutable execution status. Both rollback reads
+    // must produce the same bytes while the replay queue drains.
+    const ordered =
+      process.env.QL_RUST_ROLLBACK === '1'
+        ? [...crons].sort((a, b) => (a.id ?? 0) - (b.id ?? 0))
+        : crons;
+    ordered.forEach((tab) => {
       if (
         tab.isDisabled === 1 ||
         isNodeCron(tab) ||
@@ -75,6 +81,12 @@ export class SystemCronAdapter {
     try {
       const system = mode() === 'system';
       const db = CrontabModel.sequelize!;
+      if (system && config.dbPath) {
+        const { nodePlan } = await import('./nativeRollback');
+        const next = await nodePlan(db, crontab_string);
+        if (next === null) return;
+        crontab_string = next;
+      }
       const plan = system ? await stageSystemPlan(db, rules) : undefined;
       if (!system) await suspendSystemPlan(db);
       await writeFileWithLock(config.crontabFile, crontab_string);

@@ -61,8 +61,9 @@ export class HealthService {
 
     try {
       if (
-        !(await cronClient.readiness.check()) ||
-        (nativeStartup && !(await nativeHealthy()))
+        !(await (nativeStartup
+          ? nativeHealthy()
+          : cronClient.readiness.check()))
       ) {
         status.services.grpc = false;
         status.status = 'error';

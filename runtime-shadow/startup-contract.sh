@@ -2,12 +2,12 @@
 # Run on env-access dev only. Pass a fresh staging directory as cwd.
 set -euo pipefail
 : "${QL_DEV_FIXTURE:?isolated dev staging directory required}"
-[[ "$PWD" == "$QL_DEV_FIXTURE" && "$PWD" == /tmp/ql-startup.* ]]
+[[ "$PWD" == "$QL_DEV_FIXTURE" && "$PWD" == /tmp/ql-standalone.* ]]
 mem=$1
 tag=$2
 [[ "$mem" == 512 || "$mem" == 1024 ]]
 [[ "$tag" =~ ^[a-z0-9]+$ ]]
-name="ql-startup-$tag-${PWD##*.}"
+name="ql-standalone-$tag-${PWD##*.}"
 name=$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')
 volume=$(mktemp -d "$PWD/$tag.XXXXXXXX")
 mkdir -p "$volume"/{db,spool,config,bin}
@@ -19,7 +19,12 @@ exec /work/musl/ld /work/musl/busybox crond "$@"
 EOF
 cat >"$volume/bin/crontab" <<'EOF'
 #!/bin/sh
-exec /work/musl/ld /work/musl/busybox crontab -c /ql/data/spool "$@"
+/work/musl/ld /work/musl/busybox crontab -c /ql/data/spool "$@" || exit $?
+# Hold the acknowledgement after the file became visible, once per fixture.
+if [ -f /ql/data/interrupt-return ] && [ "$1" = /ql/data/config/crontab.list ]; then
+  mv /ql/data/interrupt-return /ql/data/return-applied
+  sleep 120
+fi
 EOF
 cat >"$volume/bin/task" <<'EOF'
 #!/bin/sh
@@ -67,4 +72,43 @@ test -s "$volume/db/database.sqlite-journal"
 start
 probe verify
 docker exec "$cid" cat /sys/fs/cgroup/memory.events > "$tag.second"
-grep -qx 'oom_kill 0' "$tag.first" && grep -qx 'oom_kill 0' "$tag.second"
+grep -qx 'oom_kill 0' "$tag.first"
+grep -qx 'oom_kill 0' "$tag.second"
+docker rm -f "$cid" >/dev/null
+cid=
+legacy(){
+  cid=$(docker run -d "${common[@]}" "$@" -e QL_RUST_CROND_DIR=/ql/data/spool -v "$PWD/compiled:/ql/static/build:ro" "$image" -ec 'export PATH=/ql/data/bin:$PATH; exec bash /work/docker/docker-entrypoint.sh')
+}
+rollback(){
+  legacy -e QL_RUST_ROLLBACK=1 -e QL_RUST_BIN=/work/build/release/qinglong-runtime-shadow
+}
+if [[ ${QL_TEST_INTERRUPT_RETURN:-} == 1 ]]; then
+  touch "$volume/interrupt-return"
+  rollback
+  for ((i=0;i<120;i++)); do
+    [[ -e "$volume/return-applied" ]] && break
+    sleep 1
+  done
+  test -e "$volume/return-applied"
+  test -d "$volume/config/.rust-scheduler"
+  probe interrupted
+  docker exec "$cid" cat /sys/fs/cgroup/memory.events > "$tag.interrupted"
+  grep -qx 'oom_kill 0' "$tag.interrupted"
+  docker kill --signal KILL "$cid" >/dev/null
+  docker rm "$cid" >/dev/null
+  cid=
+fi
+rollback
+probe legacy
+# A transient worker crash can hide a failed plan verification.
+if grep -h -E 'http worker failed|Failed to publish crontab|Node registration failed during rollback' "$volume"/syslog/*.log; then
+  exit 1
+fi
+docker exec "$cid" cat /sys/fs/cgroup/memory.events > "$tag.rollback"
+grep -qx 'oom_kill 0' "$tag.rollback"
+docker rm -f "$cid" >/dev/null
+cid=
+legacy
+probe restart
+docker exec "$cid" cat /sys/fs/cgroup/memory.events > "$tag.restart"
+grep -qx 'oom_kill 0' "$tag.restart"

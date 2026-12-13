@@ -24,7 +24,11 @@ impl Handoff {
         let Some(mode) = env::var_os("QL_RUST_CRON_HANDOFF") else {
             return Ok(None);
         };
-        if mode != "node" || !all || env::var("QL_SCHEDULER").as_deref() != Ok("node") {
+        let standalone = mode == "standalone" && production::enabled() && !production::returning();
+        if (!standalone && mode != "node")
+            || !all
+            || env::var("QL_SCHEDULER").as_deref() != Ok("node")
+        {
             return Err(
                 "handoff requires the full native HTTP worker and QL_SCHEDULER=node".into(),
             );
@@ -50,10 +54,14 @@ impl Handoff {
             lock,
             certs: config.join("grpc"),
             database: path.to_owned(),
-            port: env::var("GRPC_PORT")?.parse()?,
+            port: if standalone {
+                0
+            } else {
+                env::var("GRPC_PORT")?.parse()?
+            },
             detached: false,
         };
-        if !scheduler(&guard.certs, Some(guard.port)).unwrap_or(false) {
+        if !standalone && !scheduler(&guard.certs, Some(guard.port)).unwrap_or(false) {
             return Err("scheduler offline".into());
         }
         // An invalid snapshot must never disarm a working scheduler.
@@ -75,7 +83,11 @@ impl Handoff {
         // The persistent launcher resumes Rust even after a lost reply.
         // Only a temporary handoff may restore the old timers on drop.
         guard.detached = !production::enabled();
-        guard.replace(&empty, 5)?;
+        // In the cold native entrypoint the primary never forks a Node
+        // scheduler. Keep both ownership locks, but do not touch the network.
+        if !standalone {
+            guard.replace(&empty, 5)?;
+        }
         Self::drained(db)?;
         Ok(Some(guard))
     }

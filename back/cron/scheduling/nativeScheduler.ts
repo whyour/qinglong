@@ -31,13 +31,14 @@ export async function nativeHealthy(): Promise<boolean> {
       },
     );
     probe.setTimeout(2000, () => probe.destroy());
+    probe.once('close', () => resolve(false));
     probe.once('error', () => resolve(false));
     probe.end();
   });
 }
 
 // Called only after the task environment and dependencies are both ready.
-// The same boot ID and startup boundary survive child and gRPC replacements.
+// The same boot ID and startup boundary survive child and HTTP worker restarts.
 export function startNativeScheduler() {
   if (!nativeStartup || worker) return;
   const binary =
@@ -59,14 +60,13 @@ export function startNativeScheduler() {
         QL_DIR: config.rootPath,
         QL_DATA_DIR: config.dataPath,
         JWT_SECRET: config.jwt.secret,
-        GRPC_PORT: String(config.grpcPort),
         QlBaseUrl: '/',
         QL_RUST_PARENT_PID: String(process.pid),
         QL_SCHEDULER: 'node',
         QL_RUST_SCHEDULER: 'native',
         QL_RUST_CRON_IDS: 'all',
         QL_RUST_DURABLE: '1',
-        QL_RUST_CRON_HANDOFF: 'node',
+        QL_RUST_CRON_HANDOFF: 'standalone',
       },
       stdio: ['ignore', 'pipe', 'inherit'],
     },

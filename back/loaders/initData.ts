@@ -1,8 +1,11 @@
 import {
   nativeStartup,
-  nativeHealthy,
   startNativeScheduler,
 } from '../cron/scheduling/nativeScheduler';
+import {
+  rollbackRequested,
+  returnToNode,
+} from '../cron/scheduling/nativeRollback';
 import DependenceService from '../services/dependence';
 import { exec } from 'child_process';
 import { Container } from 'typedi';
@@ -98,7 +101,7 @@ export default async () => {
     setTimeout(async () => {
       await dependenceService.installDependenceOneByOne(docs);
 
-      if (nativeStartup) {
+      if (nativeStartup || rollbackRequested) {
         dependenciesReady();
         return;
       }
@@ -244,15 +247,31 @@ export default async () => {
 
   if (nativeStartup) {
     void installed.then(startNativeScheduler);
-    cronClient.readiness.configure(async () => {
-      if (!(await nativeHealthy()))
-        throw new Error('Native scheduler is starting');
-    });
   } else {
-    configureNodeRecovery(cronService, systemService);
+    const configure = () => configureNodeRecovery(cronService, systemService);
+    if (rollbackRequested) {
+      await installed;
+      await returnToNode(
+        CrontabModel.sequelize!,
+        cronClient.readiness,
+        async () => {
+          const { SystemCronAdapter } = await import(
+            '../cron/scheduling/systemCron'
+          );
+          await new SystemCronAdapter(Logger).publish(
+            (
+              await cronService.crontabs()
+            ).data,
+          );
+        },
+        configure,
+      );
+    } else {
+      configure();
+      await cronClient.readiness.recover();
+    }
+    await cronService.recoverQueuedTasks();
   }
-  await cronClient.readiness.recover();
-  if (!nativeStartup) await cronService.recoverQueuedTasks();
 
   const authInfo = await userService.getAuthInfo();
   await shareStore.updateAuthInfo(authInfo);

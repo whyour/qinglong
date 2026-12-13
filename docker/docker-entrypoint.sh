@@ -109,7 +109,11 @@ load_ql_envs
 export_ql_envs
 # Opt-in only. The foreground Rust child owns the existing BusyBox spool.
 # Keep the logical boot identity across PM2 worker and scheduler restarts.
-if [[ ${QL_RUST_STARTUP:-} == 1 ]]; then
+if [[ ${QL_RUST_STARTUP:-} == 1 && ${QL_RUST_ROLLBACK:-} == 1 ]]; then
+  echo "Select either native startup or rollback" >&2
+  exit 1
+fi
+if [[ ${QL_RUST_STARTUP:-} == 1 || ( ${QL_RUST_ROLLBACK:-} == 1 && -d "$dir_config/.rust-scheduler" ) ]]; then
   export QL_RUST_BIN="${QL_RUST_BIN:-$QL_DIR/bin/qinglong-runtime-shadow}"
   [[ $QL_RUST_BIN = /* && -x $QL_RUST_BIN ]] || { echo "Missing Rust scheduler binary" >&2; exit 1; }
   export QL_RUST_START_AT="$(date +%s)000"
@@ -118,8 +122,10 @@ if [[ ${QL_RUST_STARTUP:-} == 1 ]]; then
     export QL_RUST_CROND_DIR="${QL_RUST_CROND_DIR:-$(readlink -f /etc/crontabs)}"
     [[ -d $QL_RUST_CROND_DIR ]] && command -v crond >/dev/null || { echo "Missing BusyBox crond or spool" >&2; exit 1; }
   fi
-  export QL_SCHEDULER=node
-  mkdir -p "$dir_config/.rust-scheduler" || exit 1
+  if [[ ${QL_RUST_STARTUP:-} == 1 ]]; then
+    export QL_SCHEDULER=node
+    mkdir -p "$dir_config/.rust-scheduler" || exit 1
+  fi
 elif [[ -e "$dir_config/.rust-scheduler" ]]; then
   echo "Persistent Rust ownership. Restore the scheduler configuration before starting." >&2
   exit 1
@@ -160,7 +166,15 @@ if [ -z "$QL_SCHEDULER" ]; then
 fi
 
 if [ "$QL_SCHEDULER" = "system" ] && [[ ${QL_RUST_STARTUP:-} != 1 ]]; then
-  crond -f > /dev/null
+  # Native replay and the Node registration ACK precede daemon activation.
+  if [[ ${QL_RUST_ROLLBACK:-} == 1 ]]; then
+    while [[ -e "$dir_config/.rust-scheduler" ]]; do sleep 0.1; done
+  fi
+  if [[ -n ${QL_RUST_CROND_DIR:-} ]]; then
+    crond -f -c "$QL_RUST_CROND_DIR" > /dev/null
+  else
+    crond -f > /dev/null
+  fi
 else
   tail -f /dev/null
 fi
