@@ -99,9 +99,29 @@ db="$QL_DATA_DIR/db/database.sqlite"
 
 独立监听器的 `/api/logs` 和 `/open/logs` 复用目录版本、文件下载和范围请求处理。分页按文件名倒序，旧树按文件创建时间倒序。详情默认读末尾 256 KiB，单次最多 1 MiB。跟随模式用与 Node 相同的设备号、inode 和最多 4 MiB 原始字节校验游标。游标仅在两端看到同一文件身份时可直接续读，轮转或重写会触发重读。保留 256 个已验证的文件尾位置，最多 30 秒，不缓存日志正文。旧版单文件路径返回业务码 410。
 
-手动清理沿用 `/api/system/storage-retention` 下的 config、preview 和 cleanup。只允许当前面板会话或 `/open` 下具备 system 权限的内置 system 应用。零天表示停用该类清理，执行必须确认 `CLEAN`。按本地日历计算阈值，过期历史、待补统计的关联信息和保留边界在同一事务内更新。目录仅限数据目录中 dep_cache 下的 node 和 python3，拒绝缓存根软链接。缓存清除和可选的 VACUUM 在提交后执行，失败时数据库可能已完成清理，重试前先预览。原生调度结算尚未接入，检测到待回放的退出回执时，涉及历史或统计的清理返回 503，保留数据和回执。仍须由原调度器完成结算。
+手动清理沿用 `/api/system/storage-retention` 下的 config、preview 和 cleanup。只允许当前面板会话或 `/open` 下具备 system 权限的内置 system 应用。零天表示停用该类清理，执行必须确认 `CLEAN`。按本地日历计算阈值，过期历史、待补统计的关联信息和保留边界在同一事务内更新。目录仅限数据目录中 dep_cache 下的 node 和 python3，拒绝缓存根软链接。缓存清除和可选的 VACUUM 在提交后执行，失败时数据库可能已完成清理，重试前先预览。涉及历史或统计时，先在同一写事务中重放退出回执，再清理过期记录。发现无法确认的回执或回执集合变化时回滚并返回 503。预览不写库，也不消费回执。
 
-`GET /api/health` 使用镜像中的 `/usr/bin/curl`、HTTP/2 和 `config/grpc` 下的客户端证书访问本机 `GRPC_PORT`（默认 5500）。服务名固定为 scheduler，避免递归请求 HTTP。只有收到 SERVING 和成功的 gRPC 结束状态才返回 200。探测结果在进程内复用 100 毫秒。启动时记录 Rust 可执行文件的 SHA-256，构建时可提供 `QL_RUST_SOURCE_COMMIT`。Linux 中 memory.used 和 memory.total 分别表示当前进程的 RSS 和虚拟地址空间字节数，无法直接和 V8 堆比较。真实调度服务的空计划回归覆盖双向 TLS 和断线恢复。生产启动仍需将计划与并发配置恢复完成纳入就绪判定。
+`GET /api/health` 使用镜像中的 `/usr/bin/curl`、HTTP/2 和 `config/grpc` 下的客户端证书访问本机 `GRPC_PORT`（默认 5500）。服务名固定为 scheduler，避免递归请求 HTTP。只有收到 SERVING 和成功的 gRPC 结束状态才返回 200。探测结果在进程内复用 100 毫秒。启动时记录 Rust 可执行文件的 SHA-256，构建时可提供 `QL_RUST_SOURCE_COMMIT`。Linux 中 memory.used 和 memory.total 分别表示当前进程的 RSS 和虚拟地址空间字节数，无法直接和 V8 堆比较。普通影子实例仅探测，不接管调度计划。
+
+### 调度恢复实验
+
+仅在隔离副本中使用。数据库需已执行 develop 的迁移。使用同一份配置、时区与数据目录，启动原版 gRPC 调度服务，停止旧面板对计划的写入。以下命令会改写数据库、替换整个调度计划，可能执行已接收但尚未启动的任务。不可在生产面板旁并行开启。
+
+```sh
+export QL_DIR=/work/fixture QL_DATA_DIR=/work/fixture/data
+export QL_SHADOW_BIN=runtime-shadow/target/release/qinglong-runtime-shadow
+"$QL_SHADOW_BIN" --recover-exits "$QL_DATA_DIR/db/database.sqlite"
+QL_RUST_SCHEDULER=restore QL_SCHEDULER=node \
+  "$QL_SHADOW_BIN" --http "$QL_DATA_DIR/db/database.sqlite" 5700
+```
+
+独立回放命令输出扫描文件数 `publications`、待确认的执行数 `unresolved` 、重新排队的手动任务数 `requeued` 和延迟回收的文件数 `deferred`。存在待确认执行时以非零退出，已核实的结果仍可提交。以执行 ID 关联时间、退出码或信号。旧格式需有对应观测，带校验的冲突证据会撤销原统计并保留争议记录。停止请求仍在核实子进程时暂缓结算。
+
+独立恢复会检查手动提交的 `.unstarted` 证明。只有监护进程已经退出、证明与进程出生时间和启动标识匹配、命令未开始且未取消，才恢复队列并释放对应租约。已标记重启又缺少证明的死亡进程保留未知结果，取消请求单独结算。不会主动认领活进程。SQLite 提交前不回收文件，Rust 回收者对数据库目录的锁持有至提交后的文件处理结束。回放要求 Linux 上的目录锁与同文件系统原子移动，跨挂载点回收可能延迟。
+
+恢复模式在共享计划锁内检查 gRPC 服务、重放退出回执、读取并发配置和任务规则。使用 `setConcurrency` 与 `addCron(replace=true)`，包括空计划。只有调度器明确指出的无效规则才会从重试中剔除，对应任务不更新保存状态。收到确认、再次检查调度服务及数据库快照后才报告就绪。健康请求检测到断线会触发重新注册。未就绪时每秒重试，恢复后不轮询，未被探针观察到的短暂重启仍有漏检风险。
+
+定时器、实际启动、并发队列、已接收任务续跑仍由 develop 调度器处理。尚未接管系统 crond、开机或一次性计划、活进程认领与生产启动。测试在独立临时目录内启动真实调度器，要求 Linux、Python 3 和上面的 curl 环境。指定下节的基线和 `QL_SHADOW_BIN` 后执行 `node -r ts-node/register/transpile-only runtime-shadow/scheduler-contract.test.cjs`。
 
 ## 逐接口验收
 

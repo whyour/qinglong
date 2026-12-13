@@ -1,0 +1,539 @@
+//! Read supervisor evidence under a database write transaction. No file is
+//! reclaimed until COMMIT. A killed collector leaves a Node-readable name.
+use super::{files, scripts::Directory};
+use ring::digest::{SHA256, digest};
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{self, Read},
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
+
+#[path = "launch_recovery.rs"]
+mod launch_recovery;
+#[path = "settlement.rs"]
+mod settlement;
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Exit {
+    outcome: String,
+    time: i64,
+}
+impl Exit {
+    fn code(&self) -> Option<i64> {
+        self.outcome.parse().ok()
+    }
+    fn signal(&self) -> Option<&str> {
+        self.code().is_none().then_some(&self.outcome)
+    }
+    fn checksum(&self, id: &str) -> String {
+        let tuple = json!([id, self.code(), self.signal(), self.time]);
+        data_encoding::HEXLOWER.encode(digest(&SHA256, tuple.to_string().as_bytes()).as_ref())
+    }
+    fn valid(&self) -> bool {
+        (1..=8_640_000_000_000_000).contains(&self.time)
+            && (self
+                .code()
+                .is_some_and(|c| (0..=255).contains(&c) && c.to_string() == self.outcome)
+                || self.outcome.strip_prefix("SIG").is_some_and(|s| {
+                    !s.is_empty()
+                        && s.bytes()
+                            .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+                }))
+    }
+}
+fn valid_id(s: &str) -> bool {
+    (1..=120).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+fn metadata(id: &str, name: &str) -> Option<Exit> {
+    let text = name.strip_prefix(&format!(".pending.{id}.full-"))?;
+    let mut parts = text.split('-');
+    let outcome = parts.next()?;
+    let end = parts.next()?;
+    let hash = parts.next()?;
+    let nonce = parts.next()?;
+    if parts.next().is_some()
+        || nonce.is_empty()
+        || !nonce
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || !end.bytes().all(|b| b.is_ascii_digit())
+        || end.len() > 16
+    {
+        return None;
+    }
+    let exit = Exit {
+        outcome: outcome.into(),
+        time: end.parse().ok()?,
+    };
+    (exit.valid() && exit.checksum(id) == hash).then_some(exit)
+}
+fn decode(id: &str, bytes: &[u8]) -> Option<(Exit, bool)> {
+    if bytes.len() > 1024 {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    let outcome = match (value.get("code")?, value.get("signal")?) {
+        (Value::Null, Value::String(s)) if s.starts_with("SIG") => s.clone(),
+        (n, Value::Null) => n.as_i64()?.to_string(),
+        _ => return None,
+    };
+    let exit = Exit {
+        outcome,
+        time: value.get("time")?.as_i64()?,
+    };
+    if !exit.valid() {
+        return None;
+    }
+    if value.get("version").is_none() && value.get("checksum").is_none() {
+        return (value.as_object()?.len() == 3).then_some((exit, false));
+    }
+    (value["version"] == 1 && value["checksum"] == exit.checksum(id)).then_some((exit, true))
+}
+fn legacy_slot(id: &str, name: &str, exit: &Exit) -> bool {
+    if name == id
+        || name.starts_with(".claim.")
+        || name.starts_with(".collecting.")
+        || name.starts_with(".retiring.")
+    {
+        return true;
+    }
+    let Some(nonce) = name.strip_prefix(&format!(".pending.{id}.l-{}-", &exit.checksum(id)[..32]))
+    else {
+        return false;
+    };
+    nonce.len() == 24
+        && nonce
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[derive(Default)]
+struct Evidence {
+    verified: BTreeSet<Exit>,
+    legacy: Option<Exit>,
+    damaged: bool,
+    canonical: bool,
+    sample: Option<i64>,
+}
+impl Evidence {
+    fn add(&mut self, id: &str, name: &str, bytes: &[u8]) -> bool {
+        let named = metadata(id, name);
+        if let Some(exit) = &named {
+            let content=json!({"code":exit.code(),"signal":exit.signal(),"time":exit.time,"version":1,"checksum":exit.checksum(id)}).to_string();
+            if content.as_bytes().starts_with(bytes) {
+                self.verified.insert(exit.clone());
+                return true;
+            }
+        }
+        match decode(id, bytes) {
+            Some((exit, true)) => {
+                self.verified.insert(exit);
+                self.verified.extend(named);
+                true
+            }
+            Some((exit, false)) if legacy_slot(id, name, &exit) => {
+                if self.legacy.as_ref().is_some_and(|old| old != &exit) {
+                    self.damaged = true;
+                    return false;
+                }
+                self.legacy = Some(exit);
+                true
+            }
+            _ => {
+                self.damaged = true;
+                false
+            }
+        }
+    }
+}
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+struct Witness {
+    dir: PathBuf,
+    slot: String,
+    name: String,
+    id: String,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+}
+impl Witness {
+    fn stamp(&self, m: &fs::Metadata) -> bool {
+        self.dev == m.dev()
+            && self.ino == m.ino()
+            && self.len == m.len()
+            && self.mtime == (m.mtime(), m.mtime_nsec())
+    }
+    fn read(&self, root: &Path) -> io::Result<Vec<u8>> {
+        let d = Directory::open(root, &self.dir)?;
+        let f = files::regular(&d.path().join(&self.slot))?;
+        if !self.stamp(&f.metadata()?) {
+            return Err(io::Error::other("receipt changed"));
+        }
+        let mut buf = Vec::new();
+        f.take(1025).read_to_end(&mut buf)?;
+        Ok(buf)
+    }
+    fn retire(&self, root: &Path, bytes: &[u8]) -> io::Result<()> {
+        let d = Directory::open(root, &self.dir)?;
+        let source = d.path().join(&self.slot);
+        if !self.stamp(&fs::symlink_metadata(&source)?) {
+            return Ok(());
+        }
+        // A writable publisher may reuse the original name. Move it to a unique
+        // recovery slot first, then verify the entry we actually captured.
+        let db = Directory::open(root, Path::new(""))?;
+        let nonce = super::account::uuid().ok_or_else(|| io::Error::other("random"))?;
+        let target = if metadata(&self.id, &self.name).is_some() {
+            let prefix = self.name.rsplit_once('-').unwrap().0;
+            format!("{prefix}-r_{}", &nonce.replace('-', "")[..16])
+        } else if let Some((exit, false)) = decode(&self.id, bytes) {
+            format!(
+                ".pending.{}.l-{}-{}",
+                self.id,
+                &exit.checksum(&self.id)[..32],
+                &nonce.replace('-', "")[..24]
+            )
+        } else {
+            format!(".pending.{}.r-{nonce}", self.id)
+        };
+        let dest = db.path().join(target);
+        capture(&source, &dest)?;
+        let fence = |dir: &Directory| fs::File::open(dir.path())?.sync_all();
+        fence(&db)?;
+        fence(&d)?;
+        let mut actual = vec![];
+        let f = files::regular(&dest)?;
+        if !self.stamp(&f.metadata()?) {
+            return Ok(());
+        }
+        f.take(1025).read_to_end(&mut actual)?;
+        if actual == bytes && self.stamp(&fs::symlink_metadata(&dest)?) {
+            fs::remove_file(&dest)?;
+            fence(&db)?;
+        }
+        Ok(())
+    }
+}
+#[cfg(target_os = "linux")]
+fn capture(source: &Path, dest: &Path) -> io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let from = CString::new(source.as_os_str().as_bytes())?;
+    let to = CString::new(dest.as_os_str().as_bytes())?;
+    // SAFETY: both paths are NUL-terminated and live through this call.
+    if unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+#[cfg(not(target_os = "linux"))]
+fn capture(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+fn scan(root: &Path) -> io::Result<BTreeSet<Witness>> {
+    let mut found = BTreeSet::new();
+    let mut pending = vec![PathBuf::new(), PathBuf::from("cron-exits")];
+    while let Some(path) = pending.pop() {
+        let d = match Directory::open(root, &path) {
+            Ok(d) => d,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let in_db = path.as_os_str().is_empty();
+        let parent = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let claim = parent.starts_with(".claim") || parent.starts_with(".pending.");
+        for entry in fs::read_dir(d.path())? {
+            let entry = entry?;
+            let Ok(slot) = entry.file_name().into_string() else {
+                continue;
+            };
+            if in_db && !slot.starts_with(".pending.") {
+                continue;
+            }
+            if !claim
+                && !in_db
+                && parent == "cron-exits"
+                && entry.file_type()?.is_dir()
+                && (slot == ".reclaim"
+                    || slot.starts_with(".claim.")
+                    || slot.starts_with(".claim-bound.")
+                    || slot.starts_with(".pending."))
+            {
+                pending.push(path.join(slot));
+                continue;
+            }
+            let name = if claim {
+                if !matches!(slot.as_str(), "receipt" | ".pending.claimed") {
+                    return Err(io::Error::other("unexpected claim"));
+                }
+                parent
+            } else {
+                &slot
+            };
+            let id = if parent == "cron-exits"
+                && let Some((id, _)) = launch_recovery::proof(name)
+            {
+                id
+            } else if valid_id(name) {
+                name
+            } else {
+                let mut parts = name.split('.');
+                if parts.next() != Some("")
+                    || !matches!(
+                        parts.next(),
+                        Some(
+                            "claim"
+                                | "claim-bound"
+                                | "pending"
+                                | "published"
+                                | "retiring"
+                                | "collecting"
+                        )
+                    )
+                {
+                    return Err(io::Error::other("unknown publication"));
+                }
+                let id = parts
+                    .next()
+                    .filter(|id| valid_id(id))
+                    .ok_or_else(|| io::Error::other("invalid id"))?;
+                if parts.next().is_none() {
+                    return Err(io::Error::other("invalid publication"));
+                }
+                id
+            };
+            let m = fs::symlink_metadata(entry.path())?;
+            if !m.is_file() {
+                return Err(io::Error::other("not a receipt"));
+            }
+            found.insert(Witness {
+                dir: path.clone(),
+                slot: slot.clone(),
+                name: name.to_owned(),
+                id: id.to_owned(),
+                dev: m.dev(),
+                ino: m.ino(),
+                len: m.len(),
+                mtime: (m.mtime(), m.mtime_nsec()),
+            });
+        }
+    }
+    Ok(found)
+}
+struct Sample {
+    path: PathBuf,
+    slot: String,
+    time: i64,
+    identity: (u64, u64),
+}
+impl Sample {
+    fn retire(&self) -> io::Result<()> {
+        let pinned = Directory::open(&self.path, Path::new(""))?;
+        let file = pinned.path().join(&self.slot);
+        let f = files::regular(&file)?;
+        let mut text = String::new();
+        f.take(14).read_to_string(&mut text)?;
+        let m = fs::symlink_metadata(&file)?;
+        if (m.dev(), m.ino()) == self.identity && text == self.time.to_string() {
+            fs::remove_file(file)?;
+        }
+        Ok(())
+    }
+}
+fn sample(id: &str) -> Option<Sample> {
+    let dir = PathBuf::from(std::env::var_os("QL_DIR")?).join(".tmp");
+    let pinned = Directory::open(&dir, Path::new("")).ok()?;
+    let slot = format!("cron-start-{id}");
+    let f = files::regular(&pinned.path().join(&slot)).ok()?;
+    let m = f.metadata().ok()?;
+    let mut text = String::new();
+    f.take(14).read_to_string(&mut text).ok()?;
+    if text.len() != 13 || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(Sample {
+        path: dir,
+        slot,
+        time: text.parse().ok()?,
+        identity: (m.dev(), m.ino()),
+    })
+}
+
+// SQLite releases its writer lock at COMMIT. Keep the next Rust collector
+// out of the namespace until all post-commit moves finish. Unlike a marker
+// file, this advisory lock needs no free inode and expires on SIGKILL.
+fn collector(dir: &Path) -> io::Result<fs::File> {
+    use std::{
+        fs::TryLockError,
+        time::{Duration, Instant},
+    };
+    let pinned = Directory::open(dir, Path::new(""))?;
+    let file = fs::File::open(pinned.path())?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+pub(super) struct Batch {
+    _guard: fs::File,
+    samples: Vec<Sample>,
+    root: PathBuf,
+    files: BTreeSet<Witness>,
+    retired: Vec<(Witness, Vec<u8>)>,
+    unresolved: usize,
+}
+impl Batch {
+    pub(super) fn replay(tx: &Transaction, dir: &Path) -> Result<Self> {
+        let guard = collector(dir)?;
+        let files = scan(dir)?;
+        let mut groups = BTreeMap::<&str, Evidence>::new();
+        let mut copies = vec![];
+        for witness in &files {
+            // Manual launch proofs belong to startup recovery, never to retention.
+            if launch_recovery::proof(&witness.name).is_some() {
+                continue;
+            }
+            let bytes = witness.read(dir)?;
+            let group = groups.entry(&witness.id).or_default();
+            group.canonical |= witness.id == witness.name;
+            if group.add(&witness.id, &witness.name, &bytes) {
+                copies.push((witness, bytes))
+            }
+        }
+        let mut samples = vec![];
+        let mut settled = BTreeSet::new();
+        let mut unresolved = 0;
+        for (id, mut evidence) in groups {
+            let start = sample(id);
+            evidence.sample = start.as_ref().map(|s| s.time);
+            if settlement::apply(tx, id, &evidence)? {
+                if let Some(s) = start {
+                    samples.push(s);
+                }
+                settled.insert(id);
+            } else {
+                unresolved += 1;
+            }
+        }
+        let retired = copies
+            .into_iter()
+            .filter(|(w, _)| settled.contains(w.id.as_str()))
+            .map(|(w, b)| (w.clone(), b))
+            .collect();
+        Ok(Self {
+            root: dir.to_owned(),
+            _guard: guard,
+            samples,
+            files,
+            retired,
+            unresolved,
+        })
+    }
+    pub(super) fn ready(&self) -> bool {
+        self.unresolved == 0
+    }
+    pub(super) fn unchanged(&self) -> bool {
+        scan(&self.root).is_ok_and(|files| self.files == files)
+    }
+    pub(super) fn finish(self) -> Value {
+        let mut deferred = 0;
+        for sample in self.samples {
+            if let Err(e) = sample.retire()
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                deferred += 1;
+            }
+        }
+        for (w, bytes) in self.retired {
+            if let Err(e) = w.retire(&self.root, &bytes)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                deferred += 1;
+            }
+        }
+        json!({"publications":self.files.len(),"unresolved":self.unresolved,"deferred":deferred})
+    }
+}
+
+pub(crate) fn recover(path: &Path) -> Result<Value> {
+    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.busy_timeout(std::time::Duration::from_secs(2))?;
+    db.execute_batch("PRAGMA synchronous=EXTRA; PRAGMA foreign_keys=ON;")?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let batch = Batch::replay(&tx, path.parent().ok_or("missing database directory")?)?;
+    let gates = launch_recovery::recover(&tx, &batch)?;
+    if !batch.unchanged() {
+        return Err("receipt set changed".into());
+    }
+    tx.commit()?;
+    let resumed = gates.len();
+    let deferred = gates
+        .into_iter()
+        .filter(|w| launch_recovery::retire(&batch, w).is_err())
+        .count();
+    let mut result = batch.finish();
+    result["requeued"] = json!(resumed);
+    result["deferred"] = json!(deferred + result["deferred"].as_u64().unwrap_or(0) as usize);
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn version_and_metadata_bind_the_exact_tuple() {
+        let id = "node-1";
+        let exit = Exit {
+            outcome: "SIGTERM".into(),
+            time: 1700000000123,
+        };
+        let hash = exit.checksum(id);
+        let name = format!(".pending.{id}.full-SIGTERM-1700000000123-{hash}-ab");
+        let raw =
+            json!({"code":null,"signal":"SIGTERM","time":exit.time,"version":1,"checksum":hash})
+                .to_string();
+        assert_eq!(decode(id, raw.as_bytes()), Some((exit.clone(), true)));
+        assert_eq!(decode("other", raw.as_bytes()), None);
+        for n in 0..=raw.len() {
+            let mut e = Evidence::default();
+            assert!(e.add(id, &name, &raw.as_bytes()[..n]));
+            assert!(e.verified.contains(&exit))
+        }
+        assert!(!Evidence::default().add(id, &name, b"broken"));
+    }
+    #[test]
+    fn reject_malformed_receipts() {
+        for bytes in [
+            r#"{"code":256,"signal":null,"time":100}"#,
+            r#"{"code":0,"signal":"SIGTERM","time":100}"#,
+            r#"{"code":0,"signal":null,"time":100,"extra":0}"#,
+        ] {
+            assert!(decode("task", bytes.as_bytes()).is_none())
+        }
+        assert!(decode("task", &[b' '; 1025]).is_none());
+        assert!(!valid_id("../trigger"))
+    }
+}

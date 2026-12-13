@@ -15,6 +15,10 @@ pub(crate) mod initialization;
 mod open_read;
 #[path = "realtime.rs"]
 pub(crate) mod realtime;
+#[path = "receipts.rs"]
+pub(crate) mod receipts;
+#[path = "scheduler.rs"]
+mod scheduler;
 #[path = "scripts.rs"]
 pub(crate) mod scripts;
 use super::{ApiResult, Database, PanelJson, open, record, views};

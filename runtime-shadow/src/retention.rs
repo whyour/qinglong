@@ -276,37 +276,6 @@ impl Cutoffs {
     }
 }
 
-// Until the scheduler's receipt settlement transaction is native, leave both
-// the evidence and all visible history untouched when a replay may be due.
-fn replay_required(db: &Path) -> io::Result<bool> {
-    for entry in fs::read_dir(db)? {
-        if entry?
-            .file_name()
-            .as_encoded_bytes()
-            .starts_with(b".pending.")
-        {
-            return Ok(true);
-        }
-    }
-    let exits = db.join("cron-exits");
-    match fs::symlink_metadata(&exits) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e),
-        Ok(meta) if !meta.is_dir() => return Ok(true),
-        _ => (),
-    }
-    for entry in fs::read_dir(exits)? {
-        let entry = entry?;
-        if entry.file_name() != ".reclaim"
-            || !entry.file_type()?.is_dir()
-            || fs::read_dir(entry.path())?.next().is_some()
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 fn configure(tx: &rusqlite::Transaction, p: &Policy) -> rusqlite::Result<Value> {
     let (id, raw): (i64, Option<String>) = tx.query_row(
         "SELECT id,info FROM Auths WHERE type='systemConfig' LIMIT 1",
@@ -365,22 +334,30 @@ fn execute(path: &Path, writer: Writer, action: &str, p: Policy) -> Reply {
         }
         "preview" => cutoffs.preview(&tx, &p, &cache).map_err(|_| failure())?,
         "cleanup" => {
-            let check_exits = || -> Result<(), Response> {
-                if (p.history > 0 || p.stats > 0)
-                    && replay_required(dbdir).map_err(|_| failure())?
-                {
-                    return Err(message(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "Pending scheduler exit settlement",
-                    ));
-                }
-                Ok(())
+            let busy = || {
+                message(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Pending scheduler exit settlement",
+                )
             };
-            check_exits()?;
+            let receipts = if p.history > 0 || p.stats > 0 {
+                let batch =
+                    super::super::receipts::Batch::replay(&tx, dbdir).map_err(|_| busy())?;
+                if !batch.ready() {
+                    return Err(busy());
+                }
+                Some(batch)
+            } else {
+                None
+            };
             let (runs, stats, triggers) = cutoffs.prune(&tx, &p).map_err(|_| failure())?;
-            // Filesystem writers can publish while SQLite is pruning a large table.
-            check_exits()?;
+            if receipts.as_ref().is_some_and(|b| !b.unchanged()) {
+                return Err(busy());
+            }
             tx.commit().map_err(|_| failure())?;
+            if let Some(batch) = receipts {
+                batch.finish();
+            }
             cache.clear(&p.caches).map_err(|_| failure())?;
             let compact = p.compact && (runs + stats + triggers) > 0;
             if compact {

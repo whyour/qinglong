@@ -155,6 +155,17 @@ async fn detail(State(db): State<Database>, Query(query): Query<DetailQuery>) ->
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [mode, path] = args.as_slice()
+        && mode == "--recover-exits"
+    {
+        let result =
+            panel::receipts::recover(Path::new(path)).map_err(|_| "exit recovery failed")?;
+        println!("{result}");
+        if result["unresolved"] != 0 {
+            return Err("unresolved supervisor receipts".into());
+        }
+        return Ok(());
+    }
     if let [mode, path, rest @ ..] = args.as_slice()
         && (mode == "--system-token" || mode == "--init-apps")
     {
@@ -180,7 +191,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         ),
         _ => {
             return Err(
-                "usage: qinglong-runtime-shadow [--panel] DATABASE | --http DATABASE PORT | --init-apps DATABASE | --system-token DATABASE [--renew]".into(),
+                "usage: qinglong-runtime-shadow [--panel] DATABASE | --http DATABASE PORT | --recover-exits DATABASE | --init-apps DATABASE | --system-token DATABASE [--renew]".into(),
             );
         }
     };

@@ -38,6 +38,25 @@ impl Lock {
     }
 
     fn at(path: PathBuf, retries: usize, max_wait: Duration) -> io::Result<Self> {
+        Self::lease(path, retries, max_wait, STALE)
+    }
+    pub(in crate::panel) fn scheduler(config: &Path) -> io::Result<Self> {
+        if !fs::symlink_metadata(config)?.is_dir() {
+            return Err(io::Error::other("invalid scheduler directory"));
+        }
+        Self::lease(
+            config.join("crontab.list.scheduler.lock"),
+            50,
+            Duration::from_millis(100),
+            Duration::from_secs(30),
+        )
+    }
+    fn lease(
+        path: PathBuf,
+        retries: usize,
+        max_wait: Duration,
+        stale: Duration,
+    ) -> io::Result<Self> {
         let mut wait = Duration::from_millis(50);
         for retry in 0..=retries {
             match fs::create_dir(&path) {
@@ -51,7 +70,7 @@ impl Lock {
                     if !meta.is_dir() {
                         return Err(err);
                     }
-                    if meta.modified()?.elapsed().is_ok_and(|age| age > STALE) {
+                    if meta.modified()?.elapsed().is_ok_and(|age| age > stale) {
                         if let Ok(current) = fs::symlink_metadata(&path)
                             && identity(&current) == identity(&meta)
                             && current.modified()? == meta.modified()?
