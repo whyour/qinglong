@@ -64,7 +64,14 @@ if role=='develop':
     (base/'session').write_text(token)
     api('system/config/panel-title','PUT',{'panelTitle':'before'},token)
     api('crons','POST',{'command':'task test','name':'before','schedule':'@once'},token)
+    sub=api('subscriptions','POST',{'type':'file','alias':'upgrade','name':'original','url':'https://example.invalid/upgrade.sh','schedule_type':'crontab','schedule':'0 0 1 1 *','autoAddCron':False,'autoDelCron':False},token)
+    (base/'sub-id').write_text(str(sub['id']))
 token=(base/'session').read_text()
+sub_id=int((base/'sub-id').read_text())
+sub=api('subscriptions/'+str(sub_id),token=token)
+assert sub['alias']=='upgrade' and sub['name']==('original' if role in ('develop','native') else 'rust-edited')
+if role in ('rollback','restart'):
+    assert sub['is_disabled']==1 and sub['autoDelCron']==0
 assert api('user',token=token)['username']=='initial'
 assert api('system/config',token=token)['info']['panelTitle']==('before' if role in ('develop','native') else 'after')
 db=sqlite3.connect(base/'db/database.sqlite')
@@ -73,17 +80,24 @@ assert row
 if native:
     api('system/config/panel-title','PUT',{'panelTitle':'after'},token)
     api('crons/pin','PUT',[row[0]],token)
+    assert db.execute('SELECT due FROM RustSubscriptionClock WHERE id=?',(sub_id,)).fetchone()
+    api('subscriptions','PUT',{'id':sub_id,'name':'rust-edited','alias':sub['alias'],'type':sub['type'],'url':sub['url']},token)
+    api('subscriptions/disable','PUT',[sub_id],token)
+    assert not db.execute('SELECT due FROM RustSubscriptionClock WHERE id=?',(sub_id,)).fetchone()
+    assert not db.execute('SELECT id FROM RustSubscriptionQueue').fetchone()
     (base/'session').write_text(token)
 if role in ('rollback','restart'):
     assert row[1]==1
     assert not db.execute("SELECT 1 FROM sqlite_master WHERE name IN ('RustCronFence','RustCronProduction','RustCronRollback')").fetchone()
 if role=='restart':
+    api('subscriptions','DELETE',[sub_id],token)
+    assert not db.execute('SELECT 1 FROM Subscriptions WHERE id=?',(sub_id,)).fetchone()
     api('user/logout','POST',{},token)
     try:api('user',token=token)
     except HTTPError as e:assert e.code==401
     else:raise AssertionError('revoked session accepted')
 assert db.execute('pragma integrity_check').fetchone()[0]=='ok'
-print(role,'session, configuration, plan and database OK')
+print(role,'session, configuration, subscription, plan and database OK')
 PY
   docker exec "$cid" cat /sys/fs/cgroup/memory.events > "$volume/$role.events"
   grep -qx 'oom_kill 0' "$volume/$role.events"

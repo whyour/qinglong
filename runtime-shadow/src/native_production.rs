@@ -33,6 +33,12 @@ pub(super) fn check(db: &Connection) -> Result<()> {
         }
         return Ok(());
     }
+    if returning()
+        && db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='RustSubscriptionQueue')",[],|r|r.get::<_,bool>(0))?
+        && db.query_row("SELECT EXISTS(SELECT 1 FROM RustSubscriptionQueue)",[],|r|r.get::<_,bool>(0))?
+    {
+        return Err("cannot return unresolved subscriptions to Node".into());
+    }
     if !durable::enabled()
         || env::var("QL_RUST_CRON_HANDOFF").as_deref()
             != Ok(if returning() { "node" } else { "standalone" })

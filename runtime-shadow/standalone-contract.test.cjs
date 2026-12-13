@@ -2,15 +2,8 @@
 // gate's results and the cron suites are checked independently before joining.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
-const { once } = require('node:events');
-const { randomBytes } = require('node:crypto');
-const { DatabaseSync } = require('node:sqlite');
 const test = require('node:test');
-const { setTimeout: sleep } = require('node:timers/promises');
-const { createInterface } = require('node:readline');
 const base = process.env.QL_PANEL_BASELINE_ROOT;
 const file = process.env.QL_DEFAULT_REPORT;
 const out = process.env.QL_STANDALONE_REPORT;
@@ -29,105 +22,8 @@ test(
     assert.equal(summary.nativeSuccess, 67);
     const key = (r) => r.method + ' ' + r.path;
     assert.equal(new Set(routes.map(key)).size, routes.length);
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'panel-route-'));
-    const env = {
-      QL_DIR: dir,
-      QL_DATA_DIR: dir,
-      JWT_SECRET: randomBytes(32).toString('hex'),
-      NODE_ENV: 'production',
-      BIND_HOST: '127.0.0.1',
-      LANG: 'en_US.UTF-8',
-      TZ: 'UTC',
-      QlBaseUrl: '/',
-    };
-    Object.assign(process.env, env);
-    for (const folder of [
-      'config/.rust-scheduler',
-      'static/dist',
-      'db',
-      'shell/preload',
-      'back/shared',
-      '.tmp',
-    ])
-      fs.mkdirSync(path.join(dir, folder), { recursive: true });
-    for (const f of [
-      'shell/cron-command.py',
-      'back/shared/managedExit.cjs',
-      'version.yaml',
-    ])
-      fs.copyFileSync(path.join(base, f), path.join(dir, f));
-    fs.symlinkSync(path.join(base, 'cli'), path.join(dir, 'cli'));
-    fs.writeFileSync(path.join(dir, '.env'), '');
-    fs.writeFileSync(path.join(dir, 'static/dist/index.html'), 'fixture');
-    const database = path.join(dir, 'db/database.sqlite');
-    const child = spawn(process.env.QL_SHADOW_BIN, ['--http', database, '0'], {
-      env: {
-        ...process.env,
-        QL_RUST_PANEL: '1',
-        QL_RUST_STARTUP: '1',
-        QL_RUST_SCHEDULER: 'native',
-        QL_RUST_CRON_IDS: 'all',
-        QL_RUST_DURABLE: '1',
-        QL_RUST_CRON_HANDOFF: 'standalone',
-        QL_SCHEDULER: 'node',
-        QL_RUST_BOOT_ID: 'fixture',
-        QL_RUST_START_AT: String(Date.now()),
-      },
-      stdio: ['ignore', 'pipe', 'inherit'],
-    });
-    let db, reference;
-    const exited = once(child, 'exit');
-    t.after(async () => {
-      db?.close();
-      await reference?.stop();
-      if (child.exitCode === null) child.kill();
-      await exited;
-      fs.rmSync(dir, { recursive: true, force: true });
-    });
-    const [line] = await Promise.race([
-      once(createInterface({ input: child.stdout }), 'line'),
-      exited.then(() => {
-        throw Error('standalone startup failed');
-      }),
-    ]);
-    const rust = 'http://' + line;
-    const call = async (addr, url, method = 'GET', body, token, extra = {}) => {
-      const response = await fetch(addr + url, {
-        method,
-        headers: {
-          ...extra,
-          ...(token ? { authorization: 'Bearer ' + token } : {}),
-          ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
-        },
-        body: body === undefined ? undefined : JSON.stringify(body),
-        signal: AbortSignal.timeout(9000),
-      });
-      const text = await response.text();
-      return { status: response.status, body: text ? JSON.parse(text) : null };
-    };
-    for (let i = 0; i < 60; i++) {
-      if ((await call(rust, '/api/health')).status === 200) break;
-      await sleep(100);
-    }
-    const account = {
-      username: 'isolated',
-      password: randomBytes(24).toString('hex'),
-    };
-    assert.equal(
-      (await call(rust, '/api/user/init', 'PUT', account)).body.code,
-      200,
-    );
-    const token = (await call(rust, '/api/user/login', 'POST', account)).body
-      .data.token;
-    db = new DatabaseSync(database);
-    db.exec(`PRAGMA busy_timeout=3000;
- INSERT INTO Dependences(id,name,type,log,status,createdAt,updatedAt) VALUES (50,'local-dep',0,'[]',7,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
- INSERT INTO Subscriptions(id,name,url,alias,type,status,is_disabled,createdAt,updatedAt) VALUES (51,'local-sub','https://example.invalid','fixture','file',1,1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
- INSERT INTO Crontabs(id,name,command,schedule,isDisabled,status,labels,createdAt,updatedAt) VALUES(53,'test-task','task example','@once',0,1,'["sample","sample"]',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
- INSERT INTO CrontabStats(ref_id,date,run_count,success_count,fail_count,total_time,max_time,createdAt,updatedAt) VALUES(53,date('now'),4,3,1,18,8,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);`);
-    reference = await require('./reference-panel.cjs')(base);
-    await reference.language('en');
-    const node = 'http://127.0.0.1:' + reference.port;
+    const context = await require('./standalone-fixture.cjs')(t);
+    const { dir, db, node, rust, call, token } = context;
     const seen = new Map();
     const mark = (k, what) => {
       assert.ok(
@@ -519,13 +415,7 @@ test(
     );
     // Keep gaps explicit. New routes and broken successes cannot silently
     // turn into expected rejections. Never run a real update or fetch.
-    const sub = {
-      name: 'fixture',
-      type: 'file',
-      alias: 'fixture',
-      schedule_type: 'crontab',
-      url: 'https://example.invalid/fixture',
-    };
+    await require('./subscription-contract.cjs')(t, context, mark);
     const dep = { name: 'local-dep', type: 0 };
     const unavailable = {
       'POST /api/dependencies/refresh': { type: 'nodejs' },
@@ -533,13 +423,6 @@ test(
       'PUT /api/dependencies': { ...dep, id: 50 },
       'PUT /api/dependencies/reinstall': [50],
       'PUT /api/dependencies/cancel': [50],
-      'POST /api/subscriptions': sub,
-      'PUT /api/subscriptions': { ...sub, id: 51 },
-      'PUT /api/subscriptions/run': [51],
-      'PUT /api/subscriptions/stop': [51],
-      'PUT /api/subscriptions/enable': [51],
-      'PUT /api/subscriptions/disable': [51],
-      'DELETE /api/subscriptions': [51],
       'PUT /api/system/config/log-remove-frequency': { logRemoveFrequency: 7 },
       'PUT /api/system/config/node-mirror': {
         nodeMirror: 'https://example.invalid',

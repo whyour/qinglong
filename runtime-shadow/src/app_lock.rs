@@ -33,6 +33,14 @@ impl Lock {
         Self::at(dir.join(".apps-state.lock"), 12, Duration::from_secs(3))
     }
 
+    pub(in crate::panel) fn subscription(data: &Path) -> io::Result<Self> {
+        Self::lease(
+            data.join("scripts.subscriptions.lock"),
+            50,
+            Duration::from_millis(100),
+            Duration::from_secs(30),
+        )
+    }
     pub(in crate::panel) fn script(path: PathBuf) -> io::Result<Self> {
         Self::at(path, 20, Duration::from_millis(250))
     }

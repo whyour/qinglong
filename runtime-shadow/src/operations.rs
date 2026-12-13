@@ -22,6 +22,8 @@ use std::{
 mod catalog;
 #[path = "dashboard.rs"]
 mod dashboard;
+#[path = "subscriptions.rs"]
+pub(crate) mod subscriptions;
 #[path = "system_logs.rs"]
 mod system_logs;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -205,6 +207,13 @@ async fn handle(State(db): State<Database>, request: Request) -> Response {
             let tx = conn.transaction()?;
             return c.dispatch(&tx);
         }
+        let lock = if c.path == "/api/subscriptions" {
+            Some(crate::panel::applications::app_lock::Lock::subscription(
+                &c.data,
+            )?)
+        } else {
+            None
+        };
         let mut db = open_writer(&db.path)?;
         let tx = begin(&mut db)?;
         let Some(session) = &c.session else {
@@ -215,7 +224,13 @@ async fn handle(State(db): State<Database>, request: Request) -> Response {
         }
         let output = c.dispatch(&tx)?;
         if output["code"] == 200 {
+            if let Some(guard) = lock.as_ref() {
+                guard.check()?;
+            }
             tx.commit()?;
+            if c.path == "/api/subscriptions/stop" && !subscriptions::wait_for_stop(&db, &c)? {
+                return Ok(json!({"code":503,"message":"Subscription stop is still pending"}));
+            }
         }
         Ok(output)
     })
@@ -225,7 +240,10 @@ async fn handle(State(db): State<Database>, request: Request) -> Response {
             let status = match v["code"].as_u64() {
                 Some(501) => StatusCode::NOT_IMPLEMENTED,
                 Some(401) => return crate::panel::denied("invalid_token"),
+                Some(409) => StatusCode::CONFLICT,
+                Some(503) => StatusCode::SERVICE_UNAVAILABLE,
                 Some(404) => StatusCode::NOT_FOUND,
+                Some(400) if v["message"] == "param schedule error" => StatusCode::OK,
                 Some(400) => StatusCode::BAD_REQUEST,
                 _ => StatusCode::OK,
             };

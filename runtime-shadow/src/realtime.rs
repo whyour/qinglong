@@ -307,6 +307,9 @@ pub(super) fn mount(api: Router<Database>, sessions: Sessions) -> Router<Databas
         peers: Default::default(),
         wake: Default::default(),
     };
+    if crate::bootstrap::enabled() {
+        super::operations::subscriptions::connect(hub.clone());
+    }
     api.layer(Extension(hub.clone()))
         .layer(middleware::from_fn_with_state(hub.clone(), after_write))
         .merge(sockjs::routes(hub))

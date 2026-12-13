@@ -41,6 +41,9 @@ use tokio::{
     task::JoinSet,
 };
 
+pub(crate) fn next_subscription(rule: &str, after: i64) -> Option<i64> {
+    Calendar::parse(rule)?.next(after)
+}
 pub(crate) fn preview() -> Result<()> {
     for line in io::stdin().lock().lines() {
         let v: Value = serde_json::from_str(&line?)?;
@@ -407,6 +410,7 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
     let mut inherited = execution::settle(path, &mut db, &scope, &owner)?;
     let mut timers = Timers::load(&mut db, &scope, &owner, &Timers::default(), all)?;
     manual::restore(&mut db, &scope, &owner)?;
+    let mut subscriptions = crate::panel::operations::subscriptions::Worker::start(&mut db, path)?;
     if rollback && spool.is_some() {
         // The target gRPC worker is still empty and crond is held by the
         // entrypoint. Publish the system file *before* releasing any live
@@ -452,6 +456,10 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
                     settle = true;
                     break;
                 }
+            }
+            if (refresh || stopping) && let Some(worker)=subscriptions.as_mut(){
+                let v=version(&db)?;
+                worker.tick(&mut db,v,stopping)?;
             }
             if refresh && !stopping {
                 refresh = false;

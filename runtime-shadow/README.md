@@ -28,7 +28,7 @@ for mem in 512 1024; do
 done
 ```
 
-前者拦截 PATH 中的 node 和 pm2，检查 PID 1、前端前缀、缓存、gzip、鉴权、健康、强杀后补跑、退出结算及快照冲突拒绝启动。后者在同一卷上经过 develop、Rust、显式回退和正常 Node 重启，核对会话、配置、任务、撤销、交接表清理和 SQLite 完整性。
+前者拦截 PATH 中的 node 和 pm2，检查 PID 1、前端前缀、缓存、gzip、鉴权、健康、强杀后补跑、退出结算及快照冲突拒绝启动。后者在同一卷上经过 develop、Rust、显式回退和正常 Node 重启，核对会话、配置、任务、订阅、撤销、交接表清理和 SQLite 完整性。
 
 在上述规格的测试容器内，沿用下文差分套件的 develop 参考目录、测试依赖、模拟通知及 TLS 环境。每档在单独目录保存观测文件。`QL_TEST_MEMORY` 的值与容器上限一致，单位 MiB。先生成默认清单，再逐套运行实际原生调度测试。最后合并证据并按方法和路径检查余下 96 条。测试中的 Node 是参考服务和测试驱动。独立启动另由上述脚本验证。
 
@@ -48,6 +48,16 @@ node -r ts-node/register/transpile-only runtime-shadow/standalone-contract.test.
 ```
 
 检查脚本通过仅表示观测符合当前清单。设置 `QL_REQUIRE_STANDALONE=1` 后，脚本先写报告，有任何局部覆盖、只有 Rust 证据或未实现的接口就失败。默认 `migration-gate.cjs --require-native` 的严格判定保持独立。分类和边界见[替换清单](NODE-PANEL-COVERAGE.md)。
+
+### 订阅调度与执行
+
+在 `QL_RUST_PANEL=1` 下，文件与公开仓库订阅使用同一个 Rust 计时器。新增、修改、普通删除沿用 `scripts.subscriptions.lock` 协调配置写入。登录会话、订阅行、下一次时间和队列的更新在 SQLite 事务内完成。服务直接向 `ql raw` 或 `ql repo` 传入参数及 `SUB_ID`，响应中的 `command` 仅用于显示。订阅前后钩子仍按 Shell 语义执行。需要镜像提供原有的 ql、Shell、Git、Python 等任务依赖。
+
+- `RustSubscriptionClock` 保存每条有效计划的下一次时间。启停和修改在同一事务里撤下或重排。启动时从当前订阅重建计划，停机期间的每个周期不逐次重放。
+- `RustSubscriptionQueue` 与普通任务分开限流，并发上限沿用 develop 的在线 CPU 数和 4 两者中的较大值。同一订阅的重复执行请求合并。未领取的请求重启后继续执行。停止请求在本进程内终止所持有的进程组并等待子进程回收，数据库记录的 PID 不用于发信号。
+- 队列的 `started` 为 0 表示未领取，1 表示已领取，重启时未结算的 1 转为 2。此时无法确认上次拉取、文件更新或钩子的结果，拒绝重跑、删除和状态覆盖，阻止直接交回 Node。需在隔离副本中按订阅 ID、执行日志和实际文件核对，尚无自动对账功能。领取提交与子进程真正启动之间仍有中断窗口。
+- 普通删除仅删除订阅配置。私有仓库的凭据和 SSH 配置、`force=true` 级联删除关联任务和共享存储仍未移植，对未支持的操作返回 501。已有私有订阅不会在 Rust 模式中自动执行。切换前须盘点这些配置。
+- 在配置好上述参考环境的禁网容器里，可单独运行 `node -r ts-node/register/transpile-only runtime-shadow/subscription-contract.cjs`。用回环 HTTP 服务验证 develop 下载脚本和两份落盘文件。仓库测试核对 argv，长任务使用可停止的替身。尚未验证外部 Git 服务和自动增删脚本任务。
 
 ## 独立 HTTP 和混合面板
 

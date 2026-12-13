@@ -1,8 +1,8 @@
 //! Catalog query and state transitions for existing develop records.
 use super::*;
 const DEP: &str = "id,name,type,timestamp,status,log,remark,createdAt,updatedAt";
-const SUB: &str = "id,name,url,schedule,interval_schedule,type,whitelist,blacklist,status,dependences,extensions,sub_before,sub_after,branch,pull_type,pull_option,pid,is_disabled,log_path,schedule_type,alias,proxy,autoAddCron,autoDelCron,createdAt,updatedAt";
-fn item(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+pub(super) const SUB: &str = "id,name,url,schedule,interval_schedule,type,whitelist,blacklist,status,dependences,extensions,sub_before,sub_after,branch,pull_type,pull_option,pid,is_disabled,log_path,schedule_type,alias,proxy,autoAddCron,autoDelCron,createdAt,updatedAt";
+pub(super) fn item(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let mut v = crate::record(row)?;
     for key in ["log", "interval_schedule", "pull_option"] {
         if let Some(s) = v[key].as_str() {
@@ -11,7 +11,7 @@ fn item(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     }
     Ok(v)
 }
-fn ids(v: &Value) -> bool {
+pub(super) fn ids(v: &Value) -> bool {
     v.as_array()
         .is_some_and(|a| !a.is_empty() && a.iter().all(|n| n.as_i64().is_some_and(|i| i > 0)))
 }
@@ -133,10 +133,16 @@ pub(super) fn serve(db: &Connection, c: &Call) -> Result<Value> {
         )?;
         return Ok(success(Value::Array(results)));
     }
+    if !dep && tail != "/status" {
+        return subscriptions::write(db, c, tail);
+    }
     if !dep && tail == "/status" {
         let list = &c.body["ids"];
         if !ids(list) {
             return Ok(invalid());
+        }
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM RustSubscriptionQueue WHERE id IN (SELECT value FROM json_each(?1)))",[list.to_string()],|r|r.get::<_,bool>(0))?{
+            return Ok(json!({"code":409,"message":"Subscription is busy"}));
         }
         let Some(status) = c.body["status"]
             .as_str()
