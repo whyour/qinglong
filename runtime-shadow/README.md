@@ -187,6 +187,20 @@ QL_SCHEDULER=node GRPC_PORT=5500 QL_RUST_CRON_HANDOFF=node \
 
 尚未接管系统 crond、`crontab.list` 文件发布、开机和一次性调度、生产入口、异常退出时的 Node 报告器。新增或启用特殊计划返回 409。在同一隔离环境执行 `node -r ts-node/register/transpile-only runtime-shadow/plans-contract.test.cjs`，测试会启动真实 develop gRPC 调度器、Rust 服务和临时任务，退出后销毁副本。
 
+### 任务执行历史、日志和状态回执
+
+原生 HTTP 调度模式还注册下列 6 条接口，前缀和权限与周期计划相同。读取依据任务 ID 限制实例和触发记录的归属。写入必须在接管范围内。未设置 `QL_RUST_SCHEDULER=native` 时保留原有路由行为。
+
+| 方法 | 路径 | 兼容行为 |
+| --- | --- | --- |
+| GET | `/:id/instances` | 默认返回全部实例，仅 `paged=true` 启用分页或指定 ID 的查询。暂未确认退出时隐藏结束时间和退出码 |
+| GET | `/:id/triggers` | 按时间和 ID 定位下一页，或按 ID 列表查询。保留队列等待时间、冲突和待确认状态 |
+| GET | `/:id/daily-results` | 按服务本地日期读取最近七天。分别返回实际退出、统计入账和补录次数 |
+| GET | `/:id/log`、`/:id/logs` | 读取日志片段及同目录文件列表。单个日志可指定实例或触发 ID，两者均经校验后优先按实例读取。支持 UTF-8 字节游标、文件重写和路径切换 |
+| PUT | `/status` | 处理带执行标识的回执和旧版 PID 回调。任务、实例、触发记录和统计在同一 SQLite 写事务中更新。重复回执不能重复入账，监护进程持有的任务仍由监护进程结算 |
+
+在隔离 dev 副本中运行 `node -r ts-node/register/transpile-only runtime-shadow/events-contract.test.cjs`。可通过 `QL_TEST_ZONE` 指定时区。测试将 develop 原版 Express 路由与 Rust 指向相同临时数据库，读取比较响应，写入使用独立的任务行比较持久化结果。另测回执并发重试、写统计失败时整笔回滚、强杀后重放及跨任务日志隔离。无效请求主要比对 HTTP 状态码，尚未逐字段对齐全部 Joi 错误正文。测试范围不含系统 crond 的生产接线。
+
 ## 逐接口验收
 
 将 `QL_PANEL_BASELINE_ROOT` 指向已按基线锁文件安装依赖的独立 develop 检出。以下命令启动独立 Node 基线进程、混合面板和回环 Rust 服务。所有断言通过后，会为基线的每条业务路由记录混合与原生的匿名拒绝结果、原生响应状态码和通过断言的业务成功样本。原生验收要求 HTTP 200、业务码 200、结果非 false，且受保护路径必须与基线的未登录响应一致。账户写入另行核对 SQLite 副本和会话效果。

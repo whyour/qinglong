@@ -766,6 +766,11 @@ test(
           "INSERT INTO CronTriggers(id,cron_id,source,state,reason,resume_pending,scheduled_at,observed_at,queued_at,finished_at) VALUES($1,101,'node','skipped','restart',1,$2,$2,$2,$2)",
           [slot, now],
         );
+        // Build the Node reference from the committed input, before recovery
+        // starts changing the same database. Verify the stored JSON separately.
+        const planned = await CrontabModel.findByPk(101);
+        assert.deepEqual(planned.extra_schedules, [{ schedule: '0 0 2 1 *' }]);
+        const expected = nodeCron(planned, makeCommand(planned));
         grpc = new GrpcServerService();
         const port = await grpc.initialize();
         config.grpcPort = port;
@@ -782,11 +787,14 @@ test(
         assert.deepEqual([...scheduleStacks.keys()], ['101']);
         assert.equal(scheduleStacks.get('101').length, 2);
         assert.equal(limit.cronConcurrency, 2);
-        const planned = await CrontabModel.findByPk(101);
         assert.deepEqual(requests.at(-1), {
           replace: true,
-          crons: [nodeCron(planned, makeCommand(planned))],
+          crons: [expected],
         });
+        const [stored] = await sql(
+          'SELECT CAST(extra_schedules AS TEXT) AS schedules FROM Crontabs WHERE id=101',
+        );
+        assert.deepEqual(JSON.parse(stored.schedules), planned.extra_schedules);
         assert.equal(
           (
             await sql(

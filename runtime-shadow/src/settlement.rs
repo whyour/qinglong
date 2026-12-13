@@ -103,7 +103,16 @@ impl Run {
         Ok(())
     }
     fn credit(&self, tx: &Transaction, id: &str, state: &str, end: i64) -> Result<()> {
-        let elapsed = end.saturating_sub(self.start).max(0);
+        self.credit_duration(tx, id, state, end, end.saturating_sub(self.start).max(0))
+    }
+    fn credit_duration(
+        &self,
+        tx: &Transaction,
+        id: &str,
+        state: &str,
+        end: i64,
+        elapsed: i64,
+    ) -> Result<()> {
         tx.execute("INSERT INTO CrontabStats(ref_id,date,run_count,success_count,fail_count,total_time,max_time,fixed_max_time,createdAt,updatedAt)
  SELECT ?1,date(?2/1000,'unixepoch','localtime'),1,?3,?4,?5,?5,
  CASE WHEN EXISTS(SELECT 1 FROM CronLegacyExitBookings WHERE trigger_id=?6) THEN 0 ELSE ?5 END,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP
@@ -301,6 +310,26 @@ fn finish(
     time: i64,
     changed: bool,
 ) -> Result<bool> {
+    settle(
+        tx,
+        id,
+        run,
+        state,
+        time,
+        changed,
+        time.saturating_sub(run.start).max(0),
+    )
+}
+
+fn settle(
+    tx: &Transaction,
+    id: &str,
+    run: &Run,
+    state: &str,
+    time: i64,
+    changed: bool,
+    elapsed: i64,
+) -> Result<bool> {
     update_instance(
         tx,
         id,
@@ -316,16 +345,74 @@ fn finish(
  (last_instance_id=(SELECT instance_id FROM CronTriggers WHERE id=?4) OR
  (last_instance_id IS NULL AND (SELECT instance_id FROM CronTriggers WHERE id=?4)=
  (SELECT id FROM RunningInstances WHERE cron_id=?2 ORDER BY started_at DESC,id DESC LIMIT 1)))",
-            params![
-                time.saturating_sub(run.start).max(0) / 1000,
-                run.task,
-                run.start / 1000,
-                id
-            ],
+            params![elapsed / 1000, run.task, run.start / 1000, id],
         )?;
     }
     if tx.execute("UPDATE CronTriggers SET counted=1,exit_pending=NULL WHERE id=?1 AND counted=0 AND started_at IS NOT NULL AND state IN('finished','failed','stopped')",[id])?==1{
- run.credit(tx,id,state,time)?;
+ run.credit_duration(tx,id,state,time,elapsed)?;
  }
     Ok(true)
+}
+
+// A shell can publish the wrapper's log but only an unowned execution may
+// settle from its HTTP callback. Managed executions need supervisor evidence.
+pub(in crate::panel) fn shell_exit(
+    tx: &Transaction,
+    id: &str,
+    task: i64,
+    code: Option<i64>,
+    stopped: bool,
+    elapsed: Option<i64>,
+    reported_end: Option<i64>,
+    now: i64,
+) -> Result<()> {
+    let row = tx
+        .query_row(
+            "SELECT cron_id,source,started_at,coalesce(stop_requested,0)
+        FROM CronTriggers WHERE id=?1 AND cron_id=?2 AND owner IS NULL AND started_at IS NOT NULL
+        AND NOT EXISTS(SELECT 1 FROM CronBoundExitConflicts WHERE trigger_id=?1)",
+            params![id, task],
+            Run::row,
+        )
+        .optional()?;
+    let Some(run) = row else { return Ok(()) };
+    if run.stopped
+        && tx.execute(
+            "UPDATE CronTriggers SET
+        exit_code=CASE WHEN stop_exit_at IS NULL THEN ?2 ELSE exit_code END,
+        stop_exit_at=coalesce(stop_exit_at,?3)
+        WHERE id=?1 AND state='running' AND instance_id IN
+        (SELECT instance_id FROM CronStopRequests WHERE targets IS NOT NULL AND signalled=1)",
+            params![id, code, reported_end.unwrap_or(now)],
+        )? != 0
+    {
+        return Ok(());
+    }
+    let state = if run.stopped || stopped {
+        "stopped"
+    } else {
+        match code {
+            None => "unknown",
+            Some(0) => "finished",
+            Some(_) => "failed",
+        }
+    };
+    let changed=tx.execute("UPDATE CronTriggers SET state=?2,reason=?3,exit_code=?4,
+        finished_at=coalesce(CASE WHEN ?5>=started_at THEN ?5 END,CASE WHEN state='unknown' THEN finished_at END,?6)
+        WHERE id=?1 AND (state IN ('running','queued') OR (state='unknown' AND ?2<>'unknown'))",
+        params![id,state,run.stopped.then_some("cancelled"),code,reported_end,now])?>0;
+    let Some((state,end,counted))=tx.query_row(
+        "SELECT state,finished_at,counted FROM CronTriggers WHERE id=?1 AND finished_at IS NOT NULL",
+        [id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,bool>(2)?))).optional()? else{return Ok(())};
+    if state == "unknown" {
+        return update_instance(tx, id, 4);
+    }
+    if !matches!(state.as_str(), "finished" | "failed" | "stopped") {
+        return Ok(());
+    }
+    let duration = elapsed
+        .unwrap_or_else(|| end.saturating_sub(run.start))
+        .max(0);
+    settle(tx, id, &run, &state, end, changed && !counted, duration)?;
+    Ok(())
 }

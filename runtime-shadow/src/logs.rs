@@ -5,6 +5,9 @@ use super::{directory::Browser, *};
 use axum::extract::State;
 #[path = "log_chunk.rs"]
 mod chunk;
+#[path = "cron_logs.rs"]
+mod cron;
+pub(in crate::panel) use cron::routes as cron_logs;
 
 #[derive(Clone)]
 struct Logs {

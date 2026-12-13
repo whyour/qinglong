@@ -1,9 +1,13 @@
 //! The authenticated HTTP listener sends commands to the only owner of the
 //! timer lock. There is no second listener or unauthenticated IPC endpoint.
+#[path = "native_history.rs"]
+mod history;
 #[path = "native_plans.rs"]
 mod plans;
 #[path = "native_queries.rs"]
 mod queries;
+#[path = "native_status.rs"]
+mod status;
 use super::{Result, Selection, execution::Paths, manual, stop};
 use crate::{
     Database, PanelJson,
@@ -31,6 +35,7 @@ pub(crate) struct Request {
 enum Action {
     Probe,
     Edit(Writer, plans::Change),
+    Report(Writer, Box<status::Report>),
     Submit(Writer, Selection),
     Stop(Writer, Selection, Option<i64>, Option<String>, bool),
     Poll(Vec<i64>),
@@ -138,6 +143,7 @@ pub(super) fn handle(
             }
             Action::Poll(ids) => return stop::poll(db, ids),
             Action::Edit(w, change) => (w, &change.ids),
+            Action::Report(w, report) => (w, &report.ids),
             Action::Submit(_, _) if !ready => return Ok(Reply::unavailable()),
             Action::Submit(w, ids) | Action::Stop(w, ids, ..) => (w, ids),
         };
@@ -164,6 +170,7 @@ pub(super) fn handle(
                 }
                 response
             }
+            Action::Report(_, report) => report.apply(&tx, paths)?,
             Action::Submit(..) => Reply::new(manual::submit(&tx, ids, owner)?),
             Action::Stop(_, _, instance, key, en) => {
                 stop::request(&tx, ids, *instance, key.as_deref(), *en, paths)?
@@ -190,14 +197,19 @@ pub(super) fn handle(
     });
     let _ = reply.send(result);
     (
-        changed && matches!(action, Action::Submit(..) | Action::Edit(..)),
+        changed
+            && matches!(
+                action,
+                Action::Submit(..) | Action::Edit(..) | Action::Report(..)
+            ),
         changed && matches!(action, Action::Stop(..)),
     )
 }
 pub(crate) fn routes() -> Router<Database> {
-    let mut app = Router::new();
+    let mut app = crate::panel::scripts::cron_logs();
     for base in ["/api/crons", "/open/crons"] {
-        app = plans::routes(app, base)
+        app = history::routes(plans::routes(app, base), base)
+            .route(&format!("{base}/status"), put(status::report))
             .route(&format!("{base}/run"), put(batch))
             .route(&format!("{base}/stop"), put(batch))
             .route(

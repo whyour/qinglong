@@ -145,7 +145,9 @@ pub(crate) async fn validate_body(
             (request.method(), cron),
             (
                 &Method::PUT,
-                Some("" | "/run" | "/stop" | "/pin" | "/unpin" | "/enable" | "/disable")
+                Some(
+                    "" | "/run" | "/stop" | "/pin" | "/unpin" | "/enable" | "/disable" | "/status"
+                )
             ) | (&Method::POST | &Method::DELETE, Some("" | "/labels"))
         )
         || (super::super::data::namespace(request.uri().path()).is_some()

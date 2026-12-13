@@ -8,6 +8,7 @@ mod download;
 mod edit;
 #[path = "logs.rs"]
 mod logs;
+pub(in crate::panel) use logs::cron_logs;
 #[derive(Clone)]
 pub(crate) struct HistoryError;
 #[path = "script_runner.rs"]
@@ -164,6 +165,12 @@ pub(super) fn unknown(body: &Value, source: &str, known: &[&str]) -> Result<(), 
         return Err(invalid(source, key, format!("\"{key}\" is not allowed")));
     }
     Ok(())
+}
+
+// Numeric query parameters are converted before integer validation in Joi.
+pub(crate) fn query_integer(raw: &str) -> Option<i64> {
+    let n = raw.trim().parse::<f64>().ok()?;
+    (n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0).then_some(n as i64)
 }
 
 pub(super) fn query(uri: &Uri) -> Value {
