@@ -20,7 +20,7 @@ pub(super) fn proof(name: &str) -> Option<(&str, &str)> {
 
 // A PID alone is never evidence of a process birth. Leave live processes
 // alone even when a file with the expected digest already exists.
-fn dead_owner(identity: &str) -> io::Result<Option<u32>> {
+pub(in crate::panel) fn dead_owner(identity: &str) -> io::Result<Option<u32>> {
     let mut parts = identity.split(':');
     let (Some("crond"), Some(pid), Some(start), Some(boot), None) = (
         parts.next(),

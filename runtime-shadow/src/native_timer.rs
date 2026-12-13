@@ -1,0 +1,339 @@
+//! Independent experimental worker. Registration is by explicit task ID.
+//! Uses develop's existing SQLite schema and supervisor authorization pipe.
+#[path = "calendar.rs"]
+mod calendar;
+#[path = "native_execution.rs"]
+mod execution;
+#[path = "native_queue.rs"]
+mod queue;
+
+use super::{Result, command, receipts};
+use calendar::Calendar;
+use ring::digest::{SHA256, digest};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use serde_json::{Value, json};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet, BinaryHeap},
+    fs,
+    io::{self, BufRead},
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    task::JoinSet,
+};
+
+pub(crate) fn preview() -> Result<()> {
+    for line in io::stdin().lock().lines() {
+        let v: Value = serde_json::from_str(&line?)?;
+        let count = v["count"].as_u64().unwrap_or(1).min(1000);
+        let mut after = v["after"].as_i64().ok_or("missing cursor")?;
+        let mut slots = vec![];
+        if let Some(rule) = v["schedule"].as_str().and_then(Calendar::parse) {
+            for _ in 0..count {
+                let Some(slot) = rule.next(after) else { break };
+                slots.push(slot);
+                after = slot;
+            }
+        }
+        println!("{}", json!(slots));
+    }
+    Ok(())
+}
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+fn slot_id(id: i64, index: usize, rule: &str, time: i64) -> String {
+    let tuple = json!([id.to_string(), index, rule, time]).to_string();
+    data_encoding::HEXLOWER.encode(digest(&SHA256, tuple.as_bytes()).as_ref())
+}
+#[derive(Debug, PartialEq)]
+struct Task {
+    id: i64,
+    command: String,
+    rules: Vec<String>,
+    revision: i64,
+    catchup: i64,
+    wait: i64,
+    skip_pending: bool,
+    multiple: bool,
+}
+impl Task {
+    fn load(db: &Connection, id: i64) -> Result<Option<Self>> {
+        let task = db
+            .query_row(
+                "SELECT * FROM Crontabs WHERE id=?1 AND isDisabled IS NOT 1
+ AND schedule IS NOT NULL AND schedule NOT GLOB '@boot*' AND schedule NOT GLOB '@once*'",
+                [id],
+                |r| {
+                    let revision = r.get::<_, Option<u64>>("recovery_from")?;
+                    let mut rules = vec![r.get("schedule")?];
+                    if let Some(raw) = r.get::<_, Option<String>>("extra_schedules")? {
+                        let extra: Option<Vec<Value>> = serde_json::from_str(&raw)
+                            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                        for item in extra.unwrap_or_default() {
+                            rules.push(
+                                item["schedule"]
+                                    .as_str()
+                                    .ok_or(rusqlite::Error::InvalidQuery)?
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                    Ok(Self {
+                        id,
+                        command: command(r, id, revision)?,
+                        rules,
+                        revision: revision.unwrap_or_default() as i64,
+                        catchup: r
+                            .get::<_, Option<u32>>("catchup_seconds")?
+                            .unwrap_or_default() as i64
+                            * 1000,
+                        wait: r
+                            .get::<_, Option<u32>>("max_queue_wait")?
+                            .unwrap_or_default() as i64
+                            * 1000,
+                        skip_pending: r
+                            .get::<_, Option<bool>>("skip_if_pending")?
+                            .unwrap_or(false),
+                        multiple: r.get::<_, Option<i64>>("allow_multiple_instances")? == Some(1),
+                    })
+                },
+            )
+            .optional()?;
+        Ok(task)
+    }
+    fn owns(&self, id: &str, slot: i64, queued: i64) -> bool {
+        queued >= self.revision
+            && self
+                .rules
+                .iter()
+                .enumerate()
+                .any(|(i, r)| slot_id(self.id, i, r, slot) == id)
+    }
+}
+type Tasks = BTreeMap<i64, Task>;
+type Selection = BTreeSet<i64>;
+fn selected(scope: &str) -> Result<Selection> {
+    let mut ids = Selection::new();
+    for part in scope.split(',') {
+        let id: i64 = part.parse()?;
+        if id <= 0 || !ids.insert(id) {
+            return Err("expected distinct positive task IDs".into());
+        }
+    }
+    Ok(ids)
+}
+
+#[derive(Default)]
+struct Timers {
+    tasks: Tasks,
+    parsed: BTreeMap<String, Calendar>,
+    next: BinaryHeap<Reverse<(i64, i64, usize)>>,
+}
+impl Timers {
+    // Build a complete replacement before publishing. No timer is armed for a
+    // malformed rule, and no previously active timer is lost on a failed reload.
+    fn load(db: &mut Connection, scope: &Selection, owner: &str, previous: &Self) -> Result<Self> {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut result = Timers::default();
+        let at = now();
+        for &id in scope {
+            let Some(task) = Task::load(&tx, id)? else {
+                continue;
+            };
+            for (i, rule) in task.rules.iter().enumerate() {
+                if !result.parsed.contains_key(rule) {
+                    let parsed = Calendar::parse(rule)
+                        .ok_or_else(|| format!("invalid cron for task {id} rule {i}"))?;
+                    result.parsed.insert(rule.clone(), parsed);
+                }
+                let next = result.parsed[rule]
+                    .next(at)
+                    .ok_or_else(|| format!("no next slot for task {id} rule {i}"))?;
+                result.next.push(Reverse((next, id, i)));
+            }
+            result.tasks.insert(id, task);
+        }
+        queue::restore(&tx, &result.tasks, &previous.tasks, scope, owner, at)?;
+        for task in result.tasks.values() {
+            if previous.tasks.get(&task.id) == Some(task) || task.catchup == 0 || task.revision == 0
+            {
+                continue;
+            }
+            for (index, rule) in task.rules.iter().enumerate() {
+                if let Some(slot) =
+                    result.parsed[rule].latest(task.revision.max(at - task.catchup), at)
+                {
+                    queue::publish(
+                        &tx,
+                        task,
+                        &slot_id(task.id, index, rule, slot),
+                        slot,
+                        at,
+                        owner,
+                        true,
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn due(&mut self, db: &mut Connection, owner: &str, at: i64) -> Result<bool> {
+        if !self.next.peek().is_some_and(|entry| entry.0.0 <= at) {
+            return Ok(false);
+        }
+        // Only advance the heap after a successful commit. Register the whole
+        // ready burst before allocating its first permit.
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut popped = vec![];
+        let mut replacements = vec![];
+        let result = (|| -> Result<()> {
+            while let Some(&Reverse((mut time, id, i))) = self.next.peek() {
+                if time > at || replacements.len() >= 1024 {
+                    break;
+                }
+                popped.push(self.next.pop().unwrap());
+                let task = &self.tasks[&id];
+                let rule = &task.rules[i];
+                let current = Task::load(&tx, id)?.as_ref() == Some(task);
+                let mut count = 0;
+                while time <= at && count < 256 {
+                    if current {
+                        queue::publish(
+                            &tx,
+                            task,
+                            &slot_id(id, i, rule, time),
+                            time,
+                            at,
+                            owner,
+                            false,
+                        )?;
+                    }
+                    time = self.parsed[rule]
+                        .next(if current { time } else { at })
+                        .ok_or("invalid timer horizon")?;
+                    count += 1;
+                }
+                replacements.push(Reverse((time, id, i)));
+            }
+            tx.commit()?;
+            Ok(())
+        })();
+        if let Err(e) = result {
+            self.next.extend(popped);
+            return Err(e);
+        }
+        self.next.extend(replacements);
+        Ok(true)
+    }
+}
+
+pub(crate) async fn serve(path: &Path, scope: &str) -> Result<()> {
+    let scope = selected(scope)?;
+    let paths = execution::Paths::new(path)?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(path.with_extension("rust-timer.lock"))?;
+    lock.try_lock()
+        .map_err(|_| "native timer already owns this database")?;
+    let owner = queue::identity(std::process::id())?;
+    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.busy_timeout(Duration::from_secs(2))?;
+    db.execute_batch("PRAGMA synchronous=EXTRA; PRAGMA foreign_keys=ON;")?;
+    let mut hup = signal(SignalKind::hangup())?;
+    let mut term = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut inherited = execution::settle(path, &mut db, &scope, &owner)?;
+    let mut timers = Timers::load(&mut db, &scope, &owner, &Timers::default())?;
+    println!(
+        "{}",
+        json!({"ready":true,"tasks":timers.tasks.len(),"rules":timers.next.len()})
+    );
+    let mut children = JoinSet::<()>::new();
+    let mut stopping = false;
+    let mut pumping = true;
+    let mut settle = false;
+    loop {
+        let tick = async {
+            // Children of a killed worker have no local wait handle. Watch
+            // only these inherited identities and stop polling on their exit.
+            for birth in &inherited {
+                if receipts::dead_owner(birth)?.is_some() {
+                    settle = true;
+                    break;
+                }
+            }
+            if settle {
+                inherited = execution::settle(path, &mut db, &scope, &owner)?;
+                settle = false;
+                pumping = true;
+            }
+            if !stopping {
+                if timers.due(&mut db, &owner, now())? {
+                    pumping = true
+                }
+                if pumping {
+                    pumping =
+                        queue::pump(&mut db, &timers.tasks, &owner, &paths, &mut children).await?;
+                }
+            }
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        }
+        .await;
+        if let Err(err) = tick {
+            eprintln!("scheduler retry: {err}");
+            pumping = true;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        if stopping && children.is_empty() && !settle {
+            queue::shutdown(&mut db, &owner)?;
+            return Ok(());
+        }
+        let mut delay = if stopping {
+            60000
+        } else {
+            timers
+                .next
+                .peek()
+                .map_or(60000, |slot| (slot.0.0 - now()).clamp(0, 60000) as u64)
+        };
+        if !inherited.is_empty() || settle {
+            delay = delay.min(250)
+        }
+        if pumping && !stopping {
+            delay = delay.min(100)
+        }
+        tokio::select! {
+            _=term.recv()=>stopping=true,
+            _=interrupt.recv()=>stopping=true,
+            _=hup.recv(),if !stopping=>match Timers::load(&mut db,&scope,&owner,&timers){
+                Ok(new)=>{timers=new;pumping=true;println!("{}",json!({"reloaded":true,"rules":timers.next.len()}))},
+                Err(e)=>eprintln!("scheduler reload rejected: {e}"),
+            },
+            _=children.join_next(),if !children.is_empty()=>{settle=true;},
+            _=tokio::time::sleep(Duration::from_millis(delay))=>{}
+        }
+    }
+}
+
+#[test]
+fn explicit_scope_only() {
+    for bad in ["", "all", "1,0", "1,1", "-2", "1,a"] {
+        assert!(selected(bad).is_err())
+    }
+    assert_eq!(selected("1,2").unwrap().len(), 2)
+}

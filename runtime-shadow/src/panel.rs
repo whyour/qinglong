@@ -19,6 +19,7 @@ pub(crate) mod realtime;
 pub(crate) mod receipts;
 #[path = "scheduler.rs"]
 mod scheduler;
+pub(crate) use scheduler::native;
 #[path = "scripts.rs"]
 pub(crate) mod scripts;
 use super::{ApiResult, Database, PanelJson, open, record, views};

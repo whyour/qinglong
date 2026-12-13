@@ -1,0 +1,194 @@
+//! The child cannot interpret a command until the lease and PID birth
+//! identity commit together. Closing the pipe without authorization is safe.
+use super::{Result, Selection, Task, now, queue, receipts};
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
+use std::{
+    env, fs, io,
+    os::{fd::AsRawFd, unix::net::UnixStream},
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::{Child, Command},
+    task::JoinSet,
+};
+
+pub(super) struct Paths {
+    db: PathBuf,
+    supervisor: PathBuf,
+    reporter: PathBuf,
+    exits: PathBuf,
+}
+impl Paths {
+    pub(super) fn new(database: &Path) -> Result<Self> {
+        let root =
+            PathBuf::from(env::var_os("QL_DIR").ok_or("set QL_DIR to the installed runtime")?)
+                .canonicalize()?;
+        let data = env::var_os("QL_DATA_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join("data"));
+        let db = data.join("db/database.sqlite").canonicalize()?;
+        if db != database.canonicalize()? || env::var("DeployEnv").as_deref() == Ok("demo") {
+            return Err("native scheduling not allowed for this data directory".into());
+        }
+        let supervisor = root.join("shell/cron-command.py").canonicalize()?;
+        let exits = db.parent().ok_or("invalid database")?.join("cron-exits");
+        fs::create_dir_all(&exits)?;
+        if !exits.symlink_metadata()?.is_dir() {
+            return Err("invalid receipt directory".into());
+        }
+        // develop's supervisor uses the reporter only on loss of its parent
+        // or publication failure. Ordinary task launches do not start Node.
+        let reporter = root.join("back/shared/managedExit.cjs").canonicalize()?;
+        Ok(Self {
+            db,
+            supervisor,
+            reporter,
+            exits,
+        })
+    }
+}
+pub(super) struct Gate {
+    child: Child,
+    timing: tokio::net::UnixStream,
+    db: PathBuf,
+    id: String,
+    identity: String,
+    deadline: Option<i64>,
+}
+impl Gate {
+    pub(super) fn authorize(mut self, children: &mut JoinSet<()>) {
+        children.spawn(async move {
+            let mut input=self.child.stdin.take().unwrap();
+            let allowed= ||->Result<bool>{
+                let db=Connection::open_with_flags(&self.db,OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM CronTriggers t JOIN Crontabs c ON c.id=t.cron_id
+ WHERE t.id=?1 AND t.command_identity=?2 AND t.state='running' AND COALESCE(t.stop_requested,0)=0
+ AND c.isDisabled IS NOT 1 AND COALESCE(c.recovery_from,0)<=t.queued_at)",params![self.id,self.identity],|r|r.get(0))?)
+            };
+            if allowed().unwrap_or(false) && self.deadline.is_none_or(|deadline|now()<deadline){
+                let _=input.write_all(b"run\n").await;
+            }
+            drop(input);
+            let mut stamp=[0;13];
+            if self.timing.read_exact(&mut stamp).await.is_ok()
+                && let Some(time)=std::str::from_utf8(&stamp).ok().and_then(|s|s.parse::<i64>().ok())
+                && let Ok(db)=Connection::open_with_flags(&self.db,OpenFlags::SQLITE_OPEN_READ_WRITE){
+                let _=db.busy_timeout(Duration::from_millis(200));
+                let _=db.execute("UPDATE CronTriggers SET command_started_at=?3 WHERE id=?1 AND command_identity=?2 AND command_started_at IS NULL AND started_at<=?3",
+                params![self.id,self.identity,time]);
+            }
+            let _=self.child.wait().await;
+        });
+    }
+}
+
+pub(super) fn bind(
+    tx: &Transaction,
+    paths: &Paths,
+    task: &Task,
+    id: &str,
+    key: &str,
+    owner: &str,
+) -> Result<Gate> {
+    if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid slot identity".into());
+    }
+    let start = now();
+    let queued:i64=tx.query_row("UPDATE CronTriggers SET state='running',started_at=?2,
+ dequeued_at=CASE WHEN queued_at<=?2 THEN ?2 END,queue_live_context=NULL
+ WHERE id=?1 AND owner='rust-timer' AND state='queued' AND COALESCE(stop_requested,0)=0 RETURNING queued_at",
+ params![id,start],|r|r.get(0))?;
+    let (read, write) = UnixStream::pair()?;
+    read.set_nonblocking(true)?;
+    let timing = tokio::net::UnixStream::from_std(read)?;
+    let mut cmd = Command::new("python3");
+    cmd.args(["-I", "-S"])
+        .arg(&paths.supervisor)
+        .arg(&task.command)
+        .arg(std::process::id().to_string())
+        .arg(paths.exits.join(id))
+        .arg("node")
+        .arg(&paths.reporter)
+        .arg("report-start")
+        .env("QL_TRIGGER_ID", id)
+        .env("QL_SUPERVISOR_RECEIPT", "1")
+        .env("QL_SUPERVISOR_LOG_BOUND", "")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+    // SAFETY: dup2 and fcntl are async-signal-safe. The captured socket stays
+    // open through fork, and only its duplicate at descriptor 3 survives exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::dup2(write.as_raw_fd(), 3) < 0 || libc::fcntl(3, libc::F_SETFD, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = cmd.spawn()?;
+    let pid = child.id().ok_or("supervisor launch failed")?;
+    let identity = queue::identity(pid)?;
+    tx.execute("INSERT INTO CronConcurrencyLeases(trigger_id,token,owner,command_identity) VALUES(?1,?2,?3,?4)",params![id,key,owner,identity])?;
+    let seconds = start / 1000;
+    tx.execute(
+        "INSERT INTO RunningInstances(cron_id,pid,started_at,status,createdAt,updatedAt)
+ VALUES(?1,?2,?3,0,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+        params![task.id, pid, seconds],
+    )?;
+    let instance = tx.last_insert_rowid();
+    tx.execute("UPDATE CronTriggers SET command_identity=?2,process_identity=?2,instance_id=?3 WHERE id=?1",params![id,identity,instance])?;
+    tx.execute("UPDATE Crontabs SET last_instance_id=?2,last_execution_time=?3,last_running_time=NULL
+ WHERE id=?1 AND (last_execution_time IS NULL OR last_execution_time<?3 OR (last_execution_time=?3 AND (last_instance_id IS NULL OR last_instance_id<?2)))",
+ params![task.id,instance,seconds])?;
+    tx.execute(
+        "UPDATE Crontabs SET status=0,pid=?2,log_path=NULL WHERE id=?1 AND status IS NOT 3",
+        params![task.id, pid],
+    )?;
+    Ok(Gate {
+        child,
+        timing,
+        db: paths.db.clone(),
+        id: id.to_owned(),
+        identity,
+        deadline: (task.wait > 0).then(|| queued.saturating_add(task.wait)),
+    })
+}
+
+pub(super) fn settle(
+    path: &Path,
+    db: &mut Connection,
+    scope: &Selection,
+    owner: &str,
+) -> Result<Vec<String>> {
+    let mut inherited = Vec::new();
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let batch =
+        receipts::Batch::filtered(&tx, path.parent().ok_or("invalid database")?, Some(scope))?;
+    let rows=tx.prepare("SELECT id,cron_id,command_identity,COALESCE(stop_requested,0),
+ NOT EXISTS(SELECT 1 FROM CronConcurrencyLeases l WHERE l.trigger_id=t.id AND l.owner=?1) FROM CronTriggers t
+ WHERE owner='rust-timer' AND state='running' AND command_identity IS NOT NULL
+ AND NOT EXISTS(SELECT 1 FROM CronStopRequests s WHERE s.instance_id=t.instance_id AND s.targets IS NOT NULL)")?
+        .query_map([owner],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,bool>(3)?,r.get::<_,bool>(4)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, cron, birth, stop, foreign) in rows {
+        if !scope.contains(&cron) {
+            continue;
+        }
+        if receipts::dead_owner(&birth)?.is_some() {
+            batch.interrupted(&tx, &id, stop)?;
+        } else if foreign {
+            inherited.push(birth);
+        }
+    }
+    queue::reap(&tx)?;
+    if !batch.unchanged() {
+        return Err("receipt set changed".into());
+    }
+    tx.commit()?;
+    batch.finish();
+    Ok(inherited)
+}

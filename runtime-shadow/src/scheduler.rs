@@ -1,6 +1,8 @@
 //! Restore a complete replacement snapshot through develop's scheduler.
 //! Registration is explicitly opt-in: an ordinary shadow process must not
 //! own timers or modify a scheduler shared with the production HTTP worker.
+#[path = "native_timer.rs"]
+pub(crate) mod native;
 use super::{
     applications::app_lock::Lock,
     health::{Probe, rpc, scheduler},

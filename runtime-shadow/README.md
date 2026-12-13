@@ -115,13 +115,38 @@ QL_RUST_SCHEDULER=restore QL_SCHEDULER=node \
   "$QL_SHADOW_BIN" --http "$QL_DATA_DIR/db/database.sqlite" 5700
 ```
 
-独立回放命令输出扫描文件数 `publications`、待确认的执行数 `unresolved` 、重新排队的手动任务数 `requeued` 和延迟回收的文件数 `deferred`。存在待确认执行时以非零退出，已核实的结果仍可提交。以执行 ID 关联时间、退出码或信号。旧格式需有对应观测，带校验的冲突证据会撤销原统计并保留争议记录。停止请求仍在核实子进程时暂缓结算。
+独立回放命令输出扫描文件数 `publications`、待确认的执行数 `unresolved`、重新排队的手动任务数 `requeued` 和延迟回收的文件数 `deferred`。存在待确认执行时以非零退出，已核实的结果仍可提交。以执行 ID 关联时间、退出码或信号。旧格式需有对应观测，带校验的冲突证据会撤销原统计并保留争议记录。停止请求仍在核实子进程时暂缓结算。
 
 独立恢复会检查手动提交的 `.unstarted` 证明。只有监护进程已经退出、证明与进程出生时间和启动标识匹配、命令未开始且未取消，才恢复队列并释放对应租约。已标记重启又缺少证明的死亡进程保留未知结果，取消请求单独结算。不会主动认领活进程。SQLite 提交前不回收文件，Rust 回收者对数据库目录的锁持有至提交后的文件处理结束。回放要求 Linux 上的目录锁与同文件系统原子移动，跨挂载点回收可能延迟。
 
 恢复模式在共享计划锁内检查 gRPC 服务、重放退出回执、读取并发配置和任务规则。使用 `setConcurrency` 与 `addCron(replace=true)`，包括空计划。只有调度器明确指出的无效规则才会从重试中剔除，对应任务不更新保存状态。收到确认、再次检查调度服务及数据库快照后才报告就绪。健康请求检测到断线会触发重新注册。未就绪时每秒重试，恢复后不轮询，未被探针观察到的短暂重启仍有漏检风险。
 
-定时器、实际启动、并发队列、已接收任务续跑仍由 develop 调度器处理。尚未接管系统 crond、开机或一次性计划、活进程认领与生产启动。测试在独立临时目录内启动真实调度器，要求 Linux、Python 3 和上面的 curl 环境。指定下节的基线和 `QL_SHADOW_BIN` 后执行 `node -r ts-node/register/transpile-only runtime-shadow/scheduler-contract.test.cjs`。
+上述 gRPC 恢复模式下，定时器、实际启动、并发队列、已接收任务续跑仍由 develop 调度器处理。尚未接管系统 crond、开机或一次性计划、活进程认领与生产启动。测试在独立临时目录内启动真实调度器，要求 Linux、Python 3 和上面的 curl 环境。指定下节的基线和 `QL_SHADOW_BIN` 后执行 `node -r ts-node/register/transpile-only runtime-shadow/scheduler-contract.test.cjs`。
+
+### Rust 原生周期调度实验
+
+独立进程 `--native-scheduler DATABASE IDS` 只接管列出的正整数任务 ID。它会实际执行命令、写入实例和统计。先在隔离副本上停用这些任务的其他定时器，保留任务记录的启用状态。不要同时对同一批任务启用上面的整表 gRPC 注册。单实例锁仅约束使用同一路径的 Rust 计时进程，不会自动取消 Node 或系统 crond 计划。
+
+```sh
+export QL_DIR=/work/fixture QL_DATA_DIR=/work/fixture/data
+export QL_SHADOW_BIN=runtime-shadow/target/release/qinglong-runtime-shadow
+"$QL_SHADOW_BIN" --native-scheduler "$QL_DATA_DIR/db/database.sqlite" 101,102
+```
+
+要求 Linux、同一 PID 命名空间、相同的本地时区、已迁移的 SQLite 数据库、可用的 `task` 和 `ql`，以及 `QL_DIR` 中的 `shell/cron-command.py` 和 `back/shared/managedExit.cjs`。普通触发由 Rust 直接启动 Python 监护进程。监护进程遇到父进程退出或发布故障时仍用 develop 的 Node 报告器。用户任务本身也可能需要 Node。
+
+- 规则按本地时间编译，最小堆按下个时间点唤醒。保留主规则、附加规则和原有槽位 ID。重启时分别处理已接收的等待任务和补跑窗口内最近一次错过的触发。同一计划时间的重复请求由 SQLite 主键去重。
+- 复用 `CronConcurrencyWaiters` 和 `CronConcurrencyLeases`，按历史耗时和等待时间排序，等待满 30 秒后优先。手动、系统和其他调度进程共享额度。识别旧版本未建租约的存活进程及停止请求中的子进程。排队期间重新读取并发限制，满载时由进程统一轮询。空队列不轮询 SQLite。
+- 启动前先提交进程身份、租约、实例和任务状态，再通过管道授权。提交失败不会执行命令。只结算所选任务中由该实验调度器创建的回执。重启后等待仍存活的监护进程退出，缺少明确结果时保留未知状态。
+- 首次加载成功后输出 `ready`。使用 SIGHUP 重新加载同一组 ID，配置不合法时保留上次快照。变更接管范围需重启。SIGTERM 或 SIGINT 停止接收新任务，等待在途命令完成，保留未启动队列供重启恢复。进程的就绪信号独立于 HTTP 的 gRPC 健康探针。
+
+只检查日历可使用 `--cron-slots`，从标准输入逐行读取 JSON，输出毫秒时间戳数组，游标不包含自身。无效规则返回空数组。下例不会打开数据库。
+
+```sh
+echo '{"schedule":"0 30 1 * * *","after":1793505599000,"count":3}' | TZ=America/New_York "$QL_SHADOW_BIN" --cron-slots
+```
+
+在 dev 的隔离容器里设置下节的基线与 `QL_SHADOW_BIN` 后运行 `node -r ts-node/register/transpile-only runtime-shadow/timer-contract.test.cjs`。测试会加载 develop 原始调度代码、启动真实监护进程，并在临时目录用可控任务记录实际触发。尚未接入生产计划变更通知、面板中的调度控制和健康切换，也未替换手动执行器、停止进程树、系统 crond、开机及一次性任务。
 
 ## 逐接口验收
 

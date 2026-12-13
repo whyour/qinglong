@@ -155,6 +155,21 @@ async fn detail(State(db): State<Database>, Query(query): Query<DetailQuery>) ->
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [mode] = args.as_slice()
+        && mode == "--cron-slots"
+    {
+        return panel::native::preview().map_err(|e| e.to_string().into());
+    }
+    if let [mode, path, scope] = args.as_slice()
+        && mode == "--native-scheduler"
+    {
+        return panel::native::serve(
+            Path::new(path),
+            scope.to_str().ok_or("invalid task selection")?,
+        )
+        .await
+        .map_err(|e| e.to_string().into());
+    }
     if let [mode, path] = args.as_slice()
         && mode == "--recover-exits"
     {
@@ -191,7 +206,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         ),
         _ => {
             return Err(
-                "usage: qinglong-runtime-shadow [--panel] DATABASE | --http DATABASE PORT | --recover-exits DATABASE | --init-apps DATABASE | --system-token DATABASE [--renew]".into(),
+                "usage: qinglong-runtime-shadow [--panel] DATABASE | --http DATABASE PORT | --cron-slots | --native-scheduler DATABASE IDS | --recover-exits DATABASE | --init-apps DATABASE | --system-token DATABASE [--renew]".into(),
             );
         }
     };

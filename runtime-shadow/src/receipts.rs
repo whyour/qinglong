@@ -14,6 +14,7 @@ use std::{
 
 #[path = "launch_recovery.rs"]
 mod launch_recovery;
+pub(super) use launch_recovery::dead_owner;
 #[path = "settlement.rs"]
 mod settlement;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -407,6 +408,13 @@ pub(super) struct Batch {
 }
 impl Batch {
     pub(super) fn replay(tx: &Transaction, dir: &Path) -> Result<Self> {
+        Self::filtered(tx, dir, None)
+    }
+    pub(super) fn filtered(
+        tx: &Transaction,
+        dir: &Path,
+        scope: Option<&BTreeSet<i64>>,
+    ) -> Result<Self> {
         let guard = collector(dir)?;
         let files = scan(dir)?;
         let mut groups = BTreeMap::<&str, Evidence>::new();
@@ -415,6 +423,19 @@ impl Batch {
             // Manual launch proofs belong to startup recovery, never to retention.
             if launch_recovery::proof(&witness.name).is_some() {
                 continue;
+            }
+            if let Some(scope) = scope {
+                use rusqlite::OptionalExtension;
+                let task = tx
+                    .query_row(
+                        "SELECT cron_id FROM CronTriggers WHERE id=?1 AND owner='rust-timer'",
+                        [&witness.id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?;
+                if !task.is_some_and(|id| scope.contains(&id)) {
+                    continue;
+                }
             }
             let bytes = witness.read(dir)?;
             let group = groups.entry(&witness.id).or_default();
@@ -451,6 +472,16 @@ impl Batch {
             retired,
             unresolved,
         })
+    }
+    pub(super) fn interrupted(&self, tx: &Transaction, id: &str, stop: bool) -> Result<()> {
+        if !self
+            .files
+            .iter()
+            .any(|w| w.id == id && launch_recovery::proof(&w.name).is_none())
+        {
+            settlement::interrupted(tx, id, stop)?;
+        }
+        Ok(())
     }
     pub(super) fn ready(&self) -> bool {
         self.unresolved == 0
