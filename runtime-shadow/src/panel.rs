@@ -1,5 +1,9 @@
 #[path = "account.rs"]
 mod account;
+#[path = "panel_data.rs"]
+pub(crate) mod data;
+#[path = "script_files.rs"]
+mod files;
 use account::applications;
 pub(crate) use account::applications::system_command;
 pub(crate) use account::avatar;
@@ -75,6 +79,7 @@ pub(super) fn router(db: Database, native: bool) -> Result<Router, Box<dyn Error
             .delete(applications::edit);
         routes = routes
             .merge(scripts::routes(&db))
+            .merge(data::routes(&db))
             .route("/api/auth/token", token.clone())
             .route("/open/auth/token", token.clone())
             // Express matches this variant after the exact public whitelist.
@@ -363,6 +368,17 @@ async fn authenticate(
         || !live(auth, token, device, instant)
     {
         return denied("invalid_token");
+    }
+    if data::write_scope(&request).is_some() {
+        let session = account::Verified {
+            token: token.to_owned(),
+            device,
+            expires: jwt.claims["exp"].as_f64().expect("validated JWT expiry"),
+        };
+        request
+            .extensions_mut()
+            .insert(data::Writer::Panel(session));
+        return next.run(request).await;
     }
     if matches!(
         request.uri().path(),

@@ -233,13 +233,17 @@ pub(super) async fn gate(
         }
         source = ip.to_owned();
     }
-    // Each script operation has a separate minute window shared by its aliases.
+    // Each limited file operation has a separate minute window shared by its aliases.
     let download = matches!(
         request.uri().path(),
         "/api/scripts/download"
             | "/open/scripts/download"
             | "/api/scripts/rename"
             | "/open/scripts/rename"
+            | "/api/configs/files"
+            | "/open/configs/files"
+            | "/api/configs/save"
+            | "/open/configs/save"
     );
     let limit = if download {
         600u32

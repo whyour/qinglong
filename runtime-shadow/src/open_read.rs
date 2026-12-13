@@ -70,6 +70,14 @@ pub(super) async fn authorize(db: &Database, request: &mut Request) -> Access {
                         || (has("scripts:read")
                             && super::scripts::read_only(request.method(), path))
                 }
+                path if super::data::namespace(path).is_some() => {
+                    let key = super::data::namespace(path).unwrap();
+                    has(key)
+                        || (matches!(
+                            *request.method(),
+                            axum::http::Method::GET | axum::http::Method::HEAD
+                        ) && has(&format!("{key}:read")))
+                }
                 "/open/crons/views" => has("crons") || has("crons:read"),
                 "/open/system/notify" => {
                     request.method() == axum::http::Method::PUT && has("system")
@@ -85,6 +93,11 @@ pub(super) async fn authorize(db: &Database, request: &mut Request) -> Access {
                 .is_some_and(|exp| exp >= now.as_secs_f64().round())
             {
                 return Access::Denied(denied("invalid_token"));
+            }
+            if let Some(scope) = super::data::write_scope(request) {
+                request
+                    .extensions_mut()
+                    .insert(super::data::Writer::App { token, scope });
             }
             return Access::Granted;
         }

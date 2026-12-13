@@ -127,7 +127,7 @@ fn forbidden(en: bool) -> Failure {
     PanelJson(json!({"code":403,"message":if en {"Access denied"}else{"暂无权限"}})).into_response()
 }
 
-fn invalid(source: &str, key: &str, message: String) -> Failure {
+pub(super) fn invalid(source: &str, key: &str, message: String) -> Failure {
     let escaped = key
         .replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -144,7 +144,7 @@ fn invalid(source: &str, key: &str, message: String) -> Failure {
         .into_response()
 }
 
-fn required<'a>(body: &'a Value, source: &str, key: &str) -> Result<&'a str, Failure> {
+pub(super) fn required<'a>(body: &'a Value, source: &str, key: &str) -> Result<&'a str, Failure> {
     let reason = match body.get(key) {
         Some(Value::String(s)) if !s.is_empty() => return Ok(s),
         Some(Value::String(_)) => "is not allowed to be empty",
@@ -154,7 +154,7 @@ fn required<'a>(body: &'a Value, source: &str, key: &str) -> Result<&'a str, Fai
     Err(invalid(source, key, format!("\"{key}\" {reason}")))
 }
 
-fn unknown(body: &Value, source: &str, known: &[&str]) -> Result<(), Failure> {
+pub(super) fn unknown(body: &Value, source: &str, known: &[&str]) -> Result<(), Failure> {
     if let Some(key) = body
         .as_object()
         .and_then(|map| map.keys().find(|k| !known.contains(&k.as_str())))
@@ -164,7 +164,7 @@ fn unknown(body: &Value, source: &str, known: &[&str]) -> Result<(), Failure> {
     Ok(())
 }
 
-fn query(uri: &Uri) -> Value {
+pub(super) fn query(uri: &Uri) -> Value {
     let mut out = json!({});
     for (key, value) in form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()) {
         let key = key.as_ref();
@@ -177,7 +177,7 @@ fn query(uri: &Uri) -> Value {
     out
 }
 
-fn param<'a>(value: &'a Value, source: &str, key: &str) -> Result<&'a str, Failure> {
+pub(super) fn param<'a>(value: &'a Value, source: &str, key: &str) -> Result<&'a str, Failure> {
     match value.get(key) {
         Some(v) => v
             .as_str()
@@ -189,7 +189,7 @@ fn param<'a>(value: &'a Value, source: &str, key: &str) -> Result<&'a str, Failu
 // Never treat the configured root as a user file, or accept components
 // beyond it. A pinned directory descriptor prevents a renamed parent from
 // redirecting a later open or unlink through a newly installed symlink.
-fn relative(text: &str) -> Option<PathBuf> {
+pub(super) fn relative(text: &str) -> Option<PathBuf> {
     if text.contains('\0') {
         return None;
     }
@@ -205,10 +205,10 @@ fn relative(text: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-struct Directory(File);
+pub(super) struct Directory(File);
 
 impl Directory {
-    fn open(root: &Path, path: &Path) -> io::Result<Self> {
+    pub(super) fn open(root: &Path, path: &Path) -> io::Result<Self> {
         let mut opts = OpenOptions::new();
         opts.read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
@@ -222,7 +222,7 @@ impl Directory {
         Ok(dir)
     }
 
-    fn path(&self) -> PathBuf {
+    pub(super) fn path(&self) -> PathBuf {
         PathBuf::from(format!("/proc/self/fd/{}", self.0.as_raw_fd()))
     }
 }

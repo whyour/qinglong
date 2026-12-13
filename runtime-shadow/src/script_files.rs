@@ -1,6 +1,9 @@
 //! Pin the checked parents for the whole operation, including lock waits.
 //! Saves follow in-tree aliases. Rename and deletion act on the alias itself.
-use super::{Directory, Lock, relative};
+use super::{
+    applications::app_lock::Lock,
+    scripts::{Directory, relative},
+};
 use std::{
     fs::{self, File, Metadata, OpenOptions, Permissions},
     io::{self, Read, Write},
@@ -9,7 +12,7 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-const CONFIG_SECRETS: &[&str] = &[
+pub(super) const CONFIG_SECRETS: &[&str] = &[
     "auth.json",
     "config.sh.sample",
     "cookie.sh",

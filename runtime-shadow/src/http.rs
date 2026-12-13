@@ -181,7 +181,8 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
             route = route.trim_end_matches('/');
         }
         let scripts = panel::scripts::is_route(route);
-        if scripts && route.ends_with('/') {
+        let data = panel::data::namespace(route).is_some();
+        if (scripts || data) && route.ends_with('/') {
             route = &route[..route.len() - 1];
         }
         // Static images use file metadata and streaming bodies, not the JSON ETag adapter.
@@ -218,6 +219,7 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
         };
         *request.uri_mut() = uri;
         if scripts
+            || data
             || matches!(
                 route,
                 "/api/auth/token" | "/open/auth/token" | "/open/auth/token/"

@@ -28,6 +28,12 @@ runtime-shadow/target/release/qinglong-runtime-shadow --http "$QL_DATA_DIR/db/da
 
 `history-contract.cjs` 在同一数据目录交替使用 Node 和 Rust，验证跨版本预览和恢复、外部编辑、并发冲突、权限和损坏归档。普通保存沿用原接口的最后写入规则。恢复及显式 `skipHistory` 需要 `expectedHash`，超限或非文本脚本只能确认当前哈希后跳过历史。
 
+独立 HTTP 还提供 `/api/envs`、`/api/configs` 和对应的 `/open` 路由。应用的 `envs:read`、`configs:read` 只允许查询，写入需要对应完整权限或有效面板会话。文件锁等待结束后再次核对 Keyv 中的会话和权限。配置文件沿用脚本模块的目录边界和配置黑名单。开放应用不能通过文件名或符号链接改写任务钩子。样例仅允许列表中三个名称，通过镜像中的 `/usr/bin/curl` 读取，限 5 秒和 1 MiB，失败后读取 `QL_DIR/sample/`。
+
+使用隔离实验目录时显式设置 `QL_DIR` 和 `QL_DATA_DIR`，两端需要相同的绝对路径和临时目录。准备好可写的 `QL_DIR/shell/preload/` 和 `QL_DATA_DIR/config/`。变量按 `Envs` 的置顶、位置和创建时间排序，同名值以 `&` 连接。仅将启用且允许的名称写进 `env.sh`、`env.js`、`env.py`，置顶和标签操作与 Node 一致，只改数据库。JSON 文件导入使用 `env` 字段，文件大小边界 5 MiB。导入时忽略外部传入的主键、状态和位置。
+
+`data-contract.cjs` 在相同 SQLite 表上分轮回放操作，逐步对照成功响应、重新查询的记录和三份文件的内容。时间比较忽略实际执行时刻。除 UTC 和中国标准时间之外，时区名称可能与 Node 不同。Rust 对整批导入使用单个事务，重复项出现时回滚整批。缺少 `content` 的配置保存保留失败响应并避免创建空文件。文件发布依赖同目录临时文件、硬链接和原子重命名。提交失败时恢复旧文件。进程强杀或断电无法保证 SQLite 与三个文件同时回滚，切换前还要验证启动恢复。不要将两个服务同时接入生产写流量。
+
 手动执行默认关闭。仅在隔离的实验数据上设置 `QL_EXPERIMENTAL_SCRIPT_TASK`，其值为可信 `task` 包装器的绝对路径，同时提供对应的 `QL_DIR` 和 `QL_DATA_DIR`。调用使用独立进程组和参数数组，沿用 `real_time=true`、相对脚本名和 `now`。差分测试复制基线的 `shell/` 到临时目录，使用同一个 `task.sh` 验证输出、撤销与停止。测试运行环境需要 Bash 和现有面板命令行依赖。
 
 切换前仍需解决以下限制。

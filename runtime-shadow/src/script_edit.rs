@@ -1,13 +1,12 @@
 //! HTTP validation and filesystem transactions for script editing.
-#[path = "script_files.rs"]
-mod files;
+use super::super::files;
 #[path = "script_history.rs"]
 mod versions;
 
 use super::super::applications::app_lock::Lock;
 use super::{
     Directory, Failure, HistoryError, Input, PanelJson, Reply, Scripts, failure, forbidden,
-    invalid, param, query, relative, required, unknown,
+    invalid, param, query, required, unknown,
 };
 use axum::{
     Extension,

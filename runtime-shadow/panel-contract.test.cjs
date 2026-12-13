@@ -276,6 +276,19 @@ test(
       reference,
       setLang,
     });
+    await require('./data-contract.cjs')(t, {
+      addresses,
+      request,
+      token,
+      auth,
+      save,
+      dir,
+      nativeResponses,
+      reference,
+      setLang,
+      referenceRoot,
+      sequelize,
+    });
     await t.test(
       'profile allowlist, Keyv escaping, HEAD, ETag and base URL',
       async () => {

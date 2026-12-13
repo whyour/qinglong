@@ -136,6 +136,11 @@ pub(crate) async fn validate_body(
     let app_form = matches!(request.uri().path(), "/api/apps" | "/open/apps");
     let limit = if setup { 16 * 1024 } else { BODY_LIMIT };
     let write = setup
+        || (super::super::data::namespace(request.uri().path()).is_some()
+            && matches!(
+                *request.method(),
+                Method::POST | Method::PUT | Method::DELETE
+            ))
         || super::super::scripts::has_body(request.method(), request.uri().path())
         || (request.method() == Method::PUT && request.uri().path().ends_with("/reset-secret"))
         || matches!(
