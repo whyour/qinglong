@@ -277,15 +277,13 @@ impl Witness {
         f.take(1025).read_to_end(&mut buf)?;
         Ok(buf)
     }
-    fn retire(&self, root: &Path, bytes: &[u8]) -> io::Result<()> {
-        let d = Directory::open(root, &self.dir)?;
-        let source = d.path().join(&self.slot);
+    // Each move keeps its own recovery name. The caller syncs all moves
+    // from one pinned directory before verifying and removing any copy.
+    fn retire(&self, db: &Directory, dir: &Directory, bytes: &[u8]) -> io::Result<Option<PathBuf>> {
+        let source = dir.path().join(&self.slot);
         if !self.stamp(&fs::symlink_metadata(&source)?) {
-            return Ok(());
+            return Ok(None);
         }
-        // A writable publisher may reuse the original name. Move it to a unique
-        // recovery slot first, then verify the entry we actually captured.
-        let db = Directory::open(root, Path::new(""))?;
         let nonce = super::account::uuid().ok_or_else(|| io::Error::other("random"))?;
         let target = if metadata(&self.id, &self.name).is_some() {
             let prefix = self.name.rsplit_once('-').unwrap().0;
@@ -302,22 +300,96 @@ impl Witness {
         };
         let dest = db.path().join(target);
         capture(&source, &dest)?;
-        let fence = |dir: &Directory| fs::File::open(dir.path())?.sync_all();
-        fence(&db)?;
-        fence(&d)?;
-        let mut actual = vec![];
-        let f = files::regular(&dest)?;
+        Ok(Some(dest))
+    }
+
+    fn remove_captured(&self, dest: &Path, bytes: &[u8]) -> io::Result<()> {
+        let f = files::regular(dest)?;
         if !self.stamp(&f.metadata()?) {
             return Ok(());
         }
+        let mut actual = vec![];
         f.take(1025).read_to_end(&mut actual)?;
-        if actual == bytes && self.stamp(&fs::symlink_metadata(&dest)?) {
-            fs::remove_file(&dest)?;
-            fence(&db)?;
+        if actual == bytes && self.stamp(&fs::symlink_metadata(dest)?) {
+            fs::remove_file(dest)?;
         }
         Ok(())
     }
 }
+
+fn retire_group(root: &Path, entries: &[(Witness, Vec<u8>)]) -> io::Result<usize> {
+    let db = Directory::open(root, Path::new(""))?;
+    let dir = Directory::open(root, &entries[0].0.dir)?;
+    let mut moved = Vec::with_capacity(entries.len());
+    let mut deferred = 0;
+    for (w, bytes) in entries {
+        match w.retire(&db, &dir, bytes) {
+            Ok(Some(path)) => moved.push((w, path, bytes)),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => deferred += 1,
+            _ => {}
+        }
+    }
+    if moved.is_empty() {
+        return Ok(deferred);
+    }
+    // The ledger has already committed. A crash at either fence leaves
+    // original or replayable names. Never unlink after a failed move fence.
+    let dest = fs::File::open(db.path())?;
+    dest.sync_all()?;
+    fs::File::open(dir.path())?.sync_all()?;
+    for (w, path, bytes) in moved {
+        if let Err(e) = w.remove_captured(&path, bytes)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            deferred += 1;
+        }
+    }
+    dest.sync_all()?;
+    Ok(deferred)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn recover_partial_retirement_without_removing_reused_names() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let exits = root.join("cron-exits");
+    fs::create_dir(&exits)?;
+    for id in ["run-1", "run-2"] {
+        Publication::new(id, "0".into(), 123)?.publish(&exits)?;
+    }
+    let original = scan(root)?;
+    assert_eq!(original.len(), 6);
+    let captured = original.iter().find(|w| w.slot == "run-1").unwrap();
+    let db = Directory::open(root, Path::new(""))?;
+    let source = Directory::open(root, Path::new("cron-exits"))?;
+    let body = captured.read(root)?;
+    let path = captured.retire(&db, &source, &body)?.unwrap();
+    // Simulate restart after the rename, before the unlink.
+    let recovered = scan(root)?;
+    assert_eq!(recovered.len(), original.len());
+    assert!(recovered.iter().any(|w| w.ino == captured.ino && w.dir.as_os_str().is_empty()));
+    let copies = recovered
+        .into_iter()
+        .map(|w| {
+            let bytes = w.read(root)?;
+            Ok((w, bytes))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    // A later publication may reuse either the old slot or a captured name.
+    fs::write(exits.join("run-1"), b"new submission")?;
+    let replacement = temp.path().join("replacement");
+    fs::write(&replacement, b"new claim")?;
+    fs::rename(&replacement, &path)?;
+    for group in copies.chunk_by(|a, b| a.0.dir == b.0.dir) {
+        assert_eq!(retire_group(root, group)?, 0);
+    }
+    assert_eq!(fs::read(exits.join("run-1"))?, b"new submission");
+    assert_eq!(fs::read(&path)?, b"new claim");
+    assert_eq!(scan(root)?.len(), 2);
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn capture(source: &Path, dest: &Path) -> io::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
@@ -608,11 +680,11 @@ impl Batch {
                 deferred += 1;
             }
         }
-        for (w, bytes) in self.retired {
-            if let Err(e) = w.retire(&self.root, &bytes)
-                && e.kind() != io::ErrorKind::NotFound
-            {
-                deferred += 1;
+        // Witnesses are ordered by directory. Bound temporary allocations
+        // and the number of in-flight recovery names on a large backlog.
+        for group in self.retired.chunk_by(|a, b| a.0.dir == b.0.dir) {
+            for part in group.chunks(96) {
+                deferred += retire_group(&self.root, part).unwrap_or(part.len());
             }
         }
         json!({"publications":self.files.len(),"unresolved":self.unresolved,"deferred":deferred})
