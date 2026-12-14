@@ -105,6 +105,13 @@ function stage(id, version, mode = 'ok') {
     dependenciesChanged: false,
   });
   save(tmp + '/upgrade-ready-' + branch + '.json', { directory });
+  if (mode === 'interrupt') {
+    // A real copy remains in flight long enough for the outer docker kill.
+    const payload = source + '/fixture';
+    fs.mkdirSync(payload);
+    for (let i = 0; i < 16000; ++i) fs.writeFileSync(payload + '/' + i, 'x');
+  }
+  if (mode === 'escape') fs.symlinkSync('../../outside', source + '/outside');
   if (mode === 'damaged') fs.appendFileSync(target, 'bad');
   if (mode === 'ok')
     save(tmp + '/panel-upgrade.json', {
@@ -200,7 +207,19 @@ async function run() {
     assert.equal(job.id, prev.pending);
     assert.equal(job.status, 'failed');
     assert.match(job.error, /interrupted/);
-    fs.unlinkSync(data + '/hold-prepare');
+    const tmp = env().QL_DIR + '/.tmp';
+    for (const file of [
+      tmp + '/upgrade.lock',
+      tmp + '/panel-job-launch/upgrade.lock',
+      slots + '/' + prev.pending + '.partial',
+    ]) {
+      assert.equal(fs.existsSync(file), false, file);
+    }
+    // A fresh admission must be possible after PID 1 has been recycled.
+    stage('b', '3.0.5', 'damaged');
+    const retry = await api('update/system', {});
+    assert.notEqual(retry.id, prev.pending);
+    await outcome(retry, 'failed');
     const count = await ticks(prev.count + 2);
     save(data + '/release-test.json', {
       ...prev,
@@ -249,7 +268,21 @@ async function run() {
   stage('b', '3.0.0', 'damaged');
   await outcome(await api('system/reload', { type: 'system' }), 'failed');
   assert.equal((await health()).instanceId, original.instanceId);
+  stage('b', '3.0.0', 'escape');
+  await outcome(await api('update/system', {}), 'failed');
   stage('b', '3.0.1');
+  const tmp = env().QL_DIR + '/.tmp';
+  const live = tmp + '/upgrade.lock';
+  fs.mkdirSync(live);
+  fs.writeFileSync(live + '/pid', String(process.pid));
+  await api('update/system', {}, 400);
+  assert.equal(fs.readFileSync(live + '/pid', 'utf8'), String(process.pid));
+  fs.unlinkSync(live + '/pid');
+  fs.rmdirSync(live);
+  const ready = read(tmp + '/panel-upgrade.json');
+  save(tmp + '/panel-upgrade.json', { ...ready, sourceCommit: commit('c') });
+  await api('update/system', {}, 400);
+  save(tmp + '/panel-upgrade.json', ready);
   const first = await api('system/reload', { type: 'system' });
   await outcome(first, 'completed');
   const b = await verify('b', '3.0.1', original.instanceId);
@@ -265,15 +298,14 @@ async function run() {
   await outcome(await api('update/system', { type: 'data' }), 'completed');
   const a = await verify('a', '3.0.3', back.instanceId);
   const count = await ticks(5);
-  // Pause the verification helper, then let the outer script kill the PID 1
-  // container. No timing assumption about how fast a release can be copied.
-  fs.writeFileSync(data + '/hold-prepare', '1');
-  stage('b', '3.0.4');
+  stage('b', '3.0.4', 'interrupt');
+  const safe = await ticks(count + 1);
   const pending = await api('update/system', {});
-  await until(() => fs.existsSync(data + '/preparing'), 'paused preparation');
   assert.equal((await api('system/reload', { type: 'system' })).id, pending.id);
   await api('system/reload', {}, 400);
-  const safe = await ticks(count + 1);
+  const partial = slots + '/' + pending.id + '.partial';
+  await until(() => fs.existsSync(partial), 'copy in progress');
+  assert.ok(fs.existsSync(env().QL_DIR + '/.tmp/upgrade.lock'));
   save(data + '/release-test.json', {
     token,
     instanceId: a.instanceId,

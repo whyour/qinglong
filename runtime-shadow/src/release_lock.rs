@@ -94,7 +94,7 @@ fn acquire(parent: &Path) -> Result<Guard> {
     for _ in 0..8 {
         match fs::rename(candidate.path(), &lock) {
             Ok(()) => {
-                candidate.keep();
+                let _ = candidate.keep();
                 return Ok(Guard(lock.join(name)));
             }
             Err(e) if matches!(e.raw_os_error(), Some(libc::EEXIST | libc::ENOTEMPTY)) => {

@@ -14,15 +14,7 @@ cid=$(docker run -d --network none --cpus 1 --memory "${mem}m" --memory-swap "${
     cp -R /work/base/cli/src/internal/maintenance /ql/cli/src/internal/
     printf "#!/bin/sh\\necho invoked >> /ql/data/unexpected\\nexit 99\\n" >/ql/data/bin/pm2
     printf "#!/bin/sh\\necho \"\$QL_TRIGGER_ID\" >> /ql/data/starts\\n" >/ql/data/bin/task
-    real_node=$(command -v node)
-    cat >/ql/data/bin/node <<NODE
-#!/bin/bash
-if [[ \$1 == -e && \$3 == prepare && -f /ql/data/hold-prepare ]];then
-  touch /ql/data/preparing
-  exec sleep 180
-fi
-exec "$real_node" "\$@"
-NODE
+    cp /ql/data/bin/pm2 /ql/data/bin/node
     chmod 700 /ql/data/bin/*
     export PATH=/ql/data/bin:$PATH
     exec bash /work/docker/docker-entrypoint.sh')
@@ -38,7 +30,10 @@ for phase in apply crash reopen;do
   fi
   if [[ $phase == reopen ]];then docker restart -t 15 "$cid" >/dev/null;fi
   docker exec "$cid" node /work/runtime-shadow/release-contract.cjs "$phase"
-  docker exec "$cid" cat /sys/fs/cgroup/memory.events >"release$mem.$phase.events"
+  if [[ $phase != apply ]]; then
+    docker exec "$cid" cat /sys/fs/cgroup/memory.events >"release$mem.$phase.events"
+    grep -qx 'oom_kill 0' "release$mem.$phase.events"
+  fi
 done
 docker exec "$cid" cat /ql/data/release-evidence.json >"release$mem.json.tmp"
 mv "release$mem.json.tmp" "release$mem.json"

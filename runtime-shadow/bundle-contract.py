@@ -17,6 +17,7 @@ from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 phase, mem = sys.argv[1:]
+legacy = os.environ.get('QL_TEST_LEGACY_RECEIPT') == '1'
 root = Path('/ql')
 data = root / 'data'
 packages = Path('/packages')
@@ -190,14 +191,57 @@ if phase == 'apply':
         workers.append(ready['pid'])
         assert ready['sourceCommit'] == candidate['sourceCommit']
         stage = Path('/proc/1/exe').resolve().parents[2] / '.tmp' / ready['stageDirectory']
-        assert json.loads((stage / 'prestart.json').read_text())['sourceCommit'] == candidate['sourceCommit']
+        receipt = stage / 'prestart.json'
+        prestart = json.loads(receipt.read_bytes())
+        marker = stage / 'ready.json'
+        selected = json.loads(marker.read_bytes())
+        assert prestart['sourceCommit'] == candidate['sourceCommit']
+        assert selected['nativePrestart'] == hashlib.sha256(receipt.read_bytes()).hexdigest()
         print('Downloaded and prestarted', ready['sourceCommit'][:9])
-        job = bundle_request(route, {'type': 'system'} if route == 'system/reload' else {})
-        result = bundle_wait(functools.partial(bundle_status, job, 'completed'))
+        body = {'type': 'system'} if route == 'system/reload' else {}
+        node = Path(prestart['execPath'])
+        assert node == Path(shutil.which('node')).resolve()
+        mode = node.stat().st_mode & 0o777
+        if legacy:
+            # Exactly the pre-existing on-disk receipt shape.
+            del prestart['nativeRuntime']
+            del selected['nativePrestart']
+            receipt.write_text(json.dumps(prestart))
+            marker.write_text(json.dumps(selected))
+        else:
+            # Only in the disposable container layer, after the worker exited.
+            # Require that neither PATH nor an absolute exec can start Node.
+            node.chmod(mode & ~0o111)
+            assert not os.access(node, os.X_OK) and not shutil.which('node')
+        try:
+            if not legacy:
+                original = receipt.read_bytes()
+                receipt.write_bytes(original + b' ')
+                rejected = bundle_request(route, body)
+                failure = bundle_wait(functools.partial(bundle_status, rejected, 'failed'))
+                assert 'receipt' in failure['error']
+                receipt.write_bytes(original)
+                extra = stage / 'qinglong-develop/node_modules/fixture-unlisted'
+                extra.write_text('not in manifest')
+                rejected = bundle_request(route, body)
+                failure = bundle_wait(functools.partial(bundle_status, rejected, 'failed'))
+                assert 'extra bundle entry' in failure['error']
+                extra.unlink()
+                assert not list((root / '.rust-releases').glob('*.partial'))
+                assert bundle_request('health')['build']['instanceId'] == instance
+                print('Rejected changed receipt and extra dependency, still serving')
+            start = time.monotonic()
+            job = bundle_request(route, body)
+            assert bundle_request(route, body)['id'] == job['id']
+            result = bundle_wait(functools.partial(bundle_status, job, 'completed'))
+            elapsed = round((time.monotonic() - start) * 1000)
+        finally:
+            if not legacy:
+                node.chmod(mode)
         assert result['backendSha256'] == candidate['native']
         instance = verify_active_bundle(candidate, instance)
         count = bundle_wait(lambda: check_timer_slots(count + 1), 40)
-        transitions.append({'route': route, 'commit': candidate['sourceCommit'], 'slots': count})
+        transitions.append({'route': route, 'commit': candidate['sourceCommit'], 'slots': count, 'applyMs': elapsed})
     assert len(set(workers)) == 4
     (data / 'transitions').write_text(json.dumps([transitions, instance, workers]))
 elif phase == 'reopen':
@@ -208,7 +252,8 @@ elif phase == 'reopen':
     for exe in Path('/proc').glob('[0-9]*/exe'):
         assert exe.resolve().name not in ('node', 'pm2')
     report = dict(mem=int(mem), transitions=transitions, settled=count, cold=True, damagedRejected=True,
-                  workersReaped=len(workers), duplicateReused=True, restartBlocked=True)
+                  workersReaped=len(workers), duplicateReused=True, restartBlocked=True,
+                  nodeExecutionDisabled=not legacy, legacyReceipt=legacy, rejectedStagedChanges=0 if legacy else 4)
     (data / 'proof.json').write_text(json.dumps(report))
     print(report)
 else:
