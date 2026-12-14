@@ -1,5 +1,5 @@
-//! The existing maintenance CLI owns the upgrade lock, package verification
-//! and detached worker. No Node HTTP listener is needed to use it.
+//! The installed CLI downloads and prestarts candidates. The standalone panel
+//! owns job supervision and activation.
 use super::*;
 use std::{
     io::{Read, Seek, SeekFrom},
@@ -94,7 +94,7 @@ async fn check(admin: &Admin) -> Option<Value> {
     )
 }
 
-fn status(tmp: &Path) -> Result<Value> {
+pub(super) fn status(tmp: &Path) -> Result<Value> {
     let state = tmp.join("panel-upgrade.json");
     let read = || -> Result<Value> {
         match fs::read(&state) {

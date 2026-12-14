@@ -93,29 +93,14 @@ fn verify(root: &Path, job: &Value) -> Result<()> {
     }
     Ok(())
 }
-async fn adapter(admin: &Admin, mode: &str, id: &str) -> Result<Value> {
-    let output = tokio::time::timeout(
-        Duration::from_secs(if mode == "admit" { 15 } else { 300 }),
-        Command::new("node")
-            .args(["-e", include_str!("release.cjs"), mode, id])
-            .env("QL_DIR", &admin.root)
-            .env("QL_DATA_DIR", &admin.data)
-            .env("QL_RUST_BASE", base()?)
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await??;
-    if !output.status.success() {
-        return Err("native package rejected".into());
-    }
-    Ok(serde_json::from_slice(&output.stdout)?)
-}
+#[path = "release_lock.rs"]
+mod lock;
+#[path = "release_package.rs"]
+mod package;
+
 async fn prepare(admin: &Admin, job: &Value) -> Result<()> {
-    let id = job["id"].as_str().ok_or("missing job ID")?;
-    let prepared = adapter(admin, "prepare", id).await?;
-    if prepared["id"] != job["id"] || prepared["backendSha256"] != job["backendSha256"] {
-        return Err("package changed".into());
-    }
+    let (root, data, ticket) = (admin.root.clone(), admin.data.clone(), job.clone());
+    tokio::task::spawn_blocking(move || package::prepare(&root, &data, &ticket)).await??;
     let _guard = archive::IMPORT.lock().await;
     if !admin.valid().await? || restore::restarting() {
         return Err("upgrade cancelled".into());
@@ -138,7 +123,8 @@ pub(super) async fn apply(admin: Admin) -> Result<Value> {
     if busy() {
         return Ok(serde_json::from_slice(&fs::read(admin.root.join(JOB))?)?);
     }
-    let reply = adapter(&admin, "admit", "").await?;
+    let (root, data) = (admin.root.clone(), admin.data.clone());
+    let reply = tokio::task::spawn_blocking(move || package::admit(&root, &data)).await??;
     let job = reply["job"].clone();
     if reply["created"] == true {
         BUSY.store(true, Ordering::SeqCst);
@@ -222,6 +208,7 @@ pub(crate) fn boot() -> Result<()> {
             }
             verify(&root, &job)?;
         }
+        package::recover(&home, &root);
         return interrupted(&root);
     }
     TRIAL.store(true, Ordering::SeqCst);

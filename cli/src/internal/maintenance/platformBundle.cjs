@@ -455,19 +455,36 @@ async function stageBundle({
       await verifyStatic(selected.source, selected.static, env);
       await testCandidate(); // Exactly one repair; this failure propagates.
     }
-    await fs.writeFile(
-      path.join(workspace, 'prestart.json'),
-      JSON.stringify({
-        format: 1,
-        sourceCommit: manifest.sourceCommit,
-        manifestSha256: sha256(Buffer.from(JSON.stringify(manifest))),
-        node: process.version,
-        execPath: process.execPath,
-        completedAt: Date.now(),
-        ...(dependencyFiles ? { dependencyFiles } : {}),
-      }),
-      { flag: 'wx', mode: 0o600 },
-    );
+    // Only the experimental standalone installer reuses the completed
+    // smoke test. Bind the receipt to the exact runtime that ran the probe.
+    let nativeRuntime;
+    if (env.QL_RUST_PANEL === '1') {
+      const hash = crypto.createHash('sha256');
+      for await (const block of require('node:fs').createReadStream(
+        '/proc/self/exe',
+      )) {
+        hash.update(block);
+      }
+      nativeRuntime = {
+        target,
+        napi: Number(process.versions.napi),
+        sha256: hash.digest('hex'),
+      };
+    }
+    const receipt = JSON.stringify({
+      format: 1,
+      sourceCommit: manifest.sourceCommit,
+      manifestSha256: sha256(Buffer.from(JSON.stringify(manifest))),
+      node: process.version,
+      execPath: process.execPath,
+      completedAt: Date.now(),
+      ...(dependencyFiles ? { dependencyFiles } : {}),
+      ...(nativeRuntime ? { nativeRuntime } : {}),
+    });
+    await fs.writeFile(path.join(workspace, 'prestart.json'), receipt, {
+      flag: 'wx',
+      mode: 0o600,
+    });
     await fs.writeFile(
       path.join(workspace, 'bundle.json'),
       JSON.stringify(manifest),
@@ -481,6 +498,7 @@ async function stageBundle({
         sourceCommit: manifest.sourceCommit,
         dependenciesChanged: true,
         bundle: true,
+        ...(nativeRuntime ? { nativePrestart: sha256(receipt) } : {}),
       }),
       { flag: 'wx', mode: 0o600 },
     );
