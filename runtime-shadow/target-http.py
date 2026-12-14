@@ -23,6 +23,14 @@ if '-L' in runner:
     runner[runner.index('-L') + 1] = '/sysroots/' + Path(runner[runner.index('-L') + 1]).name
 if runner:
     runner[0] = '/qemu'
+payload = Path('/payload')
+if payload.is_dir():
+    assert record['profile'] == 'release'
+    probe = json.loads(subprocess.check_output([*runner, '/native', '--upgrade-probe'], timeout=90))
+    assert probe == record['--upgrade-probe']
+    assets = json.loads((payload / 'static/build-info.json').read_text())
+    assert assets['files']['build/qinglong-runtime-shadow'] == record['sha256']
+    assert assets['sourceCommit'] == record['commit']
 db_user = 'testmatrix'
 password = secrets.token_hex(16)
 token = None
@@ -49,7 +57,10 @@ with tempfile.TemporaryDirectory() as tmp:
     for relative in ['shell/cron-command.py', 'back/shared/managedExit.cjs']:
         (root / relative).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(Path('/sources') / relative, root / relative)
-    (root / 'static/dist/index.html').write_text('panel-ready')
+    if payload.is_dir():
+        shutil.copyfile(payload / 'static/dist/index.html', root / 'static/dist/index.html')
+    else:
+        (root / 'static/dist/index.html').write_text('panel-ready')
     (data / 'config/config.sh').touch()
     (root / 'version.yaml').write_text('version: 2.25.0-rc.8\n')
     env = dict(QL_RUST_PANEL='1', QL_RUST_STARTUP='1', QL_RUST_SCHEDULER='native', QL_RUST_CRON_IDS='all',
@@ -66,6 +77,9 @@ with tempfile.TemporaryDirectory() as tmp:
             address = proc.stdout.readline().strip()
             assert address.startswith('127.0.0.1:'), (address, proc.poll())
             base = 'http://' + address + '/'
+            if payload.is_dir():
+                with urlopen(base, timeout=45) as response:
+                    assert hashlib.sha256(response.read()).hexdigest() == assets['files']['dist/index.html']
             for attempt in range(50):
                 health = request('health')
                 if health['status'] == 'ok' and health['services']['grpc']:
@@ -94,5 +108,5 @@ with tempfile.TemporaryDirectory() as tmp:
         assert proc.returncode == 0, proc.returncode
     with sqlite3.connect(db) as con:
         assert con.execute('PRAGMA integrity_check').fetchone() == ('ok',)
-print(json.dumps(dict(target=record['target'], commit=record['commit'], http=True, scheduler=True,
+print(json.dumps(dict(target=record['target'], commit=record['commit'], http=True, archive=payload.is_dir(), scheduler=True,
                       login=True, config=True, sessionAfterRestart=True, sqliteIntegrity=True)))

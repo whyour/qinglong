@@ -105,10 +105,12 @@ QL_TEST_LEGACY_RECEIPT=1 bash runtime-shadow/standalone-bundle.sh 512 first seco
 
 - Rust 根据编译目标选择索引条目。curl 负责 HTTPS 传输，仅允许回环 HTTP，重定向限定 HTTPS。索引上限 1 MiB，归档上限 512 MiB。在线下载边写边算 SHA-256 并核对预期长度。本地离线包在暂存目录保存快照，须由使用方确认来源。
 - Rust 逐项读取 gzip 和 tar，最多 20 万项、2 GiB 文件内容。只允许普通文件、目录和源码内的相对链接。延迟创建链接，拒绝重名、特殊文件、越界、损坏尾部及额外数据。清单边读边算摘要，文件索引写入私有临时 SQLite，每个索引的页缓存目标为 768 KiB，关闭时删除。需为临时目录预留磁盘空间。
-- 下载进程降低自身 CPU 优先级。在 cgroup v2 中，内存使用达到限额的 7/8 后按条目数和输出字节限制解压突发写入。512 MiB 下每处理 96 项或累计 2 MiB 时检查一次，必要时补足 100 ms。大文件按剩余字节预算分段，安装复制也遵守同一预算。复制 90 秒后不再主动等待，保留安装的 300 秒超时和任务原有的防重入策略。
+- 下载进程降低自身 CPU 优先级。在 cgroup v2 中，内存使用达到限额的 7/8 后按条目数和输出字节限制解压突发写入。512 MiB 下每处理 96 项或累计 2 MiB 时检查一次。总用量达到 7/8 后，按 memory.stat 中的 file 减去 shmem、file_dirty、file_writeback 估算干净缓存。扣除干净缓存后，用量低于限额 3/4、介于 3/4 与 7/8、达到 7/8 时，分别将当前时间片补足到 12、35、100 ms。数据缺失或不一致时仍使用 100 ms。大文件按剩余字节预算分段，安装复制也遵守同一预算。复制 90 秒后不再主动等待，保留安装的 300 秒超时和任务原有的防重入策略。
 - 打包时记录构建镜像中 Node 的版本、N-API 和可执行文件 SHA-256。发布前仍在镜像里对归档中的 JS 依赖及 SQLite 做实际加载验证。宿主 Node 摘要一致或未安装 Node 时，新包使用 Rust 预检回执。Rust 校验宿主架构、字节序、浮点 ABI、libc 和完整清单，再在空工作目录以受限环境运行候选程序的 `--upgrade-probe`，检查编译提交、平台、SQLite 读写和 2038 年后的调度。安装前重新核对回执摘要、宿主运行时和文件清单。回执中的 Node 信息来自构建机，空 `execPath` 代表宿主没有 Node。此时 JS 脚本和切回 Node 需要另行恢复运行环境。
 - 缺少新构建标记，或本地 Node 摘要不一致时，继续用真实 Node 检查 ABI、依赖和旧后端。旧回执由 Rust 对照清单及真实 ABI 复核，在读入 JS 模块前校验暂存内容。仅允许在明确的依赖故障后修复一次，离线时还需显式设置 `QL_UPGRADE_REPAIR_DEPS=1`。Rust 隔离修复目录、核对 pnpm 8.3.1 和锁文件、检查修复后的依赖清单。pnpm 和 JS 探针仍可能使用 Node。
 - `QL_TEST_NATIVE_ONLY=blocked` 在下载、安装和重启期间禁止容器内的 Node 执行。`absent` 将容器可写层内的 Node 移出搜索路径。两个包都要包含新构建标记。旧回执用例使用兼容模式，单独执行。支持 256、384、512 和 1024 MiB，每次使用新的临时目录。在 Linux dev 主机运行 `QL_TEST_NATIVE_ONLY=absent python3 runtime-shadow/measure-upgrade.py 256 first second`。采样由容器外部完成，记录 cgroup CPU、匿名内存、文件缓存、PID 1 和升级进程 RSS，并保留逐次计划时间到实际启动的延迟。两次安装和冷重启后核对每个触发 ID。
+
+升级负载测试可为上述命令增加 `QL_TEST_LOAD_MIB=72`。它在同一 cgroup 内持续对指定大小的常驻数据计算 SHA-256，记录哈希轮数和进程 CPU 时间。定时命令每 6 秒处理 96 MiB 哈希并压缩 24 MiB 生成的日志内容，写入一个有界文件并执行 fsync。容器冷重启会结束后台负载，定时命令持续存在。测试分开记录候选包暂存、安装、健康接口相邻成功响应最大间隔和请求失败数。健康探测间隔 100 ms，单次请求超时 500 ms。最大间隔包含探测开销，不等于精确停服时间。对照运行必须使用相同候选包和输入方式，按同一方向对比。
 
 ### 架构和清单测试
 
@@ -127,6 +129,25 @@ bash "$source/runtime-shadow/validate-linux-http.sh" x86_64-unknown-linux-gnu
 每个构建运行 SQLite、平台与日历探针。第二个命令按指定目标在断网只读容器内启动完整 HTTP 和原生调度，验证首次初始化、登录、配置、冷重启复用原会话以及 SQLite 完整性。测试使用最小静态页面和真实任务监督脚本，不依赖在主机注册 binfmt。QEMU 主要用于功能检查，设备性能需在相应硬件上测量。压测结束后清理各自临时目录和容器。
 
 32 位 ARM 使用锁文件内的 SQLite 3.50.2。首次建表会经过 `sqlite3ResolveSelfReference`，该版本把字节数组转为需要 8 字节对齐的 `SrcList`。Zig 的对齐检查在 ARM1176 和 Cortex-A7 上都触发了异常。实验打包与交叉编译通过 `sqlite-arm-cc.py` 在私有源码副本中声明 `_Alignas(SrcList)`。适配器仅处理摘要匹配的 SQLite 源，不修改 Cargo 缓存，也不关闭检查。升级 `libsqlite3-sys` 时应核对 [SQLite 上游的结构体对齐实现](https://github.com/sqlite/sqlite/blob/master/src/resolve.c) 并移除此临时适配。直接运行 Cargo 构建 32 位 ARM 目标时需要同样的编译器设置。
+
+### 交叉构建完整 Release 升级包
+
+将 `QL_MATRIX_PROFILE=release` 导出后再执行上述构建，脚本会使用 `cargo build --locked --release`。基础包须是同一提交通过 `build-platform-bundle.sh` 构建且已完成归档验证的 x64 glibc 包。只用可信的构建输入。x64 glibc 本身保留原包，注册的探针摘要必须与原包完全一致。交叉包复用基础包中相同的源码、前端和纯 JS 依赖。实验脚本针对当前锁文件内唯一的 SQLite 原生模块，若依赖布局变化会直接失败。
+
+- 使用对应的 Debian 12 或 Alpine 3.24 镜像。非 x64 目标需在 `QL_MATRIX_RUNTIMES/<升级包目标>` 下放置 Node 可执行文件 `node`、动态加载器及 lib 和 usr/lib。Debian 使用项目 docker/install-node-debian.sh 所列摘要校验 Node，Alpine 使用官方签名检查对应 CPU 的 nodejs 和运行库。32 位 x86 需内核支持 IA32。
+- 传入 @whyour/sqlite3 2.0.0 官方 release 元数据和对应的 N-API 6 归档目录。脚本核对摘要、ELF 位宽、端序、架构、浮点 ABI、libc 和 Rust 探针。先在只读断网容器用真实目标 Node 加载暂存模块，确认 SQLite 读写后生成目标预检信息。打包后核对全清单并再次用目标 Node 实测归档内容。只有两次预检一致才保留产物。
+- 将已校验的最终归档解到本轮独立目录，设置 `QL_MATRIX_PAYLOAD` 后验证归档内程序、入口页和监督脚本。模拟器只验证功能。交叉构建记录用于实验，不发布到生产渠道。
+
+```sh
+export QL_MATRIX_PROFILE=release QL_MATRIX_ALPINE_IMAGE="$alpine_image"
+export QL_MATRIX_RUNTIMES="$PWD/runtimes"
+target=aarch64-unknown-linux-gnu
+python3 "$source/runtime-shadow/check-linux-targets.py" "$target"
+python3 "$source/runtime-shadow/package-matrix.py" "$base_tar" "$sqlite_release" "$bindings" "$PWD/dist" "$target"
+slot=$(mktemp -d "$PWD/archive.XXXXXXXX")
+tar -xzf "$PWD/dist/qinglong-$commit-linux-arm64-glibc.tar.gz" -C "$slot" --no-same-owner
+QL_MATRIX_PAYLOAD="$slot/qinglong" bash "$source/runtime-shadow/validate-linux-http.sh" "$target"
+```
 
 在支持 IA32 的 x64 Linux 内核上可以设置 `QL_I686_NATIVE=1`，直接运行 i686 ELF。当前 dev 的 QEMU i386 通过了 SQLite 和日历自检，但 HTTP 服务退出时出现线程本地存储异常。同一程序在内核兼容模式下正常退出。QEMU 环境给服务启动和账号操作分别留出 300 秒，面板本身的超时没有变化。
 

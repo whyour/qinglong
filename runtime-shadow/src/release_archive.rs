@@ -368,7 +368,7 @@ mod tests {
 
     #[test]
     fn only_clean_file_cache_reduces_backoff() {
-        let slice = |stats| ExtractionBudget::pressure_slice(256, 256, stats);
+        let slice = |stats: &str| ExtractionBudget::pressure_slice(256, 256, stats);
         for (dirty, ms) in [(0, 12), (32, 35), (64, 100)] {
             let stats = format!("file 128\nshmem 16\nfile_dirty {dirty}\nfile_writeback 16\n");
             assert_eq!(slice(&stats), Some(Duration::from_millis(ms)));

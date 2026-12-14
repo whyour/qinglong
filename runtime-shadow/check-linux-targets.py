@@ -33,6 +33,9 @@ source = Path(__file__).resolve().parent
 prefix = Path(os.environ['QL_SYSROOTS']).resolve()
 zig = shutil.which('zig')
 assert zig
+profile = os.environ.get('QL_MATRIX_PROFILE', 'debug')
+if profile not in ('debug', 'release'):
+    raise ValueError('invalid matrix build profile')
 selected = set(sys.argv[1:])
 results = []
 
@@ -45,7 +48,7 @@ def run_target(cpu, zcpu, arch, emulator, sysroot, libc):
     print('Building', target, flush=True)
     folder = root / target
     folder.mkdir(exist_ok=True)
-    record = dict(target=target, commit=commit, linked=False, ran=False)
+    record = dict(target=target, commit=commit, profile=profile, linked=False, ran=False)
     results.append(record)
     env = dict(os.environ, TZ='UTC', CARGO_PROFILE_DEV_DEBUG='0', CARGO_INCREMENTAL='0')
     triple = target.replace('-', '_')
@@ -89,6 +92,8 @@ def run_target(cpu, zcpu, arch, emulator, sysroot, libc):
         env[cargo + '_LINKER'] = str(folder / 'cc')
     env[cargo + '_RUSTFLAGS'] = ' '.join(flags)
     command += ['build', '--locked', '--target', target]
+    if profile == 'release':
+        command.append('--release')
     runner = []
     if cpu == 'i686' and os.environ.get('QL_I686_NATIVE') == '1':
         emulator = ''
@@ -104,7 +109,7 @@ def run_target(cpu, zcpu, arch, emulator, sysroot, libc):
         try:
             started = time.monotonic()
             subprocess.run(command, cwd=source, env=env, stdout=log, stderr=log, check=True, timeout=1800)
-            exe = Path(env['CARGO_TARGET_DIR']) / target / 'debug/qinglong-runtime-shadow'
+            exe = Path(env['CARGO_TARGET_DIR']) / target / profile / 'qinglong-runtime-shadow'
             info = subprocess.check_output(['file', '-b', exe], text=True).strip()
             record.update(linked=True, size=exe.stat().st_size, elf=info,
                           sha256=hashlib.sha256(exe.read_bytes()).hexdigest(),
