@@ -64,7 +64,7 @@ pub(super) fn extract(archive: &Path, dir: &Path) -> Result<()> {
 // burst can stall the independent task runner in direct reclaim. Limit each
 // 100 ms burst only while close to the memory limit. Do not accumulate
 // unused credit during stalls or extend this to the HTTP process.
-struct ExtractionBudget {
+pub(super) struct ExtractionBudget {
     limit: u64,
     started: Instant,
     files: u64,
@@ -79,7 +79,7 @@ impl ExtractionBudget {
             .parse()
             .ok()
     }
-    fn new() -> Option<Self> {
+    pub(super) fn new() -> Option<Self> {
         let limit = Self::read("memory.max")?;
         Some(Self {
             limit,
@@ -88,12 +88,14 @@ impl ExtractionBudget {
             bytes: 0,
         })
     }
-    fn account(&mut self, size: u64) {
-        self.files += 1;
+    pub(super) fn account(&mut self, size: u64, member: bool) {
+        self.files += u64::from(member);
         self.bytes += size;
         // Scale both metadata and output with the cgroup budget. At 512 MiB
         // this allows 96 files or 2 MiB per slice under memory pressure.
-        if self.files < (self.limit >> 24).max(1) * 3 && self.bytes < (self.limit >> 8).max(1) {
+        if self.files < (self.limit >> 24).max(1) * 3
+            && self.bytes < (self.limit >> 8).clamp(64 << 10, 2 << 20)
+        {
             return;
         }
         if Self::read("memory.current").is_some_and(|used| used >= self.limit - self.limit / 8)
@@ -104,6 +106,30 @@ impl ExtractionBudget {
         self.started = Instant::now();
         self.files = 0;
         self.bytes = 0;
+    }
+}
+
+// Preserve io::copy's fast path without a memory controller. Under a
+// finite cgroup limit the largest member cannot consume a whole extra
+// file of burst credit. Charge only bytes actually written.
+pub(super) fn copy_limited(
+    input: &mut impl Read,
+    output: &mut fs::File,
+    budget: &mut Option<ExtractionBudget>,
+) -> Result<u64> {
+    let Some(budget) = budget else {
+        return Ok(io::copy(input, output)?);
+    };
+    let mut total = 0;
+    let chunk = (budget.limit >> 8).clamp(64 << 10, 2 << 20);
+    loop {
+        let left = chunk.saturating_sub(budget.bytes).max(1);
+        let n = io::copy(&mut input.by_ref().take(left), output)?;
+        budget.account(n, false);
+        total += n;
+        if n < left {
+            return Ok(total);
+        }
     }
 }
 
@@ -168,7 +194,7 @@ fn unpack(reader: impl Read, dir: &Path) -> Result<()> {
         }
         total += size;
         if let Some(b) = &mut budget {
-            b.account(size);
+            b.account(0, true);
         }
         let raw = match extended.path {
             Some(name) => name,
@@ -217,7 +243,7 @@ fn unpack(reader: impl Read, dir: &Path) -> Result<()> {
         } else if kind.is_file() {
             let mode = entry.header().mode()? & 0o777;
             let mut output = fs::File::create_new(&dest)?;
-            if io::copy(&mut entry, &mut output)? != size {
+            if copy_limited(&mut entry, &mut output, &mut budget)? != size {
                 return Err("Z_BUF_ERROR: truncated member".into());
             }
             output.set_permissions(fs::Permissions::from_mode(mode))?;
@@ -285,6 +311,26 @@ mod tests {
         }
         assert!(safe_link("qinglong/source/node_modules/p/q", "../s"));
         assert!(!safe_link("qinglong/source/x", "/tmp/x"));
+    }
+
+    #[test]
+    fn large_member_crosses_several_budget_windows() {
+        let mut budget = Some(ExtractionBudget {
+            limit: 256 << 20,
+            started: Instant::now(),
+            files: 0,
+            bytes: 0,
+        });
+        let data = vec![42; (3 << 20) + 87];
+        let mut file = tempfile::tempfile().unwrap();
+        let written = copy_limited(&mut data.as_slice(), &mut file, &mut budget).unwrap();
+        assert_eq!(written, data.len() as u64);
+        assert_eq!(budget.unwrap().bytes, 87);
+        use std::io::Seek;
+        file.rewind().unwrap();
+        let mut content = Vec::new();
+        file.read_to_end(&mut content).unwrap();
+        assert_eq!(content, data);
     }
 
     #[test]

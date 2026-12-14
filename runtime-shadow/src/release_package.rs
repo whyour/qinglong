@@ -193,6 +193,7 @@ pub(super) fn admit(root: &Path, data: &Path) -> Result<Value> {
 }
 
 struct CopyCheck {
+    budget: Option<unpack::ExtractionBudget>,
     inventory: Option<Inventory>,
     assets: serde_json::Map<String, Value>,
     start: Instant,
@@ -224,6 +225,13 @@ impl CopyCheck {
             let src = entry.path();
             let dest = to.join(&name);
             let kind = entry.file_type()?;
+            // Keep the existing hard install deadline even at 200k files.
+            if self.budget.is_some() && self.start.elapsed() >= Duration::from_secs(90) {
+                self.budget = None;
+            }
+            if let Some(budget) = &mut self.budget {
+                budget.account(0, true);
+            }
             if kind.is_dir() {
                 if src != dest {
                     fs::create_dir(&dest)?;
@@ -270,7 +278,7 @@ impl CopyCheck {
             let mode = input.metadata()?.permissions().mode() & 0o777;
             if src != dest {
                 let mut output = fs::File::create_new(&dest)?;
-                io::copy(&mut input, &mut output)?;
+                unpack::copy_limited(&mut input, &mut output, &mut self.budget)?;
                 output.set_permissions(fs::Permissions::from_mode(mode))?;
             }
             let hash = digest(&dest)?;
@@ -297,6 +305,11 @@ fn check_payload(
     inventory: Option<Inventory>,
 ) -> Result<()> {
     let mut check = CopyCheck {
+        budget: if stage.source == dest {
+            None
+        } else {
+            unpack::ExtractionBudget::new()
+        },
         start: Instant::now(),
         inventory,
         assets: stage.build["files"]
