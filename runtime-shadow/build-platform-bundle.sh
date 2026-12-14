@@ -29,7 +29,16 @@ mkdir "$root/node_modules"
 target=${CARGO_TARGET_DIR:-$work/target}
 # Alpine 32-bit targets use musl 1.2 time64. Match the ABI of the C runtime
 # for libc's calendar and file timestamps, including dates past 2038.
-case "$(rustc -vV | sed -n 's/^host: //p')" in
+host=$(rustc -vV | sed -n 's/^host: //p')
+case "$host" in
+  arm-*-linux-musleabihf|armv7-*-linux-musleabihf)
+    # Use the same pinned SQLite alignment fix as the ARM matrix.
+    cc_var="CC_${host//-/_}"
+    export QL_ARM_REAL_CC="${!cc_var:-${TARGET_CC:-${CC:-cc}}}"
+    export "$cc_var=$root/runtime-shadow/sqlite-arm-cc.py"
+    ;;
+esac
+case "$host" in
   arm-*-linux-musleabihf|armv7-*-linux-musleabihf|i686-*-linux-musl)
     export RUSTFLAGS="${RUSTFLAGS:-} --cfg libc_unstable_musl_v1_2"
     ;;

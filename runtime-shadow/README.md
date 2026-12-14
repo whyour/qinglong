@@ -99,18 +99,36 @@ bash runtime-shadow/standalone-bundle.sh 1024 second first
 QL_TEST_LEGACY_RECEIPT=1 bash runtime-shadow/standalone-bundle.sh 512 first second
 ```
 
-512 MiB 使用容器内回环索引，1 GiB 使用本地文件。两者均禁用容器外网。测试两次损坏输入、重复下载、下载中重启互斥、原版 CLI 的预启动和两次真实版本切换。核对 PID 1、提交和文件摘要、登录会话、面板配置、入口页面、脚本与样式、gzip、6 秒调度记录、SQLite 完整性及冷重启。默认用例在下载进程退出后，暂时去掉一次性容器内 Node 的执行权限，分别改动预检回执、构造摘要相符的平台错配、混入额外依赖，确认拒绝和清理，再用原包切换。额外的旧回执用例保留 Node 执行权限。测试卷含临时会话，验收后清理专属目录。
+512 MiB 使用容器内回环索引，1 GiB 使用本地文件。两者均禁用容器外网。测试两次损坏输入、重复下载、下载中重启互斥、候选程序预检和两次真实版本切换。核对 PID 1、提交和文件摘要、登录会话、面板配置、入口页面、脚本与样式、gzip、6 秒调度记录、SQLite 完整性及冷重启。默认用例在下载进程退出后，暂时去掉一次性容器内 Node 的执行权限，分别改动预检回执、构造摘要相符的平台错配、混入额外依赖，确认拒绝和清理，再用原包切换。额外的旧回执用例保留 Node 执行权限。测试卷含临时会话，验收后清理专属目录。
 
-独立面板用自身的 `--stage-upgrade` 子进程处理格式 2 平台包。收到任务回执后继续后台执行，复用原安装器的锁、状态与日志。测试检查子进程的可执行文件和参数，损坏下载测试全程取消容器中 Node 的执行权限。旧源码包仍走原 CLI，旧格式 2 回执的安装校验保留兼容路径。
+独立面板用自身的 `--stage-upgrade` 子进程处理格式 2 平台包。收到任务回执后继续后台执行，复用原安装器的锁、状态与日志。测试检查子进程的可执行文件和参数，损坏下载测试全程取消容器中 Node 的执行权限。旧源码包也由同一工作进程处理，只在安装目录尚未声明格式 2 时选择旧源。先取得静态清单再固定源码提交，使用 curl 和 unzip，缺少依赖时在临时目录调用已安装的 pnpm。格式 2 校验失败不会降级到旧源。
 
 - Rust 根据编译目标选择索引条目。curl 负责 HTTPS 传输，仅允许回环 HTTP，重定向限定 HTTPS。索引上限 1 MiB，归档上限 512 MiB。在线下载边写边算 SHA-256 并核对预期长度。本地离线包在暂存目录保存快照，须由使用方确认来源。
 - Rust 逐项读取 gzip 和 tar，最多 20 万项、2 GiB 文件内容。只允许普通文件、目录和源码内的相对链接。延迟创建链接，拒绝重名、特殊文件、越界、损坏尾部及额外数据。清单边读边算摘要，文件索引写入私有临时 SQLite，每个索引的页缓存目标为 768 KiB，关闭时删除。需为临时目录预留磁盘空间。
-- 下载进程降低自身 CPU 优先级。在 cgroup v2 中，内存使用达到限额的 7/8 后按条目数和输出字节限制解压突发写入。512 MiB 下每处理 96 项或累计 2 MiB 时检查一次，必要时补足 100 ms。检查在文件边界进行，单个大文件可能超过该批次大小。原有的任务重叠策略不变。
-- 已安装的 Node 工具报告 ABI，执行依赖加载、SQLite 和预启动探针。平台匹配、清单、修复后差异校验和就绪指针发布由 Rust 负责。离线模式仅在明确设置 `QL_UPGRADE_REPAIR_DEPS=1` 时允许一次依赖修复。Node 脚本运行能力仍保留。
+- 下载进程降低自身 CPU 优先级。在 cgroup v2 中，内存使用达到限额的 7/8 后按条目数和输出字节限制解压突发写入。512 MiB 下每处理 96 项或累计 2 MiB 时检查一次，必要时补足 100 ms。大文件按剩余字节预算分段，安装复制也遵守同一预算。复制 90 秒后不再主动等待，保留安装的 300 秒超时和任务原有的防重入策略。
+- 打包时记录构建镜像中 Node 的版本、N-API 和可执行文件 SHA-256。发布前仍在镜像里对归档中的 JS 依赖及 SQLite 做实际加载验证。宿主 Node 摘要一致或未安装 Node 时，新包使用 Rust 预检回执。Rust 校验宿主架构、字节序、浮点 ABI、libc 和完整清单，再在空工作目录以受限环境运行候选程序的 `--upgrade-probe`，检查编译提交、平台、SQLite 读写和 2038 年后的调度。安装前重新核对回执摘要、宿主运行时和文件清单。回执中的 Node 信息来自构建机，空 `execPath` 代表宿主没有 Node。此时 JS 脚本和切回 Node 需要另行恢复运行环境。
+- 缺少新构建标记，或本地 Node 摘要不一致时，继续用真实 Node 检查 ABI、依赖和旧后端。旧回执由 Rust 对照清单及真实 ABI 复核，在读入 JS 模块前校验暂存内容。仅允许在明确的依赖故障后修复一次，离线时还需显式设置 `QL_UPGRADE_REPAIR_DEPS=1`。Rust 隔离修复目录、核对 pnpm 8.3.1 和锁文件、检查修复后的依赖清单。pnpm 和 JS 探针仍可能使用 Node。
+- `QL_TEST_NATIVE_ONLY=blocked` 在下载、安装和重启期间禁止容器内的 Node 执行。`absent` 将容器可写层内的 Node 移出搜索路径。两个包都要包含新构建标记。旧回执用例使用兼容模式，单独执行。支持 256、384、512 和 1024 MiB，每次使用新的临时目录。在 Linux dev 主机运行 `QL_TEST_NATIVE_ONLY=absent python3 runtime-shadow/measure-upgrade.py 256 first second`。采样由容器外部完成，记录 cgroup CPU、匿名内存、文件缓存、PID 1 和升级进程 RSS，并保留逐次计划时间到实际启动的延迟。两次安装和冷重启后核对每个触发 ID。
 
 ### 架构和清单测试
 
 以 `.github/workflows/build-docker-image.yml` 的升级包矩阵为准。glibc 包含 amd64、arm64、ppc64le、s390x，musl 另含 arm/v6、arm/v7、386。Rust 1.90 官方组件清单未提供 s390x musl 的预编译标准库。支持选择某个包不代表已完成对应平台的构建、动态依赖和运行验收。32 位 musl 1.2 的原生打包启用 `--cfg libc_unstable_musl_v1_2` 以使用 64 位时间接口，交叉编译时需为对应目标设置同样的 rustflags。
+
+在 dev 的全新 `/tmp/ql-native.XXXXXXXX` 目录下运行交叉检查。使用包含 `runtime-shadow` 的实验源码目录、Rust 1.90 和对应标准库、Zig 0.14.1、rust-lld、file、QEMU 用户态模拟器和 Debian 12 交叉运行库。s390x musl 还需匹配的 rust-src 和支持 Cargo `-Zbuild-std` 的工具链。本轮只在一次性环境里为这一实验启用了 `RUSTC_BOOTSTRAP=1`，正式构建还需独立评审。目标名称可作为参数传入，默认处理整个矩阵。
+
+```sh
+export QL_DEV_FIXTURE="$PWD" QL_MATRIX_WORK="$PWD/validated"
+export CARGO_TARGET_DIR="$PWD/build" QL_SYSROOTS="$PWD/abi/usr"
+export QL_RUST_SOURCE_COMMIT="$commit" QL_BUNDLE_BASE_IMAGE="$image"
+python3 "$source/runtime-shadow/check-linux-targets.py"
+bash "$source/runtime-shadow/validate-linux-http.sh" x86_64-unknown-linux-gnu
+```
+
+每个构建运行 SQLite、平台与日历探针。第二个命令按指定目标在断网只读容器内启动完整 HTTP 和原生调度，验证首次初始化、登录、配置、冷重启复用原会话以及 SQLite 完整性。测试使用最小静态页面和真实任务监督脚本，不依赖在主机注册 binfmt。QEMU 主要用于功能检查，设备性能需在相应硬件上测量。压测结束后清理各自临时目录和容器。
+
+32 位 ARM 使用锁文件内的 SQLite 3.50.2。首次建表会经过 `sqlite3ResolveSelfReference`，该版本把字节数组转为需要 8 字节对齐的 `SrcList`。Zig 的对齐检查在 ARM1176 和 Cortex-A7 上都触发了异常。实验打包与交叉编译通过 `sqlite-arm-cc.py` 在私有源码副本中声明 `_Alignas(SrcList)`。适配器仅处理摘要匹配的 SQLite 源，不修改 Cargo 缓存，也不关闭检查。升级 `libsqlite3-sys` 时应核对 [SQLite 上游的结构体对齐实现](https://github.com/sqlite/sqlite/blob/master/src/resolve.c) 并移除此临时适配。直接运行 Cargo 构建 32 位 ARM 目标时需要同样的编译器设置。
+
+在支持 IA32 的 x64 Linux 内核上可以设置 `QL_I686_NATIVE=1`，直接运行 i686 ELF。当前 dev 的 QEMU i386 通过了 SQLite 和日历自检，但 HTTP 服务退出时出现线程本地存储异常。同一程序在内核兼容模式下正常退出。QEMU 环境给服务启动和账号操作分别留出 300 秒，面板本身的超时没有变化。
 
 在 dev 的隔离目录运行 `python3 runtime-shadow/manifest-memory.py`。脚本通过 Cargo 测试构建，在新进程中分别跑旧版内存索引和 SQLite 索引，输出清单大小、相同输入的摘要、三轮峰值 RSS 与耗时。该单项测量只覆盖清单解析和索引创建。整包安装和定时任务验收另按上文执行。
 
