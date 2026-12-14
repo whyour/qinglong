@@ -60,7 +60,55 @@ pub(super) fn extract(archive: &Path, dir: &Path) -> Result<()> {
     })
 }
 
+// On a small cgroup, thousands of inode and page-cache allocations in a
+// burst can stall the independent task runner in direct reclaim. Limit each
+// 100 ms burst only while close to the memory limit. Do not accumulate
+// unused credit during stalls or extend this to the HTTP process.
+struct ExtractionBudget {
+    limit: u64,
+    started: Instant,
+    files: u64,
+    bytes: u64,
+}
+
+impl ExtractionBudget {
+    fn read(name: &str) -> Option<u64> {
+        fs::read_to_string(Path::new("/sys/fs/cgroup").join(name))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    }
+    fn new() -> Option<Self> {
+        let limit = Self::read("memory.max")?;
+        Some(Self {
+            limit,
+            started: Instant::now(),
+            files: 0,
+            bytes: 0,
+        })
+    }
+    fn account(&mut self, size: u64) {
+        self.files += 1;
+        self.bytes += size;
+        // Scale both metadata and output with the cgroup budget. At 512 MiB
+        // this allows 96 files or 2 MiB per slice under memory pressure.
+        if self.files < (self.limit >> 24).max(1) * 3 && self.bytes < (self.limit >> 8).max(1) {
+            return;
+        }
+        if Self::read("memory.current").is_some_and(|used| used >= self.limit - self.limit / 8)
+            && let Some(delay) = Duration::from_millis(100).checked_sub(self.started.elapsed())
+        {
+            std::thread::sleep(delay);
+        }
+        self.started = Instant::now();
+        self.files = 0;
+        self.bytes = 0;
+    }
+}
+
 fn unpack(reader: impl Read, dir: &Path) -> Result<()> {
+    let mut budget = ExtractionBudget::new();
     let mut ar = Archive::new(reader.take((2560u64 << 20) + 1));
     let mut extensions = Extended::default();
     let mut total = 0u64;
@@ -119,6 +167,9 @@ fn unpack(reader: impl Read, dir: &Path) -> Result<()> {
             return Err("archive exceeds extraction limits".into());
         }
         total += size;
+        if let Some(b) = &mut budget {
+            b.account(size);
+        }
         let raw = match extended.path {
             Some(name) => name,
             None => String::from_utf8(entry.header().path_bytes().into_owned())?,

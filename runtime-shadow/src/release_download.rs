@@ -304,6 +304,12 @@ pub(crate) fn run() -> Result<()> {
     println!("{state}");
     io::stdout().flush()?;
     drop(launch);
+    // This dedicated worker and its children yield CPU to the live panel
+    // and user tasks. A restricted nice operation does not invalidate a job.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::nice(10);
+    }
     let mut job = Job { root, state };
     job.publish(json!({"status":"running","pid":std::process::id(),"artifact":"qinglong-bundle"}))?;
     let result = execute(&mut job, &tmp);
