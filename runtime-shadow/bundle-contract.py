@@ -1,0 +1,215 @@
+"""Run only from standalone-bundle.sh in a disposable panel container."""
+import functools
+import gzip
+import hashlib
+import http.server
+import json
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import sys
+import threading
+import time
+from pathlib import Path
+from urllib.error import URLError
+from urllib.request import Request, urlopen
+
+phase, mem = sys.argv[1:]
+root = Path('/ql')
+data = root / 'data'
+packages = Path('/packages')
+index = data / 'index'
+api = 'http://127.0.0.1:5700/panel/'
+assert __debug__ and Path('/.dockerenv').is_file() and os.environ['QL_RUST_PANEL'] == '1'
+assert int(Path('/sys/fs/cgroup/memory.max').read_text()) == int(mem) * 1048576
+records = json.loads((packages / 'records.json').read_text())
+token = None
+
+
+def bundle_request(route, body=None, expected=200):
+    method = 'GET' if body is None else 'POST' if route in ('user/login', 'crons') else 'PUT'
+    headers = {'Content-Type': 'application/json'}
+    if token:
+        headers['Authorization'] = 'Bearer ' + token
+    req = Request(api + 'api/' + route, method=method, headers=headers,
+                  data=None if body is None else json.dumps(body).encode())
+    with urlopen(req, timeout=12) as response:
+        result = json.load(response)
+    assert result['code'] == expected, (route, result['code'], expected)
+    return result.get('data')
+
+
+def bundle_wait(probe, timeout=360):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            result = probe()
+            if result:
+                return result
+        except (ConnectionError, URLError, TimeoutError):
+            pass
+        time.sleep(0.35)
+    raise AssertionError('Timed out waiting for ' + str(probe))
+
+
+def bundle_status(job, target):
+    current = bundle_request('system/update-status')
+    if current.get('id') != job['id'] or current.get('status') not in ('ready', 'completed', 'failed'):
+        return None
+    assert current['status'] == target, (job['action'], current.get('phase'), current.get('error'))
+    return current
+
+
+def select_bundle(record, damaged=False):
+    package = packages / record['filename']
+    if mem == '512':
+        entry = dict(record, url='http://127.0.0.1:18971/bundle.tar.gz')
+        if damaged:
+            entry['sha256'] = '0' * 64
+        linked = index / 'bundle.tar.gz'
+        linked.unlink(missing_ok=True)
+        linked.symlink_to(package)
+        (index / 'latest.json').write_text(json.dumps({
+            'format': 2, 'sourceCommit': record['sourceCommit'],
+            'packages': {record['target']: entry},
+        }))
+    else:
+        selected = data / 'input.tar.gz'
+        if damaged:
+            with package.open('rb') as f:
+                selected.write_bytes(f.read(1024))
+        else:
+            shutil.copyfile(package, selected)
+
+
+def verify_active_bundle(record, previous=None):
+    health = bundle_wait(lambda: bundle_request('health'), 45)
+    build = health['build']
+    assert health['services']['grpc'] and health['status'] == 'ok'
+    assert build['sourceCommit'] == record['sourceCommit']
+    assert build['version'] == record['version']
+    assert build['backendSha256'] == record['native'] == hashlib.sha256(Path('/proc/1/exe').read_bytes()).hexdigest()
+    active = Path('/proc/1/exe').resolve().parents[2]
+    if previous:
+        assert build['instanceId'] != previous
+        pointer = json.loads((root / '.rust-releases/active.json').read_text())
+        assert active == root / '.rust-releases' / pointer['id']
+        assert pointer['backendSha256'] == record['native']
+    if token:
+        assert bundle_request('user')['username'] == 'isolated'
+        assert bundle_request('system/config')['info']['panelTitle'] == 'kept'
+    manifest = json.loads((active / 'static/build-info.json').read_text())
+    assert manifest['sourceCommit'] == record['sourceCommit']
+    files = manifest['files']
+    with urlopen(api, timeout=8) as res:
+        html = res.read()
+    assert hashlib.sha256(html).hexdigest() == files['dist/index.html']
+    scripts = re.findall(r'(?:src|href)="\./([^"/]+\.(?:js|css))"', html.decode())
+    assert scripts and any(s.endswith('.js') for s in scripts)
+    compressed = 0
+    for name in scripts:
+        with urlopen(Request(api + name, headers={'Accept-Encoding': 'gzip'}), timeout=12) as res:
+            body = res.read()
+            if res.headers.get('Content-Encoding') == 'gzip':
+                compressed += 1
+                body = gzip.decompress(body)
+            assert hashlib.sha256(body).hexdigest() == files['dist/' + name]
+    assert compressed
+    print('PID 1', build['sourceCommit'][:9], 'assets', len(scripts), 'gzip', compressed)
+    return build['instanceId']
+
+
+def no_workers(pid):
+    if Path('/proc', str(pid)).exists():
+        return False
+    for stat in Path('/proc').glob('[0-9]*/stat'):
+        try:
+            state, parent, *_ = stat.read_text().rsplit(') ', 1)[1].split()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        if parent == '1' and state == 'Z':
+            return False
+    return True
+
+
+def check_timer_slots(minimum):
+    with sqlite3.connect('file:/ql/data/db/database.sqlite?mode=ro', uri=True) as db:
+        rows = db.execute('SELECT id,scheduled_at,state,counted,exit_code FROM CronTriggers '
+                          'WHERE scheduled_at IS NOT NULL ORDER BY scheduled_at').fetchall()
+        if len(rows) < minimum or not all(r[2] == 'finished' for r in rows):
+            return None
+        assert all(r[3:] == (1, 0) for r in rows)
+        assert db.execute('PRAGMA integrity_check').fetchone() == ('ok',)
+    starts = (data / 'starts').read_text().splitlines()
+    assert len(starts) == len(set(starts)) == len(rows)
+    assert starts == [r[0] for r in rows]
+    assert all(b[1] - a[1] == 6000 for a, b in zip(rows, rows[1:]))
+    return len(rows)
+
+
+if phase == 'apply':
+    instance = verify_active_bundle(records[0])
+    creds = {'username': 'isolated', 'password': secrets.token_hex(18)}
+    bundle_request('user/init', creds)
+    token = bundle_request('user/login', creds)['token']
+    (data / 'session').write_text(token)
+    bundle_request('system/config/panel-title', {'panelTitle': 'kept'})
+    (data / 'scripts/watch.sh').write_text('echo "$QL_TRIGGER_ID" >> /ql/data/starts\n')
+    bundle_request('crons', {'name': 'watch', 'schedule': '*/6 * * * * *', 'command': 'bash /ql/data/scripts/watch.sh'})
+    count = bundle_wait(lambda: check_timer_slots(2), 35)
+    if mem == '512':
+        index.mkdir()
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 18971), functools.partial(
+            http.server.SimpleHTTPRequestHandler, directory=str(index)))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    workers = []
+    for attempt in range(2):
+        select_bundle(records[1], damaged=True)
+        request = bundle_request('system/update', {})
+        assert request['status'] == 'starting'
+        failed = bundle_wait(functools.partial(bundle_status, request, 'failed'))
+        if mem == '512':
+            assert 'checksum' in failed['error']
+        else:
+            assert failed['phase'] == 'extracting' and 'Z_BUF_ERROR' in failed['error']
+        bundle_wait(lambda: no_workers(failed['pid']), 8)
+        workers.append(failed['pid'])
+        assert verify_active_bundle(records[0]) == instance
+        print('Rejected damaged download and reaped worker', attempt + 1)
+    transitions = []
+    for candidate, route in [(records[1], 'system/reload'), (records[0], 'update/system')]:
+        select_bundle(candidate)
+        request = bundle_request('system/update', {})
+        assert request['status'] == 'starting'
+        assert bundle_request('system/update', {})['id'] == request['id']
+        bundle_request('system/reload', {}, expected=400)
+        ready = bundle_wait(functools.partial(bundle_status, request, 'ready'))
+        bundle_wait(lambda: no_workers(ready['pid']), 8)
+        workers.append(ready['pid'])
+        assert ready['sourceCommit'] == candidate['sourceCommit']
+        stage = Path('/proc/1/exe').resolve().parents[2] / '.tmp' / ready['stageDirectory']
+        assert json.loads((stage / 'prestart.json').read_text())['sourceCommit'] == candidate['sourceCommit']
+        print('Downloaded and prestarted', ready['sourceCommit'][:9])
+        job = bundle_request(route, {'type': 'system'} if route == 'system/reload' else {})
+        result = bundle_wait(functools.partial(bundle_status, job, 'completed'))
+        assert result['backendSha256'] == candidate['native']
+        instance = verify_active_bundle(candidate, instance)
+        count = bundle_wait(lambda: check_timer_slots(count + 1), 40)
+        transitions.append({'route': route, 'commit': candidate['sourceCommit'], 'slots': count})
+    assert len(set(workers)) == 4
+    (data / 'transitions').write_text(json.dumps([transitions, instance, workers]))
+elif phase == 'reopen':
+    token = (data / 'session').read_text()
+    transitions, instance, workers = json.loads((data / 'transitions').read_text())
+    verify_active_bundle(records[0], instance)
+    count = bundle_wait(lambda: check_timer_slots(transitions[-1]['slots'] + 1), 40)
+    for exe in Path('/proc').glob('[0-9]*/exe'):
+        assert exe.resolve().name not in ('node', 'pm2')
+    report = dict(mem=int(mem), transitions=transitions, settled=count, cold=True, damagedRejected=True,
+                  workersReaped=len(workers), duplicateReused=True, restartBlocked=True)
+    (data / 'proof.json').write_text(json.dumps(report))
+    print(report)
+else:
+    raise ValueError(phase)

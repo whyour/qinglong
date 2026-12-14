@@ -86,6 +86,21 @@ bash runtime-shadow/build-platform-bundle.sh   "$job/source.tar" static "$job/pr
 
 仅用于隔离测试。同一提交和平台下，原生包与常规包的文件名相同，必须分开存放和索引。未修改公开发布任务。原生程序放在 `static/build/qinglong-runtime-shadow`。启用 Rust 时，显式的 `QL_RUST_BIN` 和原有的 `bin/qinglong-runtime-shadow` 仍优先。普通 Node 启动不自动切到 Rust。
 
+### 完整包往返验证
+
+在 dev 专属的 `/tmp/ql-rustpanel.*` 目录中，将两个不同提交的构建输出分别放入 `first`、`second`。两个提交都须具有 Rust 直接管理的下载工作进程和打包入口。使用本轮可信构建，测试脚本会把第一份源码及其依赖和静态目录作为初始安装。每个输出目录应仅有一份包及其 JSON 记录。
+
+```sh
+export QL_DEV_FIXTURE="$PWD"
+export QL_BUNDLE_BASE_IMAGE="$image"
+bash runtime-shadow/standalone-bundle.sh 512 first second
+bash runtime-shadow/standalone-bundle.sh 1024 second first
+```
+
+512 MiB 使用容器内回环索引，1 GiB 使用本地文件。两者均禁用容器外网。测试两次损坏输入、重复下载、下载中重启互斥、原版 CLI 的预启动和两次真实版本切换。核对 PID 1、提交和文件摘要、登录会话、面板配置、入口页面、脚本与样式、gzip、6 秒调度记录、SQLite 完整性及冷重启。测试卷含临时会话，验收后清理专属目录。
+
+Rust 在独立入口直接启动并回收单次 Node 下载工具。收到任务回执后，下载仍在后台继续。与原安装器共用任务锁、状态、日志与 `runJob`，无需通过 PM2 的分离进程启动。原 Node 面板的启动器保持原行为。
+
 ### 原生版本切换
 
 `PUT /api/system/reload` 的 `type=system` 和 `PUT /api/update/system` 使用同一条升级路径。只在独立实验面板启用。旧面板的 CLI 下载、校验及手工升级路径没有改变。
