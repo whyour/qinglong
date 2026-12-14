@@ -185,7 +185,12 @@ impl Calendar {
                             clock.tm_sec = s as i32;
                             clock.tm_isdst = -1;
                             // SAFETY: mktime receives an initialized, writable tm.
-                            let time = unsafe { libc::mktime(&mut clock) };
+                            let time = i64::from(unsafe { libc::mktime(&mut clock) });
+                            // A narrow time_t reports overflow as -1. Never wrap a
+                            // future slot back to the Unix epoch.
+                            if time == -1 && day.year() > 1970 {
+                                return None;
+                            }
                             if clock.tm_hour != h as i32
                                 || clock.tm_min != m as i32
                                 || clock.tm_mday != day.day() as i32
@@ -227,7 +232,7 @@ impl Calendar {
 fn first_occurrence(seconds: i64, clock: &libc::tm) -> Option<i64> {
     let delta = local(seconds.checked_sub(86400)?)?.tm_gmtoff - clock.tm_gmtoff;
     if delta > 0 {
-        let earlier = seconds.checked_sub(delta)?;
+        let earlier = seconds.checked_sub(i64::from(delta))?;
         if local(earlier)?.tm_gmtoff == clock.tm_gmtoff + delta {
             return Some(earlier);
         }
@@ -235,6 +240,8 @@ fn first_occurrence(seconds: i64, clock: &libc::tm) -> Option<i64> {
     Some(seconds)
 }
 fn local(seconds: i64) -> Option<libc::tm> {
+    // Infer the actual libc time_t width, including 32-bit musl time64 builds.
+    let seconds = seconds.try_into().ok()?;
     let mut out = std::mem::MaybeUninit::uninit();
     // SAFETY: localtime_r fills this caller-owned tm before returning non-null.
     unsafe {
@@ -255,6 +262,16 @@ mod tests {
         assert_eq!(c.next(5101), Some(10000));
         assert_eq!(c.latest(5000, 9999), None);
         assert_eq!(c.latest(5000, 15000), Some(15000));
+    }
+    #[test]
+    fn calendar_does_not_wrap_past_signed_32_bit_seconds() {
+        let c = Calendar::parse("* * * * * *").unwrap();
+        let after = (i64::from(i32::MAX) + 2) * 1000;
+        if !cfg!(target_pointer_width = "32") || local(after.div_euclid(1000)).is_some() {
+            assert_eq!(c.next(after), Some(after + 1000));
+        } else {
+            assert_eq!(c.next(after), None);
+        }
     }
     #[test]
     fn reject_invalid_rules() {

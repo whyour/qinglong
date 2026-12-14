@@ -27,6 +27,13 @@ diff -qr "$root/patches" "$prod/patches"
 cp -a "$assets" "$root/static"
 mkdir "$root/node_modules"
 target=${CARGO_TARGET_DIR:-$work/target}
+# Alpine 32-bit targets use musl 1.2 time64. Match the ABI of the C runtime
+# for libc's calendar and file timestamps, including dates past 2038.
+case "$(rustc -vV | sed -n 's/^host: //p')" in
+  arm-*-linux-musleabihf|armv7-*-linux-musleabihf|i686-*-linux-musl)
+    export RUSTFLAGS="${RUSTFLAGS:-} --cfg libc_unstable_musl_v1_2"
+    ;;
+esac
 QL_RUST_SOURCE_COMMIT=$commit cargo build --release --locked --target-dir "$target" \
   --manifest-path "$root/runtime-shadow/Cargo.toml"
 # Verify the binary in the actual target environment before creating a record.

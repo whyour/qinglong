@@ -166,6 +166,12 @@ if phase == 'apply':
             http.server.SimpleHTTPRequestHandler, directory=str(index)))
         threading.Thread(target=server.serve_forever, daemon=True).start()
     workers = []
+    # The disposable image must reject transport and gzip failures even
+    # when no JS worker can start.
+    node = Path(shutil.which('node')).resolve()
+    mode = node.stat().st_mode & 0o777
+    node.chmod(mode & ~0o111)
+    assert not os.access(node, os.X_OK) and not shutil.which('node')
     for attempt in range(2):
         select_bundle(records[1], damaged=True)
         request = bundle_request('system/update', {})
@@ -179,6 +185,7 @@ if phase == 'apply':
         workers.append(failed['pid'])
         assert verify_active_bundle(records[0]) == instance
         print('Rejected damaged download and reaped worker', attempt + 1)
+    node.chmod(mode)
     transitions = []
     for candidate, route in [(records[1], 'system/reload'), (records[0], 'update/system')]:
         select_bundle(candidate)
@@ -186,7 +193,15 @@ if phase == 'apply':
         assert request['status'] == 'starting'
         assert bundle_request('system/update', {})['id'] == request['id']
         bundle_request('system/reload', {}, expected=400)
+        active = bundle_request('system/update-status')
+        assert active['id'] == request['id'] and active['status'] == 'running', active.get('error')
+        process = Path('/proc', str(active['pid']))
+        assert (process / 'exe').samefile('/proc/1/exe')
+        assert b'--stage-upgrade' in (process / 'cmdline').read_bytes().split(b'\0')
         ready = bundle_wait(functools.partial(bundle_status, request, 'ready'))
+        assert ready['pid'] == active['pid']
+        if mem == '512':
+            assert ready['downloadedBytes'] == ready['totalBytes'] == candidate['size']
         bundle_wait(lambda: no_workers(ready['pid']), 8)
         workers.append(ready['pid'])
         assert ready['sourceCommit'] == candidate['sourceCommit']
@@ -221,6 +236,22 @@ if phase == 'apply':
                 failure = bundle_wait(functools.partial(bundle_status, rejected, 'failed'))
                 assert 'receipt' in failure['error']
                 receipt.write_bytes(original)
+                # A consistent set of new hashes must still fail a platform mismatch.
+                manifest = stage / 'bundle.json'
+                raw = manifest.read_bytes()
+                altered = json.loads(raw)
+                altered['target']['arch'] = 'wrong-abi'
+                manifest.write_text(json.dumps(altered, separators=(',', ':')))
+                proof = dict(prestart, manifestSha256=hashlib.sha256(manifest.read_bytes()).hexdigest())
+                receipt.write_text(json.dumps(proof))
+                marker.write_text(json.dumps(dict(selected, nativePrestart=hashlib.sha256(receipt.read_bytes()).hexdigest())))
+                rejected = bundle_request(route, body)
+                failure = bundle_wait(functools.partial(bundle_status, rejected, 'failed'))
+                assert 'platform or runtime changed' in failure['error'], failure.get('error')
+                manifest.write_bytes(raw)
+                marker.write_text(json.dumps(selected))
+                receipt.write_bytes(original)
+                del raw, altered
                 extra = stage / 'qinglong-develop/node_modules/fixture-unlisted'
                 extra.write_text('not in manifest')
                 rejected = bundle_request(route, body)
@@ -229,7 +260,7 @@ if phase == 'apply':
                 extra.unlink()
                 assert not list((root / '.rust-releases').glob('*.partial'))
                 assert bundle_request('health')['build']['instanceId'] == instance
-                print('Rejected changed receipt and extra dependency, still serving')
+                print('Rejected changed receipt, wrong architecture and extra dependency, still serving')
             start = time.monotonic()
             job = bundle_request(route, body)
             assert bundle_request(route, body)['id'] == job['id']
@@ -253,7 +284,8 @@ elif phase == 'reopen':
         assert exe.resolve().name not in ('node', 'pm2')
     report = dict(mem=int(mem), transitions=transitions, settled=count, cold=True, damagedRejected=True,
                   workersReaped=len(workers), duplicateReused=True, restartBlocked=True,
-                  nodeExecutionDisabled=not legacy, legacyReceipt=legacy, rejectedStagedChanges=0 if legacy else 4)
+                  nodeExecutionDisabled=not legacy, legacyReceipt=legacy, rejectedStagedChanges=0 if legacy else 6,
+                  nativeWorkersVerified=2, damagedWithoutNode=2)
     (data / 'proof.json').write_text(json.dumps(report))
     print(report)
 else:

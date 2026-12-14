@@ -233,9 +233,12 @@ fn capture(source: &Path, dest: &Path) -> io::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let from = CString::new(source.as_os_str().as_bytes())?;
     let to = CString::new(dest.as_os_str().as_bytes())?;
+    // Some musl targets omit the libc wrapper. Keep the same atomic
+    // NOREPLACE operation and propagate errors from kernels without it.
     // SAFETY: both paths are NUL-terminated and live through this call.
     if unsafe {
-        libc::renameat2(
+        libc::syscall(
+            libc::SYS_renameat2,
             libc::AT_FDCWD,
             from.as_ptr(),
             libc::AT_FDCWD,
@@ -551,6 +554,22 @@ pub(crate) fn recover(path: &Path) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn capture_preserves_existing_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("current");
+        let dest = dir.path().join("retired");
+        fs::write(&source, b"one").unwrap();
+        capture(&source, &dest).unwrap();
+        fs::write(&source, b"two").unwrap();
+        assert_eq!(
+            capture(&source, &dest).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&source).unwrap(), b"two");
+        assert_eq!(fs::read(&dest).unwrap(), b"one");
+    }
     #[test]
     fn version_and_metadata_bind_the_exact_tuple() {
         let id = "node-1";
