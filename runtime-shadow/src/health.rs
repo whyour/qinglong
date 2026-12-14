@@ -10,7 +10,7 @@ use axum::{
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{Read, Write},
+    io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
@@ -31,17 +31,7 @@ pub(super) struct Probe {
 }
 
 fn executable_hash() -> Option<String> {
-    let mut file = fs::File::open("/proc/self/exe").ok()?;
-    let mut sha = ring::digest::Context::new(&ring::digest::SHA256);
-    let mut buf = [0; 32768];
-    loop {
-        let n = file.read(&mut buf).ok()?;
-        if n == 0 {
-            break;
-        }
-        sha.update(&buf[..n]);
-    }
-    Some(data_encoding::HEXLOWER.encode(sha.finish().as_ref()))
+    super::operations::system::release::running_digest().ok()
 }
 
 fn identity() -> Value {

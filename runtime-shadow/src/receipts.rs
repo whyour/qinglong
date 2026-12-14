@@ -52,11 +52,89 @@ impl Exit {
                 }))
     }
 }
-fn valid_id(s: &str) -> bool {
+pub(in crate::panel) fn valid_id(s: &str) -> bool {
     (1..=120).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
+#[cfg(target_os = "linux")]
+pub(in crate::panel) fn sync_publication(dir: &Path) -> io::Result<()> {
+    fs::File::open(dir)?.sync_all()?;
+    fs::File::open(dir.parent().ok_or(io::ErrorKind::InvalidInput)?)?.sync_all()
+}
+
+#[cfg(target_os = "linux")]
+pub(in crate::panel) struct Publication<'a> {
+    id: &'a str,
+    prefix: String,
+    pub(in crate::panel) body: String,
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> Publication<'a> {
+    pub(in crate::panel) fn new(id: &'a str, outcome: String, time: i64) -> Result<Self> {
+        let exit = Exit { outcome, time };
+        if !valid_id(id) || !exit.valid() {
+            return Err("invalid supervisor exit".into());
+        }
+        let checksum = exit.checksum(id);
+        let prefix = format!(".pending.{id}.full-{}-{time}-{checksum}-", exit.outcome);
+        let body = json!({"code":exit.code(),"signal":exit.signal(),"time":time,
+            "version":1,"checksum":checksum}).to_string();
+        Ok(Self { id, prefix, body })
+    }
+
+    pub(in crate::panel) fn publish(&self, dir: &Path) -> io::Result<()> {
+        use std::io::Write;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(&self.prefix).rand_bytes(16);
+        // A complete, checksummed empty name survives an interrupted or
+        // out-of-space JSON write. Both formats are readable by develop.
+        let marker = builder.tempfile_in(dir)?;
+        marker.keep().map_err(|e| e.error)?;
+        sync_publication(dir)?;
+        let canonical = || -> io::Result<()> {
+            let (mut file, name) = builder.tempfile_in(dir)?.keep().map_err(|e| e.error)?;
+            file.write_all(self.body.as_bytes())?;
+            file.sync_all()?;
+            match fs::hard_link(name, dir.join(self.id)) {
+                Ok(()) => fs::File::open(dir)?.sync_all(),
+                Err(e) if matches!(e.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound) => Ok(()),
+                Err(e) => Err(e),
+            }
+        };
+        match canonical() {
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) => Ok(()),
+            result => result,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_publications_survive_missing_body_and_conflicting_canonical() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = "run-1";
+    let path = dir.path().join(id);
+    fs::write(&path, b"conflict").unwrap();
+    let p = Publication::new(id, "SIGTERM".to_string(), 123).unwrap();
+    p.publish(dir.path()).unwrap();
+    assert_eq!(fs::read(path).unwrap(), b"conflict");
+    let mut sizes = vec![];
+    for file in fs::read_dir(dir.path()).unwrap().flatten() {
+        let name = file.file_name();
+        if name != id {
+            let bytes = fs::read(file.path()).unwrap();
+            let mut evidence = Evidence::default();
+            assert!(evidence.add(id, name.to_str().unwrap(), &bytes));
+            assert_eq!(evidence.verified.first().unwrap().signal(), Some("SIGTERM"));
+            sizes.push(bytes.len());
+        }
+    }
+    sizes.sort();
+    assert_eq!(sizes, vec![0, p.body.len()]);
+}
+
 fn metadata(id: &str, name: &str) -> Option<Exit> {
     let text = name.strip_prefix(&format!(".pending.{id}.full-"))?;
     let mut parts = text.split('-');

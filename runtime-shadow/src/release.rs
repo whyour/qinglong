@@ -83,6 +83,33 @@ fn digest(path: &Path) -> Result<String> {
     }
     Ok(data_encoding::HEXLOWER.encode(h.finish().as_ref()))
 }
+// Only the immutable running image can be memoized. A candidate on disk
+// is verified afresh before every exec, including rollback.
+pub(crate) fn running_digest() -> Result<String> {
+    static HASH: OnceLock<String> = OnceLock::new();
+    if let Some(hash) = HASH.get() {
+        return Ok(hash.clone());
+    }
+    let hash = digest(Path::new("/proc/self/exe"))?;
+    let _ = HASH.set(hash.clone());
+    Ok(hash)
+}
+
+fn verify_running(root: &Path, job: &Value) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let bin = root.join(BIN);
+    let active = bin.symlink_metadata()?;
+    let running = fs::metadata("/proc/self/exe")?;
+    if !active.is_file()
+        || bin.canonicalize()? != bin
+        || (active.dev(), active.ino()) != (running.dev(), running.ino())
+        || running_digest()? != job["backendSha256"]
+    {
+        return Err("native binary checksum mismatch".into());
+    }
+    Ok(())
+}
+
 fn verify(root: &Path, job: &Value) -> Result<()> {
     let bin = root.join(BIN);
     if !bin.symlink_metadata()?.is_file()
@@ -207,7 +234,7 @@ pub(crate) fn boot() -> Result<()> {
             if root != target {
                 return launch(&home, Some(&job), false);
             }
-            verify(&root, &job)?;
+            verify_running(&root, &job)?;
         }
         package::recover(&home, &root);
         return interrupted(&root);
@@ -227,7 +254,7 @@ pub(crate) fn boot() -> Result<()> {
         || job["sourceCommit"].as_str() != option_env!("QL_RUST_SOURCE_COMMIT")
         || version.is_none()
         || version != job["version"].as_str()
-        || digest(Path::new("/proc/self/exe"))? != job["backendSha256"]
+        || running_digest()? != job["backendSha256"]
     {
         return Err("trial identity does not match staged build".into());
     }

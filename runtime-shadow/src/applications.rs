@@ -182,7 +182,7 @@ fn publish(db: &Connection) -> Result<()> {
     }
     cache.extend_from_slice(b"],\"expires\":null}");
     let cache = String::from_utf8(cache)?;
-    db.execute("INSERT INTO cache.keyv(key,value) VALUES('keyv:apps',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[cache])?;
+    db.execute("INSERT INTO cache.keyv(key,value) VALUES('keyv:apps',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value IS NOT excluded.value",[cache])?;
     Ok(())
 }
 

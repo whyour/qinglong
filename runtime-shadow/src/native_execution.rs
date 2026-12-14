@@ -113,23 +113,36 @@ pub(super) fn bind(
     let (read, write) = UnixStream::pair()?;
     read.set_nonblocking(true)?;
     let timing = tokio::net::UnixStream::from_std(read)?;
-    let mut cmd = Command::new("python3");
-    cmd.args(["-I", "-S"])
-        .arg(&paths.supervisor)
-        .arg(match &log {
-            Some((name, _)) => format!(
-                "real_log_path={} no_delay=true {}",
-                super::super::quote(name),
-                task.command
-            ),
-            None => task.command.clone(),
-        })
-        .arg(std::process::id().to_string())
-        .arg(paths.exits.join(id))
-        .arg("node")
-        .arg(&paths.reporter)
-        .arg("report-start")
-        .env("QL_TRIGGER_ID", id)
+    let command = match &log {
+        Some((name, _)) => format!(
+            "real_log_path={} no_delay=true {}",
+            super::super::quote(name),
+            task.command
+        ),
+        None => task.command.clone(),
+    };
+    let marker = paths.exits.join(id);
+    let mut cmd = if cfg!(target_os = "linux") && crate::bootstrap::enabled() {
+        let mut cmd = Command::new("/proc/self/exe");
+        cmd.arg("--supervise")
+            .arg(command)
+            .arg(std::process::id().to_string())
+            .arg(marker)
+            .arg(&paths.reporter);
+        cmd
+    } else {
+        let mut cmd = Command::new("python3");
+        cmd.args(["-I", "-S"])
+            .arg(&paths.supervisor)
+            .arg(command)
+            .arg(std::process::id().to_string())
+            .arg(marker)
+            .arg("node")
+            .arg(&paths.reporter)
+            .arg("report-start");
+        cmd
+    };
+    cmd.env("QL_TRIGGER_ID", id)
         .env("QL_SUPERVISOR_RECEIPT", "1")
         .env("QL_SUPERVISOR_LOG_BOUND", "")
         .stdin(Stdio::piped())

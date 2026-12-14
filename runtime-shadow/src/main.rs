@@ -154,9 +154,15 @@ async fn detail(State(db): State<Database>, Query(query): Query<DetailQuery>) ->
     .await
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn Error>> {
-    let result = run_panel().await;
+fn main() -> Result<(), Box<dyn Error>> {
+    #[cfg(target_os = "linux")]
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--supervise")) {
+        return panel::native::supervisor::run().map_err(|e| e.to_string().into());
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(run_panel());
     if let Err(error) = &result {
         panel::operations::system::release::rollback(&error.to_string())
             .map_err(|e| e.to_string())?;

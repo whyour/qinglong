@@ -29,9 +29,15 @@ fn matches_root(paths: &Paths, pid: u32, birth: &str, trigger: &str) -> bool {
         return false;
     };
     let args: Vec<_> = raw.split(|b| *b == 0).collect();
-    args.get(3) == Some(&paths.supervisor.as_os_str().as_encoded_bytes())
-        && args.get(6) == Some(&paths.exits.join(trigger).as_os_str().as_encoded_bytes())
-        && queue::identity(pid).as_deref().ok() == Some(birth)
+    let path = paths.exits.join(trigger);
+    let marker = Some(&path.as_os_str().as_encoded_bytes());
+    let python = args.get(3) == Some(&paths.supervisor.as_os_str().as_encoded_bytes())
+        && args.get(6) == marker;
+    let native = args.len() == 7
+        && args[0] == b"/proc/self/exe"
+        && args[1] == b"--supervise"
+        && args.get(4) == marker;
+    (python || native) && queue::identity(pid).as_deref().ok() == Some(birth)
 }
 
 pub(super) fn request(

@@ -115,7 +115,7 @@ pub(crate) fn prepare(path: &Path) -> Result<(), Box<dyn Error>> {
             return Err("inconsistent account snapshots".into());
         }
     }
-    tx.execute("INSERT OR IGNORE INTO CrontabViews(name,type,position,createdAt,updatedAt) VALUES('全部任务',1,2250000000000000,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",[])?;
+    tx.execute("INSERT OR IGNORE INTO CrontabViews(name,type,position,createdAt,updatedAt) SELECT '全部任务',1,2250000000000000,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP WHERE NOT EXISTS(SELECT 1 FROM CrontabViews WHERE name='全部任务')",[])?;
     tx.commit()?;
     drop(db);
     super::panel::system_command(path, true, false).map_err(|e| e.to_string())?;

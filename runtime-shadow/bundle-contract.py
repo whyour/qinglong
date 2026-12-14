@@ -282,6 +282,7 @@ if phase == 'apply':
     transitions = []
     for candidate, route in [(records[1], 'system/reload'), (records[0], 'update/system')]:
         select_bundle(candidate)
+        stage_at = time.time_ns() // 1000000
         staging = time.monotonic()
         request = bundle_request('system/update', {})
         assert request['status'] == 'starting'
@@ -362,6 +363,7 @@ if phase == 'apply':
                 assert bundle_request('health')['build']['instanceId'] == instance
                 print('Rejected changed receipt, wrong architecture and extra dependency, still serving')
             with HealthWindow() as health:
+                apply_at = time.time_ns() // 1000000
                 start = time.monotonic()
                 job = bundle_request(route, body)
                 assert bundle_request(route, body)['id'] == job['id']
@@ -374,14 +376,17 @@ if phase == 'apply':
         instance = verify_active_bundle(candidate, instance)
         count = bundle_wait(lambda: check_timer_slots(count + 1), 40)
         transitions.append({'route': route, 'commit': candidate['sourceCommit'], 'slots': count, 'applyMs': elapsed,
-                            'stageMs': staging_ms, 'health': health.result})
+                            'stageMs': staging_ms, 'health': health.result,
+                            'stageAt': stage_at, 'applyAt': apply_at})
     assert len(set(workers)) == 4
     (data / 'transitions').write_text(json.dumps([transitions, instance, workers]))
 elif phase == 'reopen':
     token = (data / 'session').read_text()
     transitions, instance, workers = json.loads((data / 'transitions').read_text())
     verify_active_bundle(records[0], instance)
-    count = bundle_wait(lambda: check_timer_slots(transitions[-1]['slots'] + 1), 40)
+    before = int((data / 'before-reopen').read_text())
+    assert before >= transitions[-1]['slots']
+    count = bundle_wait(lambda: check_timer_slots(before + 1), 40)
     for exe in Path('/proc').glob('[0-9]*/exe'):
         assert exe.resolve().name not in ('node', 'pm2')
     if native_only:
@@ -390,7 +395,10 @@ elif phase == 'reopen':
         latency = db.execute('SELECT started_at-scheduled_at, finished_at-started_at FROM CronTriggers '
                              'WHERE scheduled_at IS NOT NULL AND state=\'finished\' ORDER BY scheduled_at').fetchall()
         assert len(latency) >= count and all(x is not None and y is not None for x, y in latency)
-    report = dict(mem=int(mem), timingMs=latency[:count], nativeOnly=native_only, nodeRemoved=absent, transitions=transitions, settled=count, cold=True, damagedRejected=True,
+        slots = db.execute('SELECT scheduled_at, queued_at, started_at, command_started_at, finished_at, source '
+                           'FROM CronTriggers WHERE scheduled_at IS NOT NULL ORDER BY scheduled_at LIMIT ?', (count,)).fetchall()
+        assert len(slots) == count and all(s <= q <= a <= c <= f for s, q, a, c, f, _ in slots)
+    report = dict(slots=slots, mem=int(mem), timingMs=latency[:count], nativeOnly=native_only, nodeRemoved=absent, transitions=transitions, settled=count, cold=True, damagedRejected=True,
                   workersReaped=len(workers), duplicateReused=True, restartBlocked=True,
                   nodeExecutionDisabled=not legacy, legacyReceipt=legacy, rejectedStagedChanges=0 if legacy else 6,
                   nativeWorkersVerified=2, damagedWithoutNode=2)

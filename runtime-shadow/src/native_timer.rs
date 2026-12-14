@@ -11,6 +11,9 @@ mod control;
 mod durable;
 #[path = "native_execution.rs"]
 mod execution;
+#[cfg(target_os = "linux")]
+#[path = "native_supervisor.rs"]
+pub(crate) mod supervisor;
 #[path = "native_handoff.rs"]
 mod handoff;
 #[path = "native_manual.rs"]

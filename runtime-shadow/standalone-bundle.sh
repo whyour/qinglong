@@ -63,7 +63,13 @@ cid=$(docker run -d --name "$name" --network none --cpus 1 --memory "${mem}m" --
   -e BIND_HOST=127.0.0.1 -e QL_DIR=/ql -e QL_DATA_DIR=/ql/data -e TZ=UTC -e NODE_ENV=production \
   "${opts[@]}" "${QL_BUNDLE_BASE_IMAGE:?}" /ql/docker/docker-entrypoint.sh)
 for phase in apply reopen; do
-  if [[ $phase == reopen ]]; then docker restart -t 18 "$cid" >/dev/null; fi
+  if [[ $phase == reopen ]]; then
+    if [[ -n ${QL_TEST_RESTARTS:-} ]]; then
+      python3 runtime-shadow/probe-restarts.py "$cid" "$root" "$QL_TEST_RESTARTS"
+    fi
+    wc -l < "$root/data/starts" > "$root/data/before-reopen"
+    docker restart -t 18 "$cid" >/dev/null
+  fi
   docker exec "$cid" python3 -u /driver.py "$phase" "$mem"
   docker exec "$cid" cat /sys/fs/cgroup/memory.events > "$root/$phase.events"
   grep -qx 'oom 0' "$root/$phase.events"
