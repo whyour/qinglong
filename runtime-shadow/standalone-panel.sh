@@ -100,6 +100,19 @@ assert meta.get('Content-Encoding')=='gzip' and gzip.decompress(data)==asset.wit
 http('/api/user',status=401)
 auth={'username':'isolated','password':'fixture123456'}
 fresh=sys.argv[1]=='fresh'
+# Check the native credential before any task can repair it via Node.
+import hashlib
+credential=root/'config/token.json'
+assert credential.is_file() and not credential.is_symlink()
+assert credential.stat().st_mode & 0o777 == 0o600
+system=json.loads(credential.read_text())
+assert system['value'] and system['expiration']>time.time()
+digest=hashlib.sha256(system['value'].encode()).hexdigest()
+if fresh:
+    (root/'system-digest').write_text(digest)
+else:
+    assert digest==(root/'system-digest').read_text()
+api('/open/crons',token=system['value'])
 assert api('/api/system')['isInitialized'] != fresh
 if fresh:
     api('/api/user/init','PUT',auth)
@@ -196,6 +209,9 @@ PY
   grep -qx 'oom_kill 0' "$volume/$phase.events"
   if [[ "$phase" == fresh ]]; then
     docker kill --signal KILL "$cid" >/dev/null
+    # Simulate a lost cache after the DB commit on this stopped volume.
+    test -f "$volume/config/token.json"
+    unlink "$volume/config/token.json"
     # Seed the committed but unclaimed queue state in this stopped fixture.
     python3 - "$volume" <<'SUBPY'
 import json, sqlite3, sys, time

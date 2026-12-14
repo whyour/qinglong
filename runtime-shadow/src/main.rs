@@ -226,6 +226,10 @@ async fn run_panel() -> Result<(), Box<dyn Error>> {
             panel::operations::system::restore::acquire(&path).map_err(|e| e.to_string())?;
         panel::operations::system::release::boot().map_err(|e| e.to_string())?;
         bootstrap::prepare(&path)?;
+        // Publish the shell credential before the first scheduler tick. A valid
+        // database token survives restarts even when the file is missing.
+        panel::system_command(&path, false, false)
+            .map_err(|_| "could not publish the system token")?;
         Some(guard)
     } else {
         None
