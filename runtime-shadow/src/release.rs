@@ -97,6 +97,7 @@ fn verify(root: &Path, job: &Value) -> Result<()> {
 mod lock;
 #[path = "release_package.rs"]
 mod package;
+pub(crate) use package::download;
 
 async fn prepare(admin: &Admin, job: &Value) -> Result<()> {
     let (root, data, ticket) = (admin.root.clone(), admin.data.clone(), job.clone());

@@ -1,0 +1,252 @@
+//! Unpack into a fresh private directory. No archive member may be followed
+//! as a symlink. Tar metadata, number of entries and total output are bounded.
+use super::*;
+use std::io::BufReader;
+use tar::Archive;
+
+fn safe_name(s: &str) -> bool {
+    s.len() <= 4096 && !s.contains('\\') && !s.bytes().any(|b| b.is_ascii_control())
+}
+
+fn safe_link(name: &str, link: &str) -> bool {
+    if !safe_name(link)
+        || link.is_empty()
+        || link.starts_with('/')
+        || !name.starts_with("qinglong/source/")
+    {
+        return false;
+    }
+    let mut depth = name.split('/').count() - 3;
+    for part in link.split('/') {
+        match part {
+            "" | "." => {}
+            ".." if depth > 0 => depth -= 1,
+            ".." => return false,
+            _ => depth += 1,
+        }
+    }
+    true
+}
+
+#[derive(Default)]
+struct Extended {
+    path: Option<String>,
+    link: Option<String>,
+    size: Option<u64>,
+}
+
+fn assign<T>(slot: &mut Option<T>, value: T) -> Result<()> {
+    if slot.replace(value).is_some() {
+        return Err("duplicate archive extension".into());
+    }
+    Ok(())
+}
+
+pub(super) fn extract(archive: &Path, dir: &Path) -> Result<()> {
+    let gz = flate2::read::MultiGzDecoder::new(BufReader::new(regular(archive)?));
+    unpack(gz, dir).map_err(|e| {
+        if e.downcast_ref::<io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::InvalidInput
+                    | io::ErrorKind::InvalidData
+            )
+        }) {
+            format!("Z_BUF_ERROR: incomplete upgrade archive: {e}").into()
+        } else {
+            e
+        }
+    })
+}
+
+fn unpack(reader: impl Read, dir: &Path) -> Result<()> {
+    let mut ar = Archive::new(reader.take((2560u64 << 20) + 1));
+    let mut extensions = Extended::default();
+    let mut total = 0u64;
+    // The same on-disk index used for manifest checks detects duplicate
+    // paths without retaining arbitrary archive names on the Rust heap.
+    let names = Inventory::new()?;
+    let mut count = 0;
+    let mut pending = false;
+    for (i, entry) in ar.entries()?.raw(true).enumerate() {
+        let mut entry = entry?;
+        let kind = entry.header().entry_type();
+        let size = entry.size();
+        if i >= 400000 {
+            return Err("archive exceeds header limit".into());
+        }
+        if kind.is_pax_local_extensions() || kind.is_gnu_longname() || kind.is_gnu_longlink() {
+            if size > 65536 {
+                return Err("oversize archive extension".into());
+            }
+            pending = true;
+            if kind.is_pax_local_extensions() {
+                for pair in entry.pax_extensions()?.ok_or("missing PAX data")? {
+                    let pair = pair?;
+                    match pair.key()? {
+                        "path" => assign(&mut extensions.path, pair.value()?.to_owned())?,
+                        "linkpath" => assign(&mut extensions.link, pair.value()?.to_owned())?,
+                        "size" => assign(&mut extensions.size, pair.value()?.parse()?)?,
+                        k if k.starts_with("GNU.sparse") => {
+                            return Err("unsupported sparse entry".into());
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                let mut v = String::new();
+                entry.read_to_string(&mut v)?;
+                if v.ends_with('\0') {
+                    v.pop();
+                }
+                assign(
+                    if kind.is_gnu_longname() {
+                        &mut extensions.path
+                    } else {
+                        &mut extensions.link
+                    },
+                    v,
+                )?;
+            }
+            continue;
+        }
+        let extended = std::mem::take(&mut extensions);
+        pending = false;
+        count += 1;
+        if count > 200000 || size > (2u64 << 30) - total || extended.size.is_some_and(|s| s != size)
+        {
+            return Err("archive exceeds extraction limits".into());
+        }
+        total += size;
+        let raw = match extended.path {
+            Some(name) => name,
+            None => String::from_utf8(entry.header().path_bytes().into_owned())?,
+        };
+        let name = if kind.is_dir() {
+            raw.strip_suffix('/').unwrap_or(&raw)
+        } else {
+            &raw
+        };
+        if !safe_name(name)
+            || name.split('/').any(|p| matches!(p, "" | "." | ".."))
+            || name.split('/').count() > 130
+            || !(name == "qinglong" || name.starts_with("qinglong/"))
+            || (!kind.is_file() && size != 0)
+            || (!kind.is_symlink() && extended.link.is_some())
+        {
+            return Err("unsafe bundle archive entry".into());
+        }
+        let dest = dir.join(name);
+        let item = if kind.is_symlink() {
+            let link = match extended.link {
+                Some(link) => link,
+                None => String::from_utf8(
+                    entry
+                        .header()
+                        .link_name_bytes()
+                        .ok_or("missing link")?
+                        .into_owned(),
+                )?,
+            };
+            if !safe_link(name, &link) {
+                return Err("unsafe bundle symlink".into());
+            }
+            Entry::Link { link }
+        } else {
+            Entry::File {
+                mode: 0,
+                sha256: String::new(),
+            }
+        };
+        names.add(name, item)?;
+        fs::create_dir_all(dest.parent().ok_or("missing archive parent")?)?;
+        if kind.is_dir() {
+            fs::create_dir_all(&dest)?;
+        } else if kind.is_file() {
+            let mode = entry.header().mode()? & 0o777;
+            let mut output = fs::File::create_new(&dest)?;
+            if io::copy(&mut entry, &mut output)? != size {
+                return Err("Z_BUF_ERROR: truncated member".into());
+            }
+            output.set_permissions(fs::Permissions::from_mode(mode))?;
+        } else if !kind.is_symlink() {
+            return Err("unsupported archive member".into());
+        }
+    }
+    if pending || count == 0 {
+        return Err("incomplete tar payload".into());
+    }
+    // tar stops at the first zero header. Drain the gzip stream so a damaged
+    // CRC, truncated footer or a second payload cannot silently pass.
+    let mut remaining = ar.into_inner();
+    let mut buf = [0u8; 8192];
+    let mut padding = 0;
+    loop {
+        let n = remaining.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if buf[..n].iter().any(|b| *b != 0) {
+            return Err("unexpected trailing archive data".into());
+        }
+        padding += n;
+    }
+    if remaining.limit() == 0 || padding < 512 {
+        return Err("Z_BUF_ERROR: invalid archive footer".into());
+    }
+    names.create_links(dir)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture(entries: &[(&str, Option<&str>)]) -> Vec<u8> {
+        let mut tar = tar::Builder::new(Vec::new());
+        for (name, link) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            header.set_size(0);
+            if let Some(target) = link {
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_link_name(target).unwrap();
+            }
+            header.set_cksum();
+            tar.append_data(&mut header, name, io::empty()).unwrap();
+        }
+        tar.into_inner().unwrap()
+    }
+    #[test]
+    fn cannot_hide_members_under_links_or_overwrite_files() {
+        let file = ("qinglong/source/file", None);
+        let child = ("qinglong/source/link/file", None);
+        let link = ("qinglong/source/link", Some("dir"));
+        for entries in [
+            vec![file, file],
+            vec![link, child],
+            vec![child, link],
+            vec![("outside", None)],
+            vec![("qinglong/source/link", Some("../outside"))],
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            assert!(unpack(fixture(&entries).as_slice(), tmp.path()).is_err());
+        }
+        assert!(safe_link("qinglong/source/node_modules/p/q", "../s"));
+        assert!(!safe_link("qinglong/source/x", "/tmp/x"));
+    }
+
+    #[test]
+    fn truncated_gzip_footer_is_rejected() {
+        use flate2::{Compression, write::GzEncoder};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&fixture(&[("qinglong/source/file", None)]))
+            .unwrap();
+        let mut data = gz.finish().unwrap();
+        data.pop();
+        let archive = tmp.path().join("input");
+        fs::write(&archive, data).unwrap();
+        assert!(extract(&archive, tmp.path()).is_err());
+    }
+}

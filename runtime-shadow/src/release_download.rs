@@ -1,0 +1,316 @@
+//! One supervised worker per download. The HTTP process keeps serving during
+//! network I/O, archive verification and the optional Node compatibility probes.
+use super::*;
+use std::process::{Command as Process, Stdio};
+
+#[path = "release_transfer.rs"]
+mod transfer;
+
+struct Job {
+    root: PathBuf,
+    state: Value,
+}
+
+fn now() -> Result<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64)
+}
+
+impl Job {
+    fn publish(&mut self, patch: Value) -> Result<()> {
+        for (k, v) in patch.as_object().ok_or("invalid update patch")? {
+            self.state[k] = v.clone();
+        }
+        self.state["updatedAt"] = json!(now()?);
+        write(&self.root.join(JOB), &self.state)
+    }
+    fn phase(&mut self, name: &str) -> Result<()> {
+        self.publish(json!({"phase":name,"percent":null}))
+    }
+    fn progress(&mut self, done: u64, total: u64) -> Result<()> {
+        self.publish(json!({"downloadedBytes":done,"totalBytes":total,"percent":done*100/total}))
+    }
+}
+
+fn package_key() -> Result<String> {
+    let arch = match env::consts::ARCH {
+        "x86_64" => "x64",
+        "x86" => "ia32",
+        "aarch64" => "arm64",
+        "powerpc64" if cfg!(target_endian = "little") => "ppc64",
+        "s390x" => "s390x",
+        "arm" if env!("QL_RUST_TARGET").starts_with("armv7-") => "armv7",
+        "arm" if env!("QL_RUST_TARGET").starts_with("arm-") => "armv6",
+        _ => return Err("unsupported native platform".into()),
+    };
+    let libc = if cfg!(target_env = "musl") {
+        "musl"
+    } else if cfg!(target_env = "gnu") {
+        "glibc"
+    } else {
+        return Err("unknown libc".into());
+    };
+    Ok(format!("linux-{arch}-{libc}"))
+}
+
+fn probe_command(action: &str) -> Process {
+    let mut cmd = Process::new("node");
+    if env!("QL_RUST_TARGET").starts_with("arm-") {
+        cmd.arg("--jitless");
+    }
+    cmd.args(["-e", include_str!("release_probe.cjs"), action])
+        .stdin(Stdio::null());
+    cmd
+}
+
+fn runtime() -> Result<Value> {
+    let out = probe_command("runtime").output()?;
+    if !out.status.success() {
+        return Err("cannot inspect installed Node ABI".into());
+    }
+    let mut runtime: Value = serde_json::from_slice(&out.stdout)?;
+    let target = &runtime["target"];
+    let key = ["platform", "arch", "libc"]
+        .map(|k| target[k].as_str().unwrap_or(""))
+        .join("-");
+    if key != package_key()?
+        || target["endianness"]
+            != if cfg!(target_endian = "little") {
+                "LE"
+            } else {
+                "BE"
+            }
+    {
+        return Err("native and Node runtime platforms differ".into());
+    }
+    let node = Path::new(runtime["execPath"].as_str().ok_or("missing Node path")?);
+    runtime["sha256"] = json!(digest(node)?);
+    Ok(runtime)
+}
+
+fn probe(stage: &Stage, action: &str) -> Result<bool> {
+    let status = probe_command(action)
+        .arg(&stage.source)
+        .arg(&stage.assets)
+        .stdout(Stdio::inherit())
+        .status()?;
+    if status.success() {
+        return Ok(true);
+    }
+    if status.code() == Some(42) {
+        return Ok(false);
+    }
+    Err(format!("upgrade {action} probe failed; see upgrade log").into())
+}
+
+fn dependencies(dir: &Path, prefix: &str, files: &Inventory, depth: usize) -> Result<()> {
+    if depth > 128 {
+        return Err("dependency tree too deep".into());
+    }
+    for child in fs::read_dir(dir)? {
+        let child = child?;
+        let name = child
+            .file_name()
+            .into_string()
+            .map_err(|_| "invalid dependency name")?;
+        let key = format!("{prefix}/{name}");
+        let path = child.path();
+        let kind = child.file_type()?;
+        if kind.is_dir() {
+            dependencies(&path, &key, files, depth + 1)?;
+        } else if kind.is_file() {
+            files.add(
+                &key,
+                Entry::File {
+                    mode: path.symlink_metadata()?.permissions().mode() & 0o777,
+                    sha256: digest(&path)?,
+                },
+            )?;
+        } else if kind.is_symlink() {
+            files.add(
+                &key,
+                Entry::Link {
+                    link: fs::read_link(path)?
+                        .into_os_string()
+                        .into_string()
+                        .map_err(|_| "invalid dependency link")?,
+                },
+            )?;
+        } else {
+            return Err("invalid dependency file".into());
+        }
+    }
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Stamp<'a> {
+    format: u8,
+    source_commit: &'a Value,
+    manifest_sha256: String,
+    node: &'a Value,
+    exec_path: &'a Value,
+    completed_at: u64,
+    native_runtime: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dependency_files: Option<Inventory>,
+}
+
+fn verify(stage: &Stage, runtime: &Value, repair: Option<&Inventory>) -> Result<String> {
+    let (files, hash) = bundle::verify_download(stage, runtime, repair)?;
+    check_payload(stage, &stage.source, &stage.assets, Some(files))?;
+    Ok(hash)
+}
+
+fn stage(job: &mut Job, dir: &Path, branch: &str, name: &str) -> Result<Value> {
+    let expected = transfer::download(dir, branch, &package_key()?, job)?;
+    job.phase("extracting")?;
+    let archive = dir.join("bundle.tar.gz");
+    unpack::extract(&archive, dir)?;
+    fs::remove_file(archive)?;
+    let incoming = dir.join("qinglong");
+    let source = dir.join(format!("qinglong-{branch}"));
+    let assets = dir.join(format!("qinglong-static-{branch}"));
+    fs::rename(incoming.join("source"), &source)?;
+    fs::rename(incoming.join("static"), &assets)?;
+    fs::rename(incoming.join("bundle.json"), dir.join("bundle.json"))?;
+    fs::remove_dir(incoming)?;
+    job.phase("verifying")?;
+    let build: Value = read_json(&assets.join("build-info.json"), 4 << 20)?;
+    if expected.is_some_and(|s| s != build["sourceCommit"]) {
+        return Err("update index and bundle commit differ".into());
+    }
+    let mut ready = json!({"root":job.root,"source":source,"static":assets,"bundle":true,"dependenciesChanged":true,
+        "sourceCommit":build["sourceCommit"]});
+    // This directory is private until the final atomic pointer publication.
+    write(&dir.join("ready.json"), &ready)?;
+    let selected = Stage::open(&job.root, branch, name)?;
+    let runtime = runtime()?;
+    let hash = verify(&selected, &runtime, None)?;
+    let mut repair = None;
+    loop {
+        job.phase("dependencies")?;
+        if probe(&selected, "dependencies")? {
+            job.phase("prestarting")?;
+            if probe(&selected, "prestarting")? {
+                break;
+            }
+        }
+        if repair.is_some() {
+            return Err("dependency check failed after repair".into());
+        }
+        if env::var_os("QL_UPGRADE_FILE").is_some_and(|s| !s.is_empty())
+            && env::var("QL_UPGRADE_REPAIR_DEPS").as_deref() != Ok("1")
+        {
+            return Err("Offline dependency check failed; no network access attempted. Use --repair-deps to allow one repair.".into());
+        }
+        job.phase("repairing")?;
+        if !probe(&selected, "repair")? {
+            return Err("dependency repair failed".into());
+        }
+        let files = Inventory::new()?;
+        lock::directory(&source.join("node_modules"))?;
+        dependencies(
+            &source.join("node_modules"),
+            "source/node_modules",
+            &files,
+            0,
+        )?;
+        if verify(&selected, &runtime, Some(&files))? != hash {
+            return Err("manifest changed during repair".into());
+        }
+        repair = Some(files);
+    }
+    let receipt = dir.join("prestart.json");
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .mode(0o600)
+        .create_new(true)
+        .open(&receipt)?;
+    let stamp = Stamp {
+        format: 1,
+        source_commit: &build["sourceCommit"],
+        manifest_sha256: hash,
+        node: &runtime["node"],
+        exec_path: &runtime["execPath"],
+        completed_at: now()?,
+        native_runtime: json!({"target":runtime["target"],
+            "napi":runtime["napi"],"sha256":runtime["sha256"]}),
+        dependency_files: repair,
+    };
+    {
+        let mut output = io::BufWriter::new(&mut file);
+        serde_json::to_writer(&mut output, &stamp)?;
+        output.flush()?;
+    }
+    file.sync_all()?;
+    ready["nativePrestart"] = json!(digest(&receipt)?);
+    write(&dir.join("ready.json"), &ready)?;
+    Ok(
+        json!({"phase":"ready","status":"ready","stageDirectory":name,"version":selected.meta["version"],
+        "sourceCommit":build["sourceCommit"],"backendSha256":build["files"][BACKEND]}),
+    )
+}
+
+fn execute(job: &mut Job, tmp: &Path) -> Result<()> {
+    let branch = match env::var("QL_BRANCH").as_deref() {
+        Ok("develop" | "debian-dev") => "develop",
+        _ => "master",
+    };
+    let dir = tempfile::Builder::new()
+        .prefix("upgrade-")
+        .tempdir_in(tmp)?;
+    let name = dir
+        .path()
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("invalid staging path")?
+        .to_owned();
+    let terminal = stage(job, dir.path(), branch, &name)?;
+    let state: Value = read_json(&job.root.join(JOB), 65536)?;
+    if state["id"] != job.state["id"] || state["status"] != "running" {
+        return Err("download lost ownership".into());
+    }
+    write(
+        &tmp.join(format!("upgrade-ready-{branch}.json")),
+        &json!({"directory":name}),
+    )?;
+    let _ = dir.keep();
+    job.publish(terminal)
+}
+
+pub(crate) fn run() -> Result<()> {
+    let root = PathBuf::from(env::var("QL_DIR")?);
+    let tmp = root.join(".tmp");
+    let (launch, guard) = lock::acquire_both(&tmp)?;
+    let current = update::status(&tmp)?;
+    if matches!(
+        current["status"].as_str(),
+        Some("starting" | "running" | "restarting" | "ready")
+    ) {
+        if current["action"] != "download" {
+            return Err("conflicting upgrade".into());
+        }
+        println!("{current}");
+        return Ok(());
+    }
+    let state = json!({"id":uuid().ok_or("missing download token")?,"action":"download","status":"starting",
+        "phase":"downloading","startedAt":now()?});
+    // The parent opened stderr with O_NOFOLLOW and checked it was a file.
+    if unsafe { libc::ftruncate(libc::STDERR_FILENO, 0) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    write(&root.join(JOB), &state)?;
+    println!("{state}");
+    io::stdout().flush()?;
+    drop(launch);
+    let mut job = Job { root, state };
+    job.publish(json!({"status":"running","pid":std::process::id(),"artifact":"qinglong-bundle"}))?;
+    let result = execute(&mut job, &tmp);
+    if let Err(e) = result {
+        eprintln!("{e}");
+        job.publish(json!({"status":"failed","error":e.to_string()}))?;
+    }
+    drop(guard);
+    Ok(())
+}

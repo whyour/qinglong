@@ -8,7 +8,13 @@ use std::{
 };
 #[path = "release_bundle.rs"]
 mod bundle;
-use bundle::{Entry, Inventory};
+#[path = "release_inventory.rs"]
+mod inventory;
+use inventory::{Entry, Inventory};
+#[path = "release_download.rs"]
+pub(crate) mod download;
+#[path = "release_archive.rs"]
+mod unpack;
 const NATIVE: &str = "build/qinglong-runtime-shadow";
 const BACKEND: &str = "build/app.js";
 
@@ -92,7 +98,10 @@ impl Stage {
                         .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
             })
             .ok_or("invalid staged pointer")?;
-        let dir = tmp.join(name);
+        Self::open(root, branch, name)
+    }
+    fn open(root: &Path, branch: &str, name: &str) -> Result<Self> {
+        let dir = root.join(".tmp").join(name);
         let source = dir.join(format!("qinglong-{branch}"));
         let assets = dir.join(format!("qinglong-static-{branch}"));
         for p in [&dir, &source, &assets] {
@@ -216,14 +225,16 @@ impl CopyCheck {
             let dest = to.join(&name);
             let kind = entry.file_type()?;
             if kind.is_dir() {
-                fs::create_dir(&dest)?;
+                if src != dest {
+                    fs::create_dir(&dest)?;
+                }
                 self.copy_tree(&src, &dest, &key, depth + 1)?;
                 continue;
             }
             let expected = self
                 .inventory
                 .as_mut()
-                .map(|files| files.remove(&key).ok_or("extra bundle entry"))
+                .map(|files| files.remove(&key))
                 .transpose()?;
             let asset = key.strip_prefix("static/");
             if kind.is_symlink() && asset.is_none() {
@@ -247,7 +258,9 @@ impl CopyCheck {
                         _ => return Err("bundle link escapes payload".into()),
                     }
                 }
-                symlink(link, dest)?;
+                if src != dest {
+                    symlink(link, dest)?;
+                }
                 continue;
             }
             if !kind.is_file() {
@@ -255,9 +268,11 @@ impl CopyCheck {
             }
             let mut input = regular(&src)?;
             let mode = input.metadata()?.permissions().mode() & 0o777;
-            let mut output = fs::File::create_new(&dest)?;
-            io::copy(&mut input, &mut output)?;
-            output.set_permissions(fs::Permissions::from_mode(mode))?;
+            if src != dest {
+                let mut output = fs::File::create_new(&dest)?;
+                io::copy(&mut input, &mut output)?;
+                output.set_permissions(fs::Permissions::from_mode(mode))?;
+            }
             let hash = digest(&dest)?;
             if expected
                 .is_some_and(|e| !matches!(e,Entry::File{mode:m,sha256} if m==mode && sha256==hash))
@@ -275,21 +290,32 @@ impl CopyCheck {
     }
 }
 
-fn install(stage: Stage, root: &Path, data: &Path, dest: &Path) -> Result<()> {
+fn check_payload(
+    stage: &Stage,
+    dest: &Path,
+    assets: &Path,
+    inventory: Option<Inventory>,
+) -> Result<()> {
     let mut check = CopyCheck {
         start: Instant::now(),
-        inventory: bundle::inventory(&stage, root)?,
+        inventory,
         assets: stage.build["files"]
             .as_object()
             .ok_or("invalid static inventory")?
             .clone(),
     };
     check.copy_tree(&stage.source, dest, "source", 0)?;
-    let assets = dest.join("static");
-    fs::create_dir(&assets)?;
-    check.copy_tree(&stage.assets, &assets, "static", 0)?;
+    if assets != stage.assets {
+        fs::create_dir(assets)?;
+    }
+    check.copy_tree(&stage.assets, assets, "static", 0)?;
     if !check.assets.is_empty()
-        || check.inventory.is_some_and(|files| !files.is_empty())
+        || !check
+            .inventory
+            .as_ref()
+            .map(Inventory::empty)
+            .transpose()?
+            .unwrap_or(true)
         || read_json::<Value>(&assets.join("build-info.json"), 4 << 20)? != stage.build
         || digest(&dest.join("pnpm-lock.yaml"))? != stage.build["lockfileSha256"]
         || version(dest)? != stage.meta["version"]
@@ -307,6 +333,19 @@ fn install(stage: Stage, root: &Path, data: &Path, dest: &Path) -> Result<()> {
     ] {
         regular(&dest.join(name))?;
     }
+    if stage.ready["bundle"] == true {
+        regular(&dest.join("node_modules/sqlite3/package.json"))?;
+    }
+    Ok(())
+}
+
+fn install(stage: Stage, root: &Path, data: &Path, dest: &Path) -> Result<()> {
+    check_payload(
+        &stage,
+        dest,
+        &dest.join("static"),
+        bundle::inventory(&stage, root)?,
+    )?;
     let modules = dest.join("node_modules");
     if stage.ready["dependenciesChanged"] == false {
         for name in ["package.json", "pnpm-lock.yaml"] {
@@ -317,9 +356,6 @@ fn install(stage: Stage, root: &Path, data: &Path, dest: &Path) -> Result<()> {
         symlink(root.join("node_modules").canonicalize()?, modules)?;
     } else {
         lock::directory(&modules)?;
-        if stage.ready["bundle"] == true {
-            regular(&modules.join("sqlite3/package.json"))?;
-        }
     }
     symlink(data, dest.join("data"))?;
     lock::ensure(&dest.join(".tmp"))?;

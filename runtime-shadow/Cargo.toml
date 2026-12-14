@@ -25,4 +25,5 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 jsonwebtoken = { version = "9", default-features = false }
 tempfile = "3"
+tar = { version = "0.4.46", default-features = false }
 tokio = { version = "1", features = ["macros", "net", "rt", "signal", "sync", "fs", "io-util", "time", "process"] }
