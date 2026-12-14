@@ -145,7 +145,7 @@ fn stage(admin: &Admin) -> Result<tempfile::TempDir> {
 }
 pub(super) async fn request(admin: &Admin, data: bool) -> Result<Response> {
     let _lock = archive::IMPORT.lock().await;
-    if restarting() || release::busy() {
+    if restarting() || release::busy() || update::DOWNLOAD.try_lock().is_err() {
         return Ok(fail(admin.en, "正在重启", "Restart in progress"));
     }
     if data {

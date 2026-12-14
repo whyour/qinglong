@@ -140,48 +140,101 @@ fn status(tmp: &Path) -> Result<Value> {
         log.take(32768).read_to_end(&mut data)?;
         current["log"] = json!(String::from_utf8_lossy(&data));
     }
+    // tar can reject a truncated gzip stream with an empty Error.message.
+    // Keep the installed worker's log and expose its stable diagnostic code.
+    if current["status"] == "failed"
+        && current["phase"] == "extracting"
+        && current["error"] == ""
+        && current["log"]
+            .as_str()
+            .is_some_and(|s| s.contains("Z_BUF_ERROR"))
+    {
+        current["error"] = json!("Z_BUF_ERROR: incomplete upgrade archive");
+    }
     Ok(current)
 }
-const LAUNCH: &str = r#"const path=require('node:path');
-const root=process.env.QL_DIR,tmp=path.join(root,'.tmp');
-const jobs=require(path.join(root,'cli/src/internal/maintenance/panelUpgrade.cjs'));
-jobs.startJob({root,tmp,env:process.env},process.argv[1]).then(
- state=>process.stdout.write(JSON.stringify(state)),()=>{process.exitCode=1;});"#;
 
-async fn start(admin: &Admin, action: &str) -> Option<Value> {
-    if action == "apply" {
-        // Finish admission even if the HTTP client disconnects.
-        return tokio::spawn(release::apply(admin.clone())).await.ok()?.ok();
-    }
-    if action != "download" || release::busy() || restore::restarting() {
+// Hold the guard until the actual child is reaped. Do not waitpid(-1) here:
+// the scheduler and command handlers own their children's exit statuses.
+pub(super) static DOWNLOAD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn download_worker(admin: Admin) -> Option<Value> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let _lock = archive::IMPORT.lock().await;
+    if restore::restarting() || release::busy() || !admin.valid().await.ok()? {
         return None;
     }
+    let tmp = admin.root.join(".tmp");
+    let Ok(guard) = DOWNLOAD.try_lock() else {
+        let active = status(&tmp).ok()?;
+        return (active["action"] == "download"
+            && matches!(
+                active["status"].as_str(),
+                Some("starting" | "running" | "ready")
+            ))
+        .then_some(active);
+    };
+    fs::create_dir_all(&tmp).ok()?;
+    let log = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(tmp.join("panel-upgrade.log"))
+        .ok()?;
+    if !log.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut child = Command::new("node")
+        .args(["-e", include_str!("download.cjs")])
+        .env("QL_DIR", &admin.root)
+        .env("dir_tmp", &tmp)
+        .env("dir_data", &admin.data)
+        .env("dir_config", admin.data.join("config"))
+        .env(
+            "QlPort",
+            std::env::var("QlPort").unwrap_or_else(|_| "5700".into()),
+        )
+        .env(
+            "QlBaseUrl",
+            std::env::var("QlBaseUrl").unwrap_or_else(|_| "/".into()),
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(log.try_clone().ok()?)
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let mut stdout = BufReader::new(child.stdout.take()?);
+    let mut line = String::new();
+    let receipt = tokio::time::timeout(Duration::from_secs(30), stdout.read_line(&mut line)).await;
+    let state = match receipt {
+        Ok(Ok(n)) if n > 0 => serde_json::from_str::<Value>(&line).ok(),
+        _ => None,
+    };
+    if state.is_none() {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        return None;
+    }
+    tokio::spawn(async move {
+        let _guard = guard;
+        let mut output = tokio::fs::File::from_std(log);
+        let _ = tokio::io::copy(&mut stdout, &mut output).await;
+        let _ = child.wait().await;
+    });
+    state
+}
 
-    let result = tokio::time::timeout(
-        Duration::from_secs(30),
-        Command::new("node")
-            .args(["-e", LAUNCH, action])
-            .env("QL_DIR", &admin.root)
-            .env("dir_data", &admin.data)
-            .env("dir_config", admin.data.join("config"))
-            .env(
-                "QlPort",
-                std::env::var("QlPort").unwrap_or_else(|_| "5700".into()),
-            )
-            .env(
-                "QlBaseUrl",
-                std::env::var("QlBaseUrl").unwrap_or_else(|_| "/".into()),
-            )
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    if result.status.success() {
-        serde_json::from_slice(&result.stdout).ok()
-    } else {
-        None
+async fn start(admin: &Admin, action: &str) -> Option<Value> {
+    // Finish admission even if the initiating HTTP request disconnects.
+    match action {
+        "apply" => tokio::spawn(release::apply(admin.clone())).await.ok()?.ok(),
+        "download" => tokio::spawn(download_worker(admin.clone())).await.ok()?,
+        _ => None,
     }
 }
 pub(super) async fn execute(admin: &Admin, route: &str, body: &Value) -> Result<Response> {
