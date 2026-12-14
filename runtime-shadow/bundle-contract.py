@@ -3,6 +3,8 @@ import functools
 import gzip
 import hashlib
 import http.server
+import http.client
+import multiprocessing
 import json
 import os
 import re
@@ -154,6 +156,90 @@ def check_timer_slots(minimum):
     return len(rows)
 
 
+
+# Measure the longest gap between successful health responses including
+# timeouts and the PID 1 replacement. This is an upper bound on downtime.
+class HealthWindow:
+    def __init__(self):
+        self.stop = threading.Event()
+        self.success = []
+        self.errors = 0
+        self.thread = threading.Thread(target=self.watch, daemon=True)
+
+    def probe(self):
+        try:
+            with urlopen(api + 'api/health', timeout=0.5) as response:
+                health = json.load(response)
+                if health['code'] == 200 and health['data']['status'] == 'ok':
+                    self.success.append(time.monotonic())
+                    return True
+        except (OSError, ValueError, KeyError, http.client.HTTPException):
+            pass
+        self.errors += 1
+        return False
+
+    def watch(self):
+        while not self.stop.wait(0.1):
+            self.probe()
+
+    def __enter__(self):
+        bundle_wait(self.probe, 12)
+        self.thread.start()
+        return self
+
+    def __exit__(self, error, *_):
+        self.stop.set()
+        self.thread.join(timeout=3)
+        if error is None:
+            assert not self.thread.is_alive()
+            bundle_wait(self.probe, 15)
+            self.result = dict(success=len(self.success), errors=self.errors,
+                               maxGapMs=round(1000 * max(b - a for a, b in zip(self.success, self.success[1:]))))
+
+
+# Keep real, touched working memory and ongoing CPU load in the same cgroup
+# across upgrades. Cold restart ends that load. The scheduled workload persists.
+def drive_pressure(size):
+    block = bytearray(b'x') * (size << 20)
+    started = time.process_time()
+    count = 0
+    while True:
+        before = time.monotonic()
+        block[count % len(block)] ^= 1
+        hashlib.sha256(block).digest()
+        count += 1
+        if count == 1 or count % 8 == 0:
+            (data / 'load.json.tmp').write_text(json.dumps(dict(mib=size, passes=count,
+                                                               cpuSeconds=round(time.process_time() - started, 2))))
+            (data / 'load.json.tmp').replace(data / 'load.json')
+        time.sleep((time.monotonic() - before) * 0.6)
+
+
+def workload(size):
+    if not size:
+        return ''
+    assert size >= 32 and size <= int(mem) // 2
+    process = multiprocessing.Process(target=drive_pressure, args=(size,), daemon=True)
+    process.start()
+    bundle_wait(lambda: (data / 'load.json').is_file(), 20)
+    # Each scheduled command hashes 96 MiB and compresses and syncs 24 MiB
+    # of generated log lines, overwriting one bounded file on each run.
+    return """set -eu
+python3 - <<'TASK_PY'
+import gzip, hashlib, os
+block = b'0123456789abcdef' * (1 << 16)
+payload = block * 24
+for _ in range(4):
+    hashlib.sha256(payload).digest()
+with open('/ql/data/load.gz', 'wb') as output:
+    with gzip.GzipFile(fileobj=output, mode='wb', compresslevel=6) as compressed:
+        compressed.write(payload)
+    output.flush()
+    os.fsync(output.fileno())
+TASK_PY
+"""
+
+load_mib = int(os.environ.get('QL_TEST_LOAD_MIB') or '0')
 if phase == 'apply':
     instance = verify_active_bundle(records[0])
     creds = {'username': 'isolated', 'password': secrets.token_hex(18)}
@@ -161,7 +247,7 @@ if phase == 'apply':
     token = bundle_request('user/login', creds)['token']
     (data / 'session').write_text(token)
     bundle_request('system/config/panel-title', {'panelTitle': 'kept'})
-    (data / 'scripts/watch.sh').write_text('echo "$QL_TRIGGER_ID" >> /ql/data/starts\n')
+    (data / 'scripts/watch.sh').write_text(workload(load_mib) + 'echo "$QL_TRIGGER_ID" >> /ql/data/starts\n')
     bundle_request('crons', {'name': 'watch', 'schedule': '*/6 * * * * *', 'command': 'bash /ql/data/scripts/watch.sh'})
     count = bundle_wait(lambda: check_timer_slots(2), 35)
     if mem == '512':
@@ -196,6 +282,7 @@ if phase == 'apply':
     transitions = []
     for candidate, route in [(records[1], 'system/reload'), (records[0], 'update/system')]:
         select_bundle(candidate)
+        staging = time.monotonic()
         request = bundle_request('system/update', {})
         assert request['status'] == 'starting'
         assert bundle_request('system/update', {})['id'] == request['id']
@@ -206,6 +293,7 @@ if phase == 'apply':
         assert (process / 'exe').samefile('/proc/1/exe')
         assert b'--stage-upgrade' in (process / 'cmdline').read_bytes().split(b'\0')
         ready = bundle_wait(functools.partial(bundle_status, request, 'ready'))
+        staging_ms = round((time.monotonic() - staging) * 1000)
         assert ready['pid'] == active['pid']
         if mem == '512':
             assert ready['downloadedBytes'] == ready['totalBytes'] == candidate['size']
@@ -273,18 +361,20 @@ if phase == 'apply':
                 assert not list((root / '.rust-releases').glob('*.partial'))
                 assert bundle_request('health')['build']['instanceId'] == instance
                 print('Rejected changed receipt, wrong architecture and extra dependency, still serving')
-            start = time.monotonic()
-            job = bundle_request(route, body)
-            assert bundle_request(route, body)['id'] == job['id']
-            result = bundle_wait(functools.partial(bundle_status, job, 'completed'))
-            elapsed = round((time.monotonic() - start) * 1000)
+            with HealthWindow() as health:
+                start = time.monotonic()
+                job = bundle_request(route, body)
+                assert bundle_request(route, body)['id'] == job['id']
+                result = bundle_wait(functools.partial(bundle_status, job, 'completed'))
+                elapsed = round((time.monotonic() - start) * 1000)
         finally:
             if not legacy and not native_only:
                 node.chmod(mode)
         assert result['backendSha256'] == candidate['native']
         instance = verify_active_bundle(candidate, instance)
         count = bundle_wait(lambda: check_timer_slots(count + 1), 40)
-        transitions.append({'route': route, 'commit': candidate['sourceCommit'], 'slots': count, 'applyMs': elapsed})
+        transitions.append({'route': route, 'commit': candidate['sourceCommit'], 'slots': count, 'applyMs': elapsed,
+                            'stageMs': staging_ms, 'health': health.result})
     assert len(set(workers)) == 4
     (data / 'transitions').write_text(json.dumps([transitions, instance, workers]))
 elif phase == 'reopen':
@@ -304,6 +394,12 @@ elif phase == 'reopen':
                   workersReaped=len(workers), duplicateReused=True, restartBlocked=True,
                   nodeExecutionDisabled=not legacy, legacyReceipt=legacy, rejectedStagedChanges=0 if legacy else 6,
                   nativeWorkersVerified=2, damagedWithoutNode=2)
+    if load_mib:
+        load = json.loads((data / 'load.json').read_text())
+        assert load['mib'] == load_mib and load['passes'] > 8
+        with gzip.open(data / 'load.gz') as stream:
+            assert sum(len(chunk) for chunk in iter(lambda: stream.read(65536), b'')) == 24 << 20
+        report['load'] = load
     (data / 'proof.json').write_text(json.dumps(report))
     print(report)
 else:

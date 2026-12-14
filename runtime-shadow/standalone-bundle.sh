@@ -59,7 +59,7 @@ fi
 cid=$(docker run -d --name "$name" --network none --cpus 1 --memory "${mem}m" --memory-swap "${mem}m" \
   --no-healthcheck -v "$root/app:/ql" -v "$root/data:/ql/data" -v "$root/packages:/packages:ro" \
   -v "$PWD/runtime-shadow/bundle-contract.py:/driver.py:ro" -w /ql --entrypoint bash \
-  -e QL_TEST_LEGACY_RECEIPT -e QL_TEST_NATIVE_ONLY -e JWT_SECRET -e QL_RUST_PANEL=1 -e QL_SCHEDULER=node -e QL_BRANCH=develop -e QlBaseUrl=/panel/ \
+  -e QL_TEST_LOAD_MIB -e QL_TEST_LEGACY_RECEIPT -e QL_TEST_NATIVE_ONLY -e JWT_SECRET -e QL_RUST_PANEL=1 -e QL_SCHEDULER=node -e QL_BRANCH=develop -e QlBaseUrl=/panel/ \
   -e BIND_HOST=127.0.0.1 -e QL_DIR=/ql -e QL_DATA_DIR=/ql/data -e TZ=UTC -e NODE_ENV=production \
   "${opts[@]}" "${QL_BUNDLE_BASE_IMAGE:?}" /ql/docker/docker-entrypoint.sh)
 for phase in apply reopen; do

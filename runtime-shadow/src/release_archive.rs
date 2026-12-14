@@ -62,7 +62,7 @@ pub(super) fn extract(archive: &Path, dir: &Path) -> Result<()> {
 
 // On a small cgroup, thousands of inode and page-cache allocations in a
 // burst can stall the independent task runner in direct reclaim. Limit each
-// 100 ms burst only while close to the memory limit. Do not accumulate
+// burst only while close to the memory limit. Do not accumulate
 // unused credit during stalls or extend this to the HTTP process.
 pub(super) struct ExtractionBudget {
     limit: u64,
@@ -88,6 +88,33 @@ impl ExtractionBudget {
             bytes: 0,
         })
     }
+    // memory.current includes filesystem cache. Keep shmem and pending
+    // writes charged, and yield briefly even when the rest is clean: page
+    // reclaim and metadata allocation still compete with the task runner.
+    fn pressure_slice(limit: u64, used: u64, stats: &str) -> Option<Duration> {
+        let field = |key: &str| {
+            let mut words = stats.lines().find_map(|line| {
+                let mut words = line.split_whitespace();
+                (words.next()? == key).then_some(words)
+            })?;
+            words.next()?.parse::<u64>().ok()
+        };
+        let clean = field("file")?
+            .checked_sub(field("shmem")?)?
+            .checked_sub(field("file_dirty")?)?
+            .checked_sub(field("file_writeback")?)?;
+        // cgroup counters are sampled separately and may be inconsistent.
+        let charged = used.checked_sub(clean)?;
+        let ms = if charged >= limit - limit / 8 {
+            100
+        } else if charged >= limit - limit / 4 {
+            35
+        } else {
+            12
+        };
+        Some(Duration::from_millis(ms))
+    }
+
     pub(super) fn account(&mut self, size: u64, member: bool) {
         self.files += u64::from(member);
         self.bytes += size;
@@ -98,10 +125,16 @@ impl ExtractionBudget {
         {
             return;
         }
-        if Self::read("memory.current").is_some_and(|used| used >= self.limit - self.limit / 8)
-            && let Some(delay) = Duration::from_millis(100).checked_sub(self.started.elapsed())
+        if let Some(used) = Self::read("memory.current")
+            && used >= self.limit - self.limit / 8
         {
-            std::thread::sleep(delay);
+            let slice = fs::read_to_string("/sys/fs/cgroup/memory.stat")
+                .ok()
+                .and_then(|stats| Self::pressure_slice(self.limit, used, &stats))
+                .unwrap_or(Duration::from_millis(100));
+            if let Some(delay) = slice.checked_sub(self.started.elapsed()) {
+                std::thread::sleep(delay);
+            }
         }
         self.started = Instant::now();
         self.files = 0;
@@ -331,6 +364,19 @@ mod tests {
         let mut content = Vec::new();
         file.read_to_end(&mut content).unwrap();
         assert_eq!(content, data);
+    }
+
+    #[test]
+    fn only_clean_file_cache_reduces_backoff() {
+        let slice = |stats| ExtractionBudget::pressure_slice(256, 256, stats);
+        for (dirty, ms) in [(0, 12), (32, 35), (64, 100)] {
+            let stats = format!("file 128\nshmem 16\nfile_dirty {dirty}\nfile_writeback 16\n");
+            assert_eq!(slice(&stats), Some(Duration::from_millis(ms)));
+        }
+        assert_eq!(slice("file 120\nshmem 16\nfile_dirty 0"), None);
+        assert_eq!(slice("file 8\nshmem 9\nfile_dirty 0\nfile_writeback 0"), None);
+        assert_eq!(slice("file 257\nshmem 0\nfile_dirty 0\nfile_writeback 0"), None);
+        assert_eq!(slice("file x\nshmem 0\nfile_dirty 0\nfile_writeback 0"), None);
     }
 
     #[test]
