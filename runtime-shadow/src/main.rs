@@ -4,6 +4,7 @@ mod frontend;
 mod http;
 mod panel;
 mod password;
+mod readers;
 mod response;
 use axum::{
     Router,
@@ -161,7 +162,7 @@ async fn standalone_read_pressure_stays_bounded() {
 impl Database {
     async fn read<F>(&self, query: F) -> ApiResult
     where
-        F: FnOnce(Connection) -> rusqlite::Result<Value> + Send + 'static,
+        F: FnOnce(&mut Connection) -> rusqlite::Result<Value> + Send + 'static,
     {
         static WAITING: Semaphore = Semaphore::const_new(32);
         let slot = read_slot(
@@ -175,7 +176,11 @@ impl Database {
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
-            open(&path).and_then(query).map(PanelJson)
+            if bootstrap::enabled() {
+                readers::query(&path, query).map(PanelJson)
+            } else {
+                open(&path).and_then(|mut db| query(&mut db)).map(PanelJson)
+            }
         })
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?

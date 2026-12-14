@@ -244,7 +244,7 @@ impl Query {
         ));
         Some(q)
     }
-    fn read(mut self, mut db: Connection, page: i64, size: i64) -> rusqlite::Result<Value> {
+    fn read(mut self, db: &mut Connection, page: i64, size: i64) -> rusqlite::Result<Value> {
         let tx = db.transaction()?;
         let mut source = "FROM Crontabs".to_owned();
         if !self.conditions.is_empty() {

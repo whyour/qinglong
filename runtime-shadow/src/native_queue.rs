@@ -191,7 +191,7 @@ fn snapshot(db: &Connection) -> Result<View> {
         .filter(|n| *n > 0 && *n <= 9_007_199_254_740_991)
         .unwrap_or_else(|| unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(4) as u64)
         as usize;
-    let mut stmt=db.prepare("WITH occupied(id,token,identity) AS (
+    let mut stmt=db.prepare_cached("WITH occupied(id,token,identity) AS (
  SELECT trigger_id,token,COALESCE(command_identity,owner) FROM CronConcurrencyLeases
  UNION ALL SELECT id,NULL,COALESCE(command_identity,process_identity) FROM CronTriggers t
  WHERE state='running' AND COALESCE(command_identity,process_identity) IS NOT NULL
@@ -261,11 +261,9 @@ const ORDER:&str="SELECT w.trigger_id,w.token,w.owner,t.cron_id,t.queued_at,t.so
  THEN CAST((previous.finished_at-previous.command_started_at)/1000 AS INTEGER)*1000
  ELSE 10000 END ELSE 10000 END END,t.queued_at,t.observed_at,t.id";
 fn pending(db: &Connection, owner: &str) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM CronConcurrencyWaiters WHERE owner=?1)",
-        [owner],
-        |r| r.get(0),
-    )?)
+    Ok(db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM CronConcurrencyWaiters WHERE owner=?1)")?
+        .query_row([owner], |r| r.get(0))?)
 }
 
 pub(super) async fn pump(
@@ -274,6 +272,7 @@ pub(super) async fn pump(
     owner: &str,
     paths: &execution::Paths,
     children: &mut JoinSet<()>,
+    timings: &super::timings::Timings,
 ) -> Result<bool> {
     if !pending(db, owner)? {
         return Ok(false);
@@ -313,7 +312,7 @@ pub(super) async fn pump(
  WHERE id=trigger_id AND state='queued' AND COALESCE(stop_requested,0)=0)",[owner])?;
     let at = now();
     let ready = tx
-        .prepare(ORDER)?
+        .prepare_cached(ORDER)?
         .query_map([at - 30000], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -424,7 +423,7 @@ pub(super) async fn pump(
     }
     tx.commit()?;
     for launch in launches {
-        launch.authorize(children)
+        launch.authorize(db, children, timings).await
     }
     pending(db, owner)
 }

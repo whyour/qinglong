@@ -1,13 +1,12 @@
 //! The child cannot interpret a command until the lease and PID birth
 //! identity commit together. Closing the pipe without authorization is safe.
 use super::{Result, Selection, Task, now, queue, receipts};
-use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use std::{
     env, fs, io,
     os::{fd::AsRawFd, unix::net::UnixStream},
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -53,37 +52,50 @@ impl Paths {
 pub(super) struct Gate {
     child: Child,
     timing: tokio::net::UnixStream,
-    db: PathBuf,
     id: String,
     identity: String,
     deadline: Option<i64>,
 }
 impl Gate {
-    pub(super) fn authorize(mut self, children: &mut JoinSet<()>) {
-        children.spawn(async move {
-            let mut input=self.child.stdin.take().unwrap();
-            let allowed= ||->Result<bool>{
-                let db=Connection::open_with_flags(&self.db,OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-                Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM CronTriggers t JOIN Crontabs c ON c.id=t.cron_id
+    pub(super) async fn authorize(
+        mut self,
+        db: &Connection,
+        children: &mut JoinSet<()>,
+        timings: &super::timings::Timings,
+    ) {
+        // The binding transaction is already committed. Recheck each job at
+        // its own gate, without pinning a read snapshot across a pipe write.
+        let allowed = db.prepare_cached("SELECT EXISTS(SELECT 1 FROM CronTriggers t JOIN Crontabs c ON c.id=t.cron_id
  WHERE t.id=?1 AND t.command_identity=?2 AND t.state='running' AND COALESCE(t.stop_requested,0)=0
  AND ((t.source NOT IN ('manual','boot') AND c.isDisabled IS NOT 1 AND COALESCE(c.recovery_from,0)<=t.queued_at)
  OR (t.source IN ('manual','boot') AND EXISTS(SELECT 1 FROM CronManualSubmissions m WHERE m.trigger_id=t.id
  AND json_extract(m.snapshot,'$.command')=c.command AND json_extract(m.snapshot,'$.isDisabled') IS c.isDisabled
- AND json_extract(m.snapshot,'$.recovery_from') IS c.recovery_from))))",params![self.id,self.identity],|r|r.get(0))?)
-            };
-            if allowed().unwrap_or(false) && self.deadline.is_none_or(|deadline|now()<deadline){
-                let _=input.write_all(b"run\n").await;
-            }
-            drop(input);
-            let mut stamp=[0;13];
+ AND json_extract(m.snapshot,'$.recovery_from') IS c.recovery_from))))")
+            .and_then(|mut statement| statement.query_row(
+                params![self.id, self.identity], |r| r.get::<_, bool>(0)))
+            .unwrap_or(false);
+        let mut input = self.child.stdin.take().unwrap();
+        if allowed && self.deadline.is_none_or(|deadline| now() < deadline) {
+            let _ = input.write_all(b"run\n").await;
+        }
+        drop(input);
+        let sender = timings.sender.clone();
+        children.spawn(async move {
+            let mut stamp = [0; 13];
             if self.timing.read_exact(&mut stamp).await.is_ok()
-                && let Some(time)=std::str::from_utf8(&stamp).ok().and_then(|s|s.parse::<i64>().ok())
-                && let Ok(db)=Connection::open_with_flags(&self.db,OpenFlags::SQLITE_OPEN_READ_WRITE){
-                let _=db.busy_timeout(Duration::from_millis(200));
-                let _=db.execute("UPDATE CronTriggers SET command_started_at=?3 WHERE id=?1 AND command_identity=?2 AND command_started_at IS NULL AND started_at<=?3",
-                params![self.id,self.identity,time]);
+                && let Some(time) = std::str::from_utf8(&stamp)
+                    .ok()
+                    .and_then(|s| s.parse::<i64>().ok())
+            {
+                let _ = sender
+                    .send(super::timings::Stamp {
+                        id: self.id,
+                        identity: self.identity,
+                        time,
+                    })
+                    .await;
             }
-            let _=self.child.wait().await;
+            let _ = self.child.wait().await;
         });
     }
 }
@@ -232,14 +244,10 @@ pub(super) fn bind(
         params![task.id, pid],
     )?;
     if let Some(name) = log_path {
-        tx.execute(
-            "UPDATE RunningInstances SET log_path=?2 WHERE id=?1",
-            params![instance, name],
-        )?;
-        tx.execute(
-            "UPDATE CronTriggers SET log_path=?2 WHERE id=?1",
-            params![id, name],
-        )?;
+        tx.prepare_cached("UPDATE RunningInstances SET log_path=?2 WHERE id=?1")?
+            .execute(params![instance, name])?;
+        tx.prepare_cached("UPDATE CronTriggers SET log_path=?2 WHERE id=?1")?
+            .execute(params![id, name])?;
         tx.execute("UPDATE Crontabs SET status=0,pid=?2,log_path=?3,updatedAt=CURRENT_TIMESTAMP WHERE id=?1
             AND (status IS NOT 3 OR queued_token=(SELECT token FROM CronManualSubmissions WHERE trigger_id=?4))",
             params![task.id,pid,name,id])?;
@@ -247,7 +255,6 @@ pub(super) fn bind(
     Ok(Gate {
         child,
         timing,
-        db: paths.db.clone(),
         id: id.to_owned(),
         identity,
         deadline: (task.wait > 0).then(|| queued.saturating_add(task.wait)),

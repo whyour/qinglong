@@ -26,6 +26,8 @@ mod queue;
 mod spool;
 #[path = "native_stop.rs"]
 mod stop;
+#[path = "native_timings.rs"]
+mod timings;
 pub(crate) use control::{Control, Inbox, channel, routes};
 
 use super::{Result, command, receipts};
@@ -454,6 +456,8 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
     let mut cancellations = stop::Pending::default();
     let mut cancelling = true;
     let mut children = JoinSet::<()>::new();
+    let mut timings = timings::Timings::new();
+    let mut repoll = None;
     let mut stopping = false;
     let mut cutoff = None;
     let mut pumping = true;
@@ -463,6 +467,7 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
             guard.check()?;
         }
         let tick = async {
+            timings.flush(&mut db)?;
             // Children of a killed worker have no local wait handle. Watch
             // only these inherited identities and stop polling on their exit.
             for birth in &inherited {
@@ -500,6 +505,7 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
                                 scope = replacement;
                                 timers = next;
                                 seen = current;
+                                repoll = None;
                                 valid = true;
                                 pumping = true;
                             }
@@ -547,6 +553,7 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
                     tx.commit()?;
                 }
                 settle = false;
+                repoll = None;
                 pumping = true;
             }
             if rollback && !stopping && children.is_empty() && inherited.is_empty()
@@ -565,13 +572,17 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
             }
             if !stopping || cutoff.is_some() {
                 let at=cutoff.unwrap_or_else(now);
-                if timers.special_due(&mut db,&owner,at)? {pumping=true;}
-                if timers.due(&mut db, &owner, at,if stopping || rollback {None}else{spool.as_ref()})? {
-                    pumping = true
+                let special = timers.special_due(&mut db, &owner, at)?;
+                if timers.due(&mut db, &owner, at, if stopping || rollback { None } else { spool.as_ref() })? || special {
+                    repoll = None;
+                    pumping = true;
                 }
-                if pumping {
-                    pumping =
-                        queue::pump(&mut db, &timers.tasks, &owner, &paths, &mut children).await?;
+                // A probe or a start timestamp cannot free a permit. Preserve the
+                // existing 100 ms poll deadline even under a stream of probes.
+                // New work, cancellations and completions bypass this delay.
+                if pumping && (stopping || repoll.is_none_or(|until| tokio::time::Instant::now() >= until)) {
+                    pumping = queue::pump(&mut db, &timers.tasks, &owner, &paths, &mut children, &timings).await?;
+                    repoll = pumping.then(|| tokio::time::Instant::now() + Duration::from_millis(100));
                 }
             }
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
@@ -649,13 +660,20 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
             delay = delay.min(50);
         }
         if pumping && !stopping {
-            delay = delay.min(100)
+            let remaining = repoll.map_or(100, |until| {
+                until
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .as_millis() as u64
+            });
+            delay = delay.min(remaining.max(1))
         }
         tokio::select! {
+            _=timings.receive()=>{},
             _=watcher.tick(),if control.is_some() && !stopping=>refresh=true,
             Some(request)=async {control.as_mut().unwrap().recv().await},if control.is_some() && !stopping=>{
                 if let Some(guard)=&handoff {guard.check()?;}
                 let (submitted,stopped)=control::handle(request,&mut db,&mut scope,all,&mut timers,&owner,valid,&paths);
+                if submitted || stopped { repoll = None; }
                 pumping|=submitted || stopped;
                 cancelling|=stopped;
                 settle|=stopped;
@@ -664,7 +682,7 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
             _=term.recv()=>if rollback{return Err("rollback interrupted".into())}else{stopping=true},
             _=interrupt.recv()=>if rollback{return Err("rollback interrupted".into())}else{stopping=true},
             _=hup.recv(),if !stopping=>match Timers::load(&mut db,&scope,&owner,&timers,all){
-                Ok(new)=>{timers=new;pumping=true;valid=true;if control.is_none(){println!("{}",json!({"reloaded":true,"rules":timers.next.len()}))}},
+                Ok(new)=>{timers=new;repoll=None;pumping=true;valid=true;if control.is_none(){println!("{}",json!({"reloaded":true,"rules":timers.next.len()}))}},
                 Err(e)=>eprintln!("scheduler reload rejected: {e}"),
             },
             _=children.join_next(),if !children.is_empty()=>{

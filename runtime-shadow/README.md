@@ -33,6 +33,10 @@ QL_TEST_NATIVE_ONLY=absent QL_TEST_LOAD_MIB=72 QL_TEST_RESTARTS=6 \
 - `QL_TEST_RESTARTS` 在最后一次普通重启前追加 1 到 100 次容器重启，目标为到点前 200 毫秒发出请求。`restarts.json` 记录 Docker、监听和实际调度时间。监听时间来自容器日志，不代表全部服务已经就绪。测试不会清空宿主页缓存。
 - 长测时长按秒设置，为 6 的倍数且在 60 到 14400 之间。在回切后运行监督进程协议测试，再持续发起 16 路并发请求。每 6 秒同时触发 24 个带 SHA-256 校验的任务和 1 个重载任务，并发上限 8。按完整时间窗口核对首末批次、每个计划时间、实际启动和退出记录、日志文件及对应的实例、SQLite 完整性、内存事件与进程身份。HTTP 请求失败不重试。`soak.json` 包括同一 cgroup 中的测试客户端和任务资源，PID 1 的 RSS 单独记录。独立测试卷用完后清理。
 
+在 Linux x86_64 的 dev 宿主机上，另用 `scheduler-observe.py sample 目录` 采样回滚日志模式下主数据库的写锁。每轮新建独立目录，容器数据挂在该目录的 `data` 下。采样器每隔约 5 毫秒用 `F_GETLK` 查询 SQLite 的 RESERVED 字节，不获取锁。测试结束后把 `data/soak.json` 复制到该目录，创建空文件 `done`，等采样进程退出，再运行 `scheduler-observe.py report 目录`。报告按长测首尾时间筛选，每分钟列出持锁样本占比。该指标无法给出精确的事务次数、单笔事务时长或读取阻塞时长。
+
+独立面板在 4 个读名额内借用只读连接，最多保留 4 个空闲连接。每次仍查询数据库，文件替换、查询失败或未退出事务时不复用原连接。调度器在运行租约提交后逐个核对启动许可，随后按每批最多 64 条合并写入命令启动时间。队列有等待者时按原 100 毫秒间隔复查，新增任务、到期、取消和完成直接触发检查。
+
 ### 独立入口回归与验收
 
 在 env-access dev 的独立 `/tmp/ql-rustpanel.*` 目录使用无网络、无额外 swap、单核的测试容器。准备 `build/release`、`docker/docker-entrypoint.sh`、`runtime-shadow` 和含 UI 的 dev 镜像。另准备 develop 入口 `develop.sh`、编译的 develop 后端 `old-panel`、实验分支后端 `compiled` 与 `extra/node_modules`。以下两个脚本各自创建一次性数据卷，退出后清理容器。记录结果后清理测试目录。
