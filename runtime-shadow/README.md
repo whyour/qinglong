@@ -72,6 +72,20 @@ node -r ts-node/register/transpile-only runtime-shadow/system-restart.test.cjs
 - 普通重启排空 HTTP 和调度后重新执行面板二进制。`type=data` 先复制到同卷暂存目录，检查两份 SQLite、表结构及账户一致性。下次启动在打开数据库之前根据 `.rust-restore-pending/next` 继续未完成的目录切换。仅替换导入包含的目录，旧目录保存在同卷 `.rust-previous-*/previous`。请预留暂存及备份空间，核验后自行处理含敏感信息的旧副本。此流程有意保留未选择的数据。仍需验证真实断电、大归档、任务在途和跨版本数据。
 - 版本检查通过 HTTPS 读取约定格式的版本文件。下载仍按需启动 Node 维护工具。普通重启和数据恢复由 Rust 负责。独立入口的 `PUT /api/update/{reload,data,system}` 按路径指定目标，忽略请求体中的目标。
 
+### 格式 2 原生平台包（实验）
+
+在匹配目标架构、libc 的 Linux 主机构建。使用可信的同一次干净检出，先按 CI 运行冻结锁文件安装、`pnpm build:front`、`pnpm build:back` 和 `pnpm build:info`。另在相同目标镜像环境中把这份源码的 `package.json`、`pnpm-lock.yaml`、`.npmrc` 和 `patches/` 复制到独立生产依赖目录，运行 `pnpm install --prod --frozen-lockfile`。不要复用开发依赖。
+
+```sh
+git archive --format=tar HEAD > "$job/source.tar"
+export QL_BUNDLE_BASE_IMAGE="$image"
+bash runtime-shadow/build-platform-bundle.sh   "$job/source.tar" static "$job/production" "$job/native-output"
+```
+
+`job` 是本轮的临时绝对路径，`image` 指向已在 Linux 构建机上的目标镜像。脚本锁定本地镜像 ID，要求单独且不存在的输出目录。构建主机需提供 Git、Cargo、Rust 和 C 工具链。使用 Git 归档的提交号设置编译期身份，在目标容器运行日历探针，将原生文件加入静态清单，复用 `scripts/build-upgrade-bundle.cjs` 校验归档、依赖与 SQLite。脚本校验输入之间的一致性，不能鉴别提供归档者的身份。归档需要来自可信构建，并在分发时独立核验摘要。
+
+仅用于隔离测试。同一提交和平台下，原生包与常规包的文件名相同，必须分开存放和索引。未修改公开发布任务。原生程序放在 `static/build/qinglong-runtime-shadow`。启用 Rust 时，显式的 `QL_RUST_BIN` 和原有的 `bin/qinglong-runtime-shadow` 仍优先。普通 Node 启动不自动切到 Rust。
+
 ### 原生版本切换
 
 `PUT /api/system/reload` 的 `type=system` 和 `PUT /api/update/system` 使用同一条升级路径。只在独立实验面板启用。旧面板的 CLI 下载、校验及手工升级路径没有改变。

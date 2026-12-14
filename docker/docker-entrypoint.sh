@@ -119,6 +119,10 @@ if [[ ${QL_RUST_STARTUP:-} == 1 && ${QL_RUST_ROLLBACK:-} == 1 ]]; then
   exit 1
 fi
 if [[ ${QL_RUST_STARTUP:-} == 1 || ( ${QL_RUST_ROLLBACK:-} == 1 && -d "$dir_config/.rust-scheduler" ) ]]; then
+  # Explicit paths and existing installations take precedence over the package.
+  if [[ -z ${QL_RUST_BIN:-} && ! -x $QL_DIR/bin/qinglong-runtime-shadow && -x $QL_DIR/static/build/qinglong-runtime-shadow ]]; then
+    export QL_RUST_BIN="$QL_DIR/static/build/qinglong-runtime-shadow"
+  fi
   export QL_RUST_BIN="${QL_RUST_BIN:-$QL_DIR/bin/qinglong-runtime-shadow}"
   [[ $QL_RUST_BIN = /* && -x $QL_RUST_BIN ]] || { echo "Missing Rust scheduler binary" >&2; exit 1; }
   export QL_RUST_START_AT="$(date +%s)000"
