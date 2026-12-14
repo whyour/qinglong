@@ -36,12 +36,14 @@ struct Database {
     slots: Arc<Semaphore>,
 }
 
+const READ_BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+
 fn open(path: &Path) -> rusqlite::Result<Connection> {
     let connection = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    connection.busy_timeout(Duration::from_secs(2))?;
+    connection.busy_timeout(READ_BUSY_TIMEOUT)?;
     Ok(connection)
 }
 
@@ -165,7 +167,9 @@ impl Database {
         let slot = read_slot(
             self.slots.clone(),
             bootstrap::enabled().then_some(&WAITING),
-            Duration::from_secs(1),
+            // One burst of readers may be waiting for an SQLite commit.
+            // Do not expire their successors halfway through that budget.
+            READ_BUSY_TIMEOUT,
         )
         .await?;
         let path = self.path.clone();

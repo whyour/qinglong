@@ -260,6 +260,28 @@ pub(super) fn settle(
     scope: &Selection,
     owner: &str,
 ) -> Result<Vec<String>> {
+    retry_unstable_batch(|| settle_attempt(path, db, scope, owner))
+}
+
+// A concurrent publisher can change the witness set before COMMIT. Drop
+// the entire attempt (including its write transaction and directory lock)
+// and rescan before declaring the scheduler unavailable. Other errors and
+// persistent churn must still reach the normal unhealthy/backoff path.
+fn retry_unstable_batch<T>(mut attempt: impl FnMut() -> Result<Option<T>>) -> Result<T> {
+    for _ in 0..3 {
+        if let Some(value) = attempt()? {
+            return Ok(value);
+        }
+    }
+    Err("receipt set changed".into())
+}
+
+fn settle_attempt(
+    path: &Path,
+    db: &mut Connection,
+    scope: &Selection,
+    owner: &str,
+) -> Result<Option<Vec<String>>> {
     let mut inherited = Vec::new();
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let batch =
@@ -283,10 +305,48 @@ pub(super) fn settle(
     }
     queue::reap(&tx)?;
     if !batch.unchanged() {
-        return Err("receipt set changed".into());
+        tx.rollback()?;
+        return Ok(None);
     }
     tx.commit()?;
     gates();
     batch.finish();
-    Ok(inherited)
+    Ok(Some(inherited))
+}
+
+#[test]
+fn retry_only_uncommitted_receipts() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    db.execute("CREATE TABLE attempts(n INTEGER)", [])?;
+    let mut tries = 0;
+    retry_unstable_batch(|| {
+        tries += 1;
+        let tx = db.transaction()?;
+        tx.execute("INSERT INTO attempts VALUES(?1)", [tries])?;
+        if tries == 1 {
+            tx.rollback()?;
+            return Ok(None);
+        }
+        tx.commit()?;
+        Ok(Some(()))
+    })?;
+    let rows: (i32, i32) = db.query_row("SELECT count(*), max(n) FROM attempts", [], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+    })?;
+    assert_eq!(rows, (1, 2));
+    tries = 0;
+    assert!(retry_unstable_batch::<()>(|| {
+        tries += 1;
+        Ok(None)
+    })
+    .is_err());
+    assert_eq!(tries, 3);
+    tries = 0;
+    assert!(retry_unstable_batch::<()>(|| {
+        tries += 1;
+        Err("hard error".into())
+    })
+    .is_err());
+    assert_eq!(tries, 1);
+    Ok(())
 }

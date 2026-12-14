@@ -37,6 +37,11 @@ def call(route, method='GET', body=None):
         conn.request(method, '/panel/api/' + route, json.dumps(body) if body is not None else None,
                      {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token})
         res = conn.getresponse()
+        if res.status == 503:
+            # Distinguish a failed scheduler probe from HTTP admission.
+            body = res.read()
+            status = '503/scheduler' if route == 'health' and b'"grpc":false' in body else '503/http'
+            raise AssertionError((route, status))
         assert res.status == 200, (route, res.status)
         envelope = json.load(res)
         assert envelope['code'] == 200, (route, envelope['code'])
@@ -124,7 +129,10 @@ def client(lane):
             error = route + '/' + type(e).__name__
             if isinstance(e, AssertionError) and e.args and isinstance(e.args[0], tuple):
                 error += '/' + str(e.args[0][1])
-        records.append((route, round((time.monotonic() - before) * 1000), error, round((before - target) * 1000)))
+        elapsed = round((time.monotonic() - before) * 1000)
+        if error:
+            print('request failed', error, 'at', time.time_ns() // 1000000, 'elapsedMs', elapsed, flush=True)
+        records.append((route, elapsed, error, round((before - target) * 1000)))
     return records
 
 
@@ -183,7 +191,7 @@ print('expected', len(expected), 'states', states, 'requests', len(requests), 'e
 assert len(actual) == len(set(actual)) and set(actual) == expected
 assert all(r[7:] == ('finished', 0, 1) and r[2] <= r[3] <= r[4] <= r[5] <= r[6] for r in rows)
 assert len(set(r[0] for r in rows)) == len(rows)
-assert len(requests) == clients * duration * 2 and not errors
+assert len(requests) == clients * duration * 2
 assert db.execute('PRAGMA integrity_check').fetchone() == ('ok',)
 assert not db.execute('PRAGMA foreign_key_check').fetchall()
 logs = db.execute("""SELECT t.id,t.log_path,i.log_path FROM CronTriggers t
@@ -234,4 +242,5 @@ report = dict(source=commit, seconds=duration, first=first, last=last, interval=
                             commandMs=describe(r[5]-r[2] for r in rows if (r[2]//1000-first)//60 == m))
                        for m in range(duration // 60)])
 (data / 'soak.json').write_text(json.dumps(report, indent=2) + '\n')
+assert not errors, errors
 print('Verified all planned slots, launch/exit witnesses, concurrency, health and database integrity', flush=True)
