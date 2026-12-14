@@ -98,16 +98,76 @@ fn record(row: &Row<'_>) -> rusqlite::Result<Value> {
 
 type ApiResult = Result<PanelJson, StatusCode>;
 
+// Keep a short, bounded FIFO for standalone reads only. The queue holds
+// neither a SQLite connection nor a blocking worker. A cancelled request
+// drops both its waiting permit and its reservation on the work semaphore.
+async fn read_slot(
+    slots: Arc<Semaphore>,
+    waiting: Option<&Semaphore>,
+    timeout: Duration,
+) -> Result<tokio::sync::OwnedSemaphorePermit, StatusCode> {
+    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+    if let Ok(slot) = slots.clone().try_acquire_owned() {
+        return Ok(slot);
+    }
+    let _waiting = waiting
+        .ok_or(unavailable)?
+        .try_acquire()
+        .map_err(|_| unavailable)?;
+    tokio::time::timeout(timeout, slots.acquire_owned())
+        .await
+        .map_err(|_| unavailable)?
+        .map_err(|_| unavailable)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn standalone_read_pressure_stays_bounded() {
+    let slots = Arc::new(Semaphore::new(1));
+    let queue = Semaphore::new(1);
+    let held = slots.clone().acquire_owned().await.unwrap();
+    let timeout = Duration::from_secs(1);
+    let refused = StatusCode::SERVICE_UNAVAILABLE;
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert_eq!(
+        read_slot(slots.clone(), None, timeout).await.unwrap_err(),
+        refused
+    );
+    let mut first = Box::pin(read_slot(slots.clone(), Some(&queue), timeout));
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(queue.available_permits(), 0);
+    assert_eq!(
+        read_slot(slots.clone(), Some(&queue), timeout).await.unwrap_err(),
+        refused
+    );
+    drop(first);
+    assert_eq!(queue.available_permits(), 1);
+    assert_eq!(
+        read_slot(slots.clone(), Some(&queue), Duration::ZERO).await.unwrap_err(),
+        refused
+    );
+    let mut next = Box::pin(read_slot(slots.clone(), Some(&queue), timeout));
+    assert!(next.as_mut().poll(&mut cx).is_pending());
+    drop(held);
+    let active = next.await.unwrap();
+    assert_eq!(queue.available_permits(), 1);
+    assert_eq!(slots.available_permits(), 0);
+    drop(active);
+    assert_eq!(slots.available_permits(), 1);
+}
+
 impl Database {
     async fn read<F>(&self, query: F) -> ApiResult
     where
         F: FnOnce(Connection) -> rusqlite::Result<Value> + Send + 'static,
     {
-        let slot = self
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        static WAITING: Semaphore = Semaphore::const_new(32);
+        let slot = read_slot(
+            self.slots.clone(),
+            bootstrap::enabled().then_some(&WAITING),
+            Duration::from_secs(1),
+        )
+        .await?;
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
