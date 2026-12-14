@@ -247,7 +247,9 @@ if phase == 'apply':
     token = bundle_request('user/login', creds)['token']
     (data / 'session').write_text(token)
     bundle_request('system/config/panel-title', {'panelTitle': 'kept'})
-    (data / 'scripts/watch.sh').write_text(workload(load_mib) + 'echo "$QL_TRIGGER_ID" >> /ql/data/starts\n')
+    (data / 'scripts/watch.sh').write_text(
+        'echo "$QL_TRIGGER_ID $EPOCHREALTIME" >> /ql/data/watch-starts\n'
+        + workload(load_mib) + 'echo "$QL_TRIGGER_ID" >> /ql/data/starts\n')
     bundle_request('crons', {'name': 'watch', 'schedule': '*/6 * * * * *', 'command': 'bash /ql/data/scripts/watch.sh'})
     count = bundle_wait(lambda: check_timer_slots(2), 35)
     if mem == '512':
@@ -398,7 +400,11 @@ elif phase == 'reopen':
         slots = db.execute('SELECT scheduled_at, queued_at, started_at, command_started_at, finished_at, source '
                            'FROM CronTriggers WHERE scheduled_at IS NOT NULL ORDER BY scheduled_at LIMIT ?', (count,)).fetchall()
         assert len(slots) == count and all(s <= q <= a <= c <= f for s, q, a, c, f, _ in slots)
-    report = dict(slots=slots, mem=int(mem), timingMs=latency[:count], nativeOnly=native_only, nodeRemoved=absent, transitions=transitions, settled=count, cold=True, damagedRejected=True,
+    marks = [line.split() for line in (data / 'watch-starts').read_text().splitlines()[:count]]
+    assert [k for k, ts in marks] == (data / 'starts').read_text().splitlines()[:count]
+    scripts = [int(float(ts) * 1000) - slot[0] for (_, ts), slot in zip(marks, slots)]
+    assert len(scripts) == count and all(0 <= t <= slot[4] - slot[0] for t, slot in zip(scripts, slots))
+    report = dict(slots=slots, scriptMs=scripts, mem=int(mem), timingMs=latency[:count], nativeOnly=native_only, nodeRemoved=absent, transitions=transitions, settled=count, cold=True, damagedRejected=True,
                   workersReaped=len(workers), duplicateReused=True, restartBlocked=True,
                   nodeExecutionDisabled=not legacy, legacyReceipt=legacy, rejectedStagedChanges=0 if legacy else 6,
                   nativeWorkersVerified=2, damagedWithoutNode=2)

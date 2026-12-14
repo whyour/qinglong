@@ -88,6 +88,44 @@ impl Gate {
     }
 }
 
+// For a plain scheduled task the wrapper already accepts real_log_path.
+// Bind the same local-time/trigger filename with the lease instead of a
+// second authenticated HTTP write. Keep shell-selected paths for legacy
+// rows, ql subcommands, dynamic commands and special log destinations.
+fn scheduled_log(tx: &Transaction, task: &Task, id: &str) -> Result<Option<String>> {
+    let (raw, name): (String, Option<String>) = tx
+        .prepare_cached("SELECT command,log_name FROM Crontabs WHERE id=?1")?
+        .query_row([task.id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let Some(folder) = name.filter(|folder| stable_log(&raw, folder)) else {
+        return Ok(None);
+    };
+    let stamp: String = tx.query_row(
+        "SELECT strftime('%Y-%m-%d-%H-%M-%S-', 'now', 'localtime') || substr(strftime('%f','now'),4)",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(Some(format!("{folder}/{stamp}-{id}.log")))
+}
+
+fn stable_log(command: &str, folder: &str) -> bool {
+    !folder.split('/').any(|p| matches!(p, "" | "." | ".."))
+        && folder.len() <= 100
+        && folder.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-/".contains(&b))
+        && !command.trim_start().starts_with("ql ")
+        && command.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-/ ".contains(&b))
+}
+
+#[test]
+fn only_simple_schedules_prebind_logs() {
+    assert!(stable_log("bash /ql/data/scripts/foo.sh", "folder/foo"));
+    for name in ["", "/dev/null", "../logs", "a//b", "a/./b", "a b"] {
+        assert!(!stable_log("task foo.py", name));
+    }
+    for cmd in ["ql repo x", "task a; task b", "task $x", "task a\nother"] {
+        assert!(!stable_log(cmd, "folder"));
+    }
+}
+
 pub(super) fn bind(
     tx: &Transaction,
     paths: &Paths,
@@ -113,16 +151,23 @@ pub(super) fn bind(
     let (read, write) = UnixStream::pair()?;
     read.set_nonblocking(true)?;
     let timing = tokio::net::UnixStream::from_std(read)?;
-    let command = match &log {
-        Some((name, _)) => format!(
-            "real_log_path={} no_delay=true {}",
+    let native = cfg!(target_os = "linux") && crate::bootstrap::enabled();
+    let mut log_path = if native && log.is_none() {
+        scheduled_log(tx, task, id)?
+    } else {
+        None
+    };
+    let command = match log.as_ref().map(|(name, _)| name).or(log_path.as_ref()) {
+        Some(name) => format!(
+            "real_log_path={} {}{}",
             super::super::quote(name),
+            if log.is_some() { "no_delay=true " } else { "" },
             task.command
         ),
         None => task.command.clone(),
     };
     let marker = paths.exits.join(id);
-    let mut cmd = if cfg!(target_os = "linux") && crate::bootstrap::enabled() {
+    let mut cmd = if native {
         let mut cmd = Command::new("/proc/self/exe");
         cmd.arg("--supervise")
             .arg(command)
@@ -148,7 +193,9 @@ pub(super) fn bind(
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
-    let mut log_path = None;
+    if log_path.is_some() {
+        cmd.env("QL_SUPERVISOR_LOG_BOUND", "1");
+    }
     if let Some((name, file)) = log {
         cmd.stdout(Stdio::from(file.try_clone()?))
             .stderr(Stdio::from(file))

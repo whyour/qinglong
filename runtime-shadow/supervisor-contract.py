@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Probe the standalone supervisor protocol, independently of the queue."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import tempfile
+import time
+
+assert __debug__ and Path('/.dockerenv').is_file() and os.environ['QL_RUST_PANEL'] == '1'
+
+
+def supervise(command, permit=b'run\n', sink=None):
+    with tempfile.TemporaryDirectory() as path, socket.socket() as guard:
+        root = Path(path)
+        key = 'run-1'
+        local, remote = socket.socketpair()
+        # Keep fd 3 open across the Python launcher closing other descriptors.
+        with local, remote:
+            assert 3 in (guard.fileno(), local.fileno(), remote.fileno()) or os.fstat(3)
+            with subprocess.Popen(['/proc/1/exe', '--supervise', command, str(os.getpid()), root / key,
+                                   '/ql/back/shared/managedExit.cjs'], cwd=root, stdin=subprocess.PIPE,
+                                  stdout=sink or subprocess.PIPE, stderr=subprocess.PIPE,
+                                  env=dict(os.environ, QL_TRIGGER_ID=key), pass_fds=(3, remote.fileno()),
+                                  preexec_fn=lambda: os.dup2(remote.fileno(), 3)) as child:
+                remote.close()
+                fields = Path('/proc', str(child.pid), 'stat').read_text().rsplit(') ', 1)[1].split()
+                birth = 'crond:{}:{}:{}'.format(child.pid, fields[19],
+                                                Path('/proc/sys/kernel/random/boot_id').read_text().strip())
+                time.sleep(.04)
+                assert not list(root.iterdir()) and child.poll() is None
+                before = time.time_ns() // 1000000
+                stdout, stderr = child.communicate(permit, timeout=12)
+                after = time.time_ns() // 1000000
+                stamp = local.recv(64)
+                if permit != b'run\n':
+                    proof = '.unstarted.' + key + '.' + hashlib.sha256(birth.encode()).hexdigest()
+                    assert child.returncode == 125 and not stamp
+                    assert [x.name for x in root.iterdir()] == [proof]
+                    return
+                assert before <= int(stamp) <= after
+                marker = json.loads((root / key).read_bytes())
+                assert marker['version'] == 1 and int(stamp) <= marker['time'] <= after
+                parts = [key, marker['code'], marker['signal'], marker['time']]
+                digest = hashlib.sha256(json.dumps(parts, separators=(',', ':')).encode()).hexdigest()
+                assert marker['checksum'] == digest
+                assert any(f.stat().st_size == 0 for f in root.glob('.pending.*.full-*-' + digest + '-*'))
+                if child.returncode < 0:
+                    assert marker['signal'] == signal.Signals(-child.returncode).name and marker['code'] is None
+                else:
+                    assert marker['code'] == child.returncode and marker['signal'] is None
+                return child.returncode, stdout, stderr, (root / 'adopted').exists()
+
+
+supervise('touch forbidden', b'')
+supervise('touch forbidden', b'run\nx')
+assert supervise('test ! -e /proc/$$/fd/3 || exit 19; echo out; echo err >&2; exit 17') == (
+    17, b'out\n', b'err\n', False)
+assert supervise('kill -TERM $$')[0] == -signal.SIGTERM
+assert supervise('(sleep .2; touch adopted) >/dev/null 2>&1 & exit 0')[3]
+with open('/dev/full', 'wb') as full:
+    assert supervise('head -c 1048576 /dev/zero', sink=full)[0] == 0
+print('Supervisor gate, receipt, descriptors, signal, adopted child and full log sink OK', flush=True)

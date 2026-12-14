@@ -667,7 +667,11 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
                 Ok(new)=>{timers=new;pumping=true;valid=true;if control.is_none(){println!("{}",json!({"reloaded":true,"rules":timers.next.len()}))}},
                 Err(e)=>eprintln!("scheduler reload rejected: {e}"),
             },
-            _=children.join_next(),if !children.is_empty()=>{settle=true;},
+            _=children.join_next(),if !children.is_empty()=>{
+                // One receipt scan covers the entire completed wave.
+                while children.try_join_next().is_some() {}
+                settle=true;
+            },
             _=tokio::time::sleep(Duration::from_millis(delay))=>{}
         }
     }

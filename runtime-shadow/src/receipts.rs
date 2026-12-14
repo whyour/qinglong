@@ -86,6 +86,18 @@ impl<'a> Publication<'a> {
 
     pub(in crate::panel) fn publish(&self, dir: &Path) -> io::Result<()> {
         use std::io::Write;
+        // Collectors exclusively lock the database directory through
+        // commit and retirement. Finish one publication under a shared
+        // lock so a wave of independent exits cannot invalidate every scan.
+        // A stale external lock must not indefinitely delay durable proof.
+        let parent = fs::File::open(dir.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+        let start = std::time::Instant::now();
+        while let Err(fs::TryLockError::WouldBlock) = parent.try_lock_shared() {
+            if start.elapsed() >= std::time::Duration::from_millis(40) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         let mut builder = tempfile::Builder::new();
         builder.prefix(&self.prefix).rand_bytes(16);
         // A complete, checksummed empty name survives an interrupted or

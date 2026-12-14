@@ -58,13 +58,23 @@ for index in range(int(count)):
     else:
         raise RuntimeError('scheduler failed to settle after cold restart')
     assert slot == expected and command and queued
-    output = subprocess.check_output(['docker', 'logs', '--timestamps', '--since', started, cid],
-                                     stderr=subprocess.STDOUT, text=True)
-    bound = next(epoch(line.split()[0]) for line in output.splitlines() if line.endswith(' 127.0.0.1:5700'))
+    # A slow container stop can let the outgoing process finish this slot.
+    # Independently require the new listener; never reuse the previous log.
+    while time.monotonic() < deadline:
+        output = subprocess.check_output(['docker', 'logs', '--timestamps', '--since', started, cid],
+                                         stderr=subprocess.STDOUT, text=True)
+        bound = next((epoch(line.split()[0]) for line in output.splitlines()
+                      if line.endswith(' 127.0.0.1:5700')), None)
+        if bound is not None:
+            break
+        time.sleep(.05)
+    else:
+        raise TimeoutError('no new listening socket after restart')
+    entry = next((epoch(line.split()[0]) for line in output.splitlines() if '检测配置文件' in line), None)
     events = subprocess.check_output(['docker', 'exec', cid, 'cat', '/sys/fs/cgroup/memory.events'], text=True)
     assert all(key + ' 0' in events.splitlines() for key in ('oom', 'oom_kill'))
-    result = dict(request=before, container=epoch(started), returned=returned, listener=bound,
-                  scheduled=slot, queued=queued, command=command)
+    result = dict(request=before, container=epoch(started), returned=returned, entry=entry, listener=bound,
+                  scheduled=slot, queued=queued, command=command, outgoing=command < epoch(started))
     records.append(result)
     log.write_text(json.dumps(records) + '\n')
     print('Cold restart', index + 1, 'request to container, listener, slot to command (ms)',

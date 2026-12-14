@@ -80,4 +80,9 @@ if [[ ${QL_TEST_LEGACY_RECEIPT:-} == 1 ]];then
 else
   cp "$root/data/proof.json" "$PWD/bundle$mem.json"
 fi
+if [[ -n ${QL_TEST_SOAK_SECONDS:-} ]]; then
+  docker exec -i "$cid" python3 -u - < runtime-shadow/supervisor-contract.py
+  docker exec -i "$cid" python3 -u - "$QL_TEST_SOAK_SECONDS" < runtime-shadow/scheduler-soak.py
+  cp "$root/data/soak.json" "$PWD/soak.json"
+fi
 echo "Native platform package $mem OK"

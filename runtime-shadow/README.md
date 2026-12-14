@@ -14,7 +14,24 @@ cargo build --release --locked --manifest-path runtime-shadow/Cargo.toml
 - `JWT_SECRET` 必须与原面板一致。复用 `QL_DIR`、`QL_DATA_DIR`、`BACK_PORT`、`QlBaseUrl` 和原时区。独立模式默认监听所有 IPv4 地址，实验设置 `BIND_HOST=127.0.0.1` 并使用隔离网络。在容器外设置重启策略，Rust 退出后由容器管理器重启。
 - 新空卷用 `panel_schema.sql` 创建 develop 的表及迁移记录。旧卷只接受已迁移的结构及回滚日志模式。账户恢复副本与 Keyv 快照不一致、缺失或附带过期时间时中止，避免覆盖撤销记录。不支持从任意旧版本直接升级。
 - 沿用下文的系统计划接管与显式回退流程。回退先停止 Rust，删除环境中的 `QL_RUST_PANEL` 和 `QL_RUST_STARTUP`，保留原密钥、数据卷和二进制，使用本分支入口和编译后端设置 `QL_RUST_ROLLBACK=1`。确认交接完成后移除回退开关再正常重启。禁止手动删除所有权标记或并行启动第二个写入者。
-- Python 任务监护、异常退出的 Node 报告器及任务自身依赖仍存在。已验证的案例不覆盖完整 UI 浏览器操作、多副本、物理掉电、全部更新与任务副作用。未实现的管理写入明确拒绝，禁止将该模式作为生产默认入口。
+- Linux 独立面板通过自身的 `--supervise` 子进程监护任务。非独立模式的 Python 监护、异常退出的 Node 报告器和用户任务自身依赖仍存在。已验证的案例不覆盖完整 UI 浏览器操作、多副本、物理掉电、全部更新与任务副作用。未实现的管理写入明确拒绝，禁止将该模式作为生产默认入口。
+
+### 升级启动延迟和并发稳定性
+
+Linux 独立面板在提交运行租约和进程身份后才写入授权管道。监护进程收到完整授权才启动 Bash，继续收养后代、转发日志并发布兼容的摘要文件名与 JSON 回执。冷启动在执行候选程序前重新校验磁盘文件，执行后核对活动文件与当前进程的设备号、inode 和摘要。健康接口复用本进程的可执行文件摘要。独立面板的常规数据库读操作仍共享 4 个执行名额，忙时最多允许 32 个读操作等待 1 秒，超限返回 503。等待不占用连接或阻塞线程。
+
+日志目录已知的简单定时命令在绑定租约时也绑定日志文件名，仍由原包装脚本写入日志。动态命令、旧版空目录记录、特殊日志路径和 ql 命令沿用原来的回调。回执发布尝试取得数据库目录共享锁，最多等待 40 毫秒。收集器仍在事务提交前检查回执集合。多项任务同时完成时，调度器会先取出已经结束的监督进程，再统一结算。
+
+在下文的独立平台包夹具中，给每组新建目录并使用同一目标包。示例对照和长测使用 1 核、256 MiB、禁用 swap、禁用容器外网。负载进程在冷重启时退出，原来的 6 秒重载任务继续执行。
+
+```sh
+QL_TEST_NATIVE_ONLY=absent QL_TEST_LOAD_MIB=72 QL_TEST_RESTARTS=6 \
+  QL_TEST_SOAK_SECONDS=1800 python3 runtime-shadow/measure-upgrade.py 256 start target
+```
+
+- 省略 `QL_TEST_SOAK_SECONDS` 可单独跑升级对照。每个时间戳按 Unix 毫秒记录。`bundle256.json` 的 `slots` 依次为计划、入队、取得执行资格、启动 Bash、完成时间和来源。`scriptMs` 单独记录计划到脚本首行的延迟。按 `stageAt` 和 `applyAt` 分离正常升级与破坏性输入测试。返程使用目标包的安装器。
+- `QL_TEST_RESTARTS` 在最后一次普通重启前追加 1 到 100 次容器重启，目标为到点前 200 毫秒发出请求。`restarts.json` 记录 Docker、监听和实际调度时间。监听时间来自容器日志，不代表全部服务已经就绪。测试不会清空宿主页缓存。
+- 长测时长按秒设置，为 6 的倍数且在 60 到 14400 之间。在回切后运行监督进程协议测试，再持续发起 16 路并发请求。每 6 秒同时触发 24 个带 SHA-256 校验的任务和 1 个重载任务，并发上限 8。按完整时间窗口核对首末批次、每个计划时间、实际启动和退出记录、日志文件及对应的实例、SQLite 完整性、内存事件与进程身份。HTTP 请求失败不重试。`soak.json` 包括同一 cgroup 中的测试客户端和任务资源，PID 1 的 RSS 单独记录。独立测试卷用完后清理。
 
 ### 独立入口回归与验收
 
@@ -354,7 +371,7 @@ export QL_SHADOW_BIN=runtime-shadow/target/release/qinglong-runtime-shadow
 "$QL_SHADOW_BIN" --native-scheduler "$QL_DATA_DIR/db/database.sqlite" 101,102
 ```
 
-要求 Linux、同一 PID 命名空间、相同的本地时区、已迁移的 SQLite 数据库、可用的 `task` 和 `ql`，以及 `QL_DIR` 中的 `shell/cron-command.py` 和 `back/shared/managedExit.cjs`。普通触发由 Rust 直接启动 Python 监护进程。监护进程遇到父进程退出或发布故障时仍用 develop 的 Node 报告器。用户任务本身也可能需要 Node。
+要求 Linux、同一 PID 命名空间、相同的本地时区、已迁移的 SQLite 数据库、可用的 `task` 和 `ql`，以及 `QL_DIR` 中的 `shell/cron-command.py` 和 `back/shared/managedExit.cjs`。Linux 独立模式用当前 Rust 可执行文件作为监护进程，其他模式沿用 Python 监护。监护进程遇到父进程退出或发布故障时仍用 develop 的 Node 报告器。用户任务本身也可能需要 Node。
 
 - 规则按本地时间编译，最小堆按下个时间点唤醒。保留主规则、附加规则和原有槽位 ID。重启时分别处理已接收的等待任务和补跑窗口内最近一次错过的触发。同一计划时间的重复请求由 SQLite 主键去重。
 - 复用 `CronConcurrencyWaiters` 和 `CronConcurrencyLeases`，按历史耗时和等待时间排序，等待满 30 秒后优先。手动、系统和其他调度进程共享额度。识别旧版本未建租约的存活进程及停止请求中的子进程。排队期间重新读取并发限制，满载时由进程统一轮询。空队列不轮询 SQLite。
@@ -380,7 +397,7 @@ QL_RUST_SCHEDULER=native QL_RUST_CRON_IDS=101,102 \
 
 - 逗号分隔的 ID 限制了定时器和手动控制的范围。只有明确设置 `QL_RUST_CRON_IDS=all` 才会自动纳入全库新任务。每 250 毫秒读取 SQLite 的 data_version。检测到外部提交后核对规则和命令，保留未变更的触发游标。计划无效时拒绝新快照，健康检查返回 503，原有任务在出队前仍须匹配数据库。修正后自动恢复。健康响应沿用 `services.grpc` 字段表示调度器就绪，此模式通过进程内请求验证调度循环，无需 Node gRPC 服务。
 - 面板与 Open API 分别使用 `/api/crons` 和 `/open/crons`。支持 `PUT /run`、`PUT /stop` 及 `POST /:id/instances/:instanceId/stop`。写入前复核会话或应用的 `crons` 权限。对未接管的 ID 和包含其他执行器在途任务的批量停止返回 409。手动执行允许定时器已禁用的任务，保存提交快照，复核命令、禁用状态、修订和排队令牌，使用同一全局队列。
-- 停止请求先落库，按实例和进程出生身份验证 Python 监护进程，再使用 Linux pidfd 终止其子进程。依靠监护进程收养孤儿进程并等待退出，保留输出与退出回执。批量重试使用相同的 Idempotency-Key。8 秒内未能确认退出时返回 503，已提交的停止请求继续处理。跨 PID 命名空间、监护进程自身被强杀后的孤儿树、旧版无身份进程不在本轮保证范围内。
+- 停止请求先落库，按实例、进程出生身份和回执路径验证 Rust 或 Python 监护进程，再使用 Linux pidfd 终止其子进程。依靠监护进程收养孤儿进程并等待退出，保留输出与退出回执。批量重试使用相同的 Idempotency-Key。8 秒内未能确认退出时返回 503，已提交的停止请求继续处理。跨 PID 命名空间、监护进程自身被强杀后的孤儿树、旧版无身份进程不在本轮保证范围内。
 - 在 dev 的独立 PID 命名空间中用下节的基线和二进制运行 `node -r ts-node/register/transpile-only runtime-shadow/control-contract.test.cjs`。测试使用真实监护进程和临时任务，比较 develop 提交结果，核对 HTTP、日志、进程及账本。实验接口单独验收，尚未计入默认面板的全量路由成功数。
 
 ### 周期任务管理与调度交接
