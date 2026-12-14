@@ -71,13 +71,16 @@ fn check_runtime(
 ) -> Result<()> {
     let host = &runtime["target"];
     let target = &manifest.target;
-    let node = env::split_paths(&env::var_os("PATH").unwrap_or_default())
-        .map(|dir| dir.join("node"))
-        .find(|p| p.is_file())
-        .ok_or("missing Node runtime")?;
-    if node.canonicalize()? != exec_path
-        || digest(&node)? != runtime["sha256"]
-        || !at_least(node_version, &manifest.node_minimum)
+    if runtime["rust"] != 1 {
+        let node = env::split_paths(&env::var_os("PATH").unwrap_or_default())
+            .map(|dir| dir.join("node"))
+            .find(|p| p.is_file())
+            .ok_or("missing Node runtime")?;
+        if node.canonicalize()? != exec_path || digest(&node)? != runtime["sha256"] {
+            return Err("platform or runtime changed since prestart".into());
+        }
+    }
+    if !at_least(node_version, &manifest.node_minimum)
         || !runtime["napi"]
             .as_u64()
             .is_some_and(|n| n >= manifest.node_api as u64)
@@ -95,7 +98,7 @@ fn check_runtime(
     Ok(())
 }
 
-pub(super) fn inventory(stage: &Stage, root: &Path) -> Result<Option<Inventory>> {
+pub(super) fn inventory(stage: &Stage) -> Result<Option<Inventory>> {
     let manifest_path = stage.dir.join("bundle.json");
     let receipt_path = stage.dir.join("prestart.json");
     if stage.ready["bundle"] != true {
@@ -113,7 +116,7 @@ pub(super) fn inventory(stage: &Stage, root: &Path) -> Result<Option<Inventory>>
         || manifest.node_api < 6
         || manifest.source_commit != stage.meta["sourceCommit"]
         || manifest.lockfile_sha256 != stage.build["lockfileSha256"]
-        || receipt.format != 1
+        || !matches!(receipt.format, 1 | 2)
         || receipt.completed_at == 0
         || receipt.completed_at > 9_007_199_254_740_991
         || receipt.source_commit != manifest.source_commit
@@ -123,19 +126,34 @@ pub(super) fn inventory(stage: &Stage, root: &Path) -> Result<Option<Inventory>>
     }
     match (&receipt.native_runtime, &stage.ready["nativePrestart"]) {
         (Some(runtime), Value::String(hash)) if receipt_hash == *hash => {
+            if receipt.format == 2 {
+                if receipt.dependency_files.is_some()
+                    || download::native::runtime(stage)?.as_ref() != Some(runtime)
+                    || runtime["node"] != receipt.node
+                    || runtime["execPath"] != json!(receipt.exec_path)
+                {
+                    return Err("native prestart receipt no longer matches host".into());
+                }
+            } else if runtime.get("rust").is_some() {
+                return Err("invalid prestart receipt profile".into());
+            }
             check_runtime(&receipt.node, &receipt.exec_path, runtime, &manifest)?;
         }
-        (None, Value::Null) => {
-            // Already staged by an older downloader. Only the installed verifier
-            // can attest that runtime, never load a verifier from the candidate.
-            let verifier = root.join("cli/src/internal/maintenance/platformBundle.cjs");
-            let status=std::process::Command::new("timeout")
-                .args(["300","node","-e",r#"
-                const [installed,source,assets]=process.argv.slice(1);
-                require(installed).verifyStagedBundle({source,static:assets}).catch(()=>process.exitCode=1);
-                "#]).arg(verifier).arg(&stage.source).arg(&stage.assets).status()?;
-            if !status.success() {
-                return Err("legacy prestart validation failed".into());
+        (None, Value::Null) if receipt.format == 1 => {
+            // Old CLI receipts do not attest a binary digest. Read the real
+            // ABI again and verify every file before loading staged modules.
+            let runtime = download::runtime()?;
+            if runtime["node"] != receipt.node || runtime["execPath"] != json!(receipt.exec_path) {
+                return Err("stale legacy prestart receipt".into());
+            }
+            let (files, checked) =
+                verify_download(stage, &runtime, receipt.dependency_files.as_ref())?;
+            if checked != manifest_hash {
+                return Err("legacy manifest changed".into());
+            }
+            check_payload(stage, &stage.source, &stage.assets, Some(files))?;
+            if !download::probe(stage, "dependencies")? {
+                return Err("legacy dependency probe failed".into());
             }
         }
         _ => return Err("native prestart receipt changed".into()),

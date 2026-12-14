@@ -7,11 +7,10 @@ const { runtimeTarget, smokeDependencies } = require(path.join(
   installed,
   'platformBundle.cjs',
 ));
-const {
-  prestartBackend,
-  repairDependencies,
-  dependencyFailure,
-} = require(path.join(installed, 'upgradePrestart.cjs'));
+const { prestartBackend, dependencyFailure } = require(path.join(
+  installed,
+  'upgradePrestart.cjs',
+));
 const [action, source, assets] = process.argv.slice(1);
 
 async function probe() {
@@ -28,10 +27,6 @@ async function probe() {
     return;
   }
   const signal = AbortSignal.timeout(600000);
-  if (action === 'repair') {
-    await repairDependencies(source, { target, signal, env: process.env });
-    return;
-  }
   try {
     if (action === 'dependencies') await smokeDependencies(source, signal);
     else if (action === 'prestarting')

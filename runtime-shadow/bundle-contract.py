@@ -18,6 +18,9 @@ from urllib.request import Request, urlopen
 
 phase, mem = sys.argv[1:]
 legacy = os.environ.get('QL_TEST_LEGACY_RECEIPT') == '1'
+native_only = os.environ.get('QL_TEST_NATIVE_ONLY') in ('blocked', 'absent')
+absent = os.environ.get('QL_TEST_NATIVE_ONLY') == 'absent'
+assert not (legacy and native_only)
 root = Path('/ql')
 data = root / 'data'
 packages = Path('/packages')
@@ -139,6 +142,7 @@ def check_timer_slots(minimum):
     with sqlite3.connect('file:/ql/data/db/database.sqlite?mode=ro', uri=True) as db:
         rows = db.execute('SELECT id,scheduled_at,state,counted,exit_code FROM CronTriggers '
                           'WHERE scheduled_at IS NOT NULL ORDER BY scheduled_at').fetchall()
+        assert not [r for r in rows if r[2] == 'skipped'], 'skipped scheduled run'
         if len(rows) < minimum or not all(r[2] == 'finished' for r in rows):
             return None
         assert all(r[3:] == (1, 0) for r in rows)
@@ -185,7 +189,10 @@ if phase == 'apply':
         workers.append(failed['pid'])
         assert verify_active_bundle(records[0]) == instance
         print('Rejected damaged download and reaped worker', attempt + 1)
-    node.chmod(mode)
+    if absent:
+        node.rename(node.with_name('disabled-js-engine'))
+    elif not native_only:
+        node.chmod(mode)
     transitions = []
     for candidate, route in [(records[1], 'system/reload'), (records[0], 'update/system')]:
         select_bundle(candidate)
@@ -214,16 +221,21 @@ if phase == 'apply':
         assert selected['nativePrestart'] == hashlib.sha256(receipt.read_bytes()).hexdigest()
         print('Downloaded and prestarted', ready['sourceCommit'][:9])
         body = {'type': 'system'} if route == 'system/reload' else {}
-        node = Path(prestart['execPath'])
-        assert node == Path(shutil.which('node')).resolve()
-        mode = node.stat().st_mode & 0o777
+        if native_only:
+            assert prestart['format'] == 2 and prestart['nativeRuntime']['rust'] == 1
+            assert prestart['nativeRuntime']['backendSha256'] == candidate['native']
+            assert not shutil.which('node') and not os.access(node, os.X_OK)
+            assert prestart['execPath'] == ('' if absent else str(node))
+        else:
+            assert node == Path(prestart['execPath']) == Path(shutil.which('node')).resolve()
         if legacy:
             # Exactly the pre-existing on-disk receipt shape.
+            prestart['format'] = 1
             del prestart['nativeRuntime']
             del selected['nativePrestart']
             receipt.write_text(json.dumps(prestart))
             marker.write_text(json.dumps(selected))
-        else:
+        elif not native_only:
             # Only in the disposable container layer, after the worker exited.
             # Require that neither PATH nor an absolute exec can start Node.
             node.chmod(mode & ~0o111)
@@ -267,7 +279,7 @@ if phase == 'apply':
             result = bundle_wait(functools.partial(bundle_status, job, 'completed'))
             elapsed = round((time.monotonic() - start) * 1000)
         finally:
-            if not legacy:
+            if not legacy and not native_only:
                 node.chmod(mode)
         assert result['backendSha256'] == candidate['native']
         instance = verify_active_bundle(candidate, instance)
@@ -282,7 +294,13 @@ elif phase == 'reopen':
     count = bundle_wait(lambda: check_timer_slots(transitions[-1]['slots'] + 1), 40)
     for exe in Path('/proc').glob('[0-9]*/exe'):
         assert exe.resolve().name not in ('node', 'pm2')
-    report = dict(mem=int(mem), transitions=transitions, settled=count, cold=True, damagedRejected=True,
+    if native_only:
+        assert not shutil.which('node')
+    with sqlite3.connect('file:/ql/data/db/database.sqlite?mode=ro', uri=True) as db:
+        latency = db.execute('SELECT started_at-scheduled_at, finished_at-started_at FROM CronTriggers '
+                             'WHERE scheduled_at IS NOT NULL AND state=\'finished\' ORDER BY scheduled_at').fetchall()
+        assert len(latency) >= count and all(x is not None and y is not None for x, y in latency)
+    report = dict(mem=int(mem), timingMs=latency[:count], nativeOnly=native_only, nodeRemoved=absent, transitions=transitions, settled=count, cold=True, damagedRejected=True,
                   workersReaped=len(workers), duplicateReused=True, restartBlocked=True,
                   nodeExecutionDisabled=not legacy, legacyReceipt=legacy, rejectedStagedChanges=0 if legacy else 6,
                   nativeWorkersVerified=2, damagedWithoutNode=2)

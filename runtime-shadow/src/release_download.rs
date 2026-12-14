@@ -3,8 +3,15 @@
 use super::*;
 use std::process::{Command as Process, Stdio};
 
+#[path = "release_source.rs"]
+mod legacy;
+#[path = "release_native.rs"]
+pub(super) mod native;
+#[path = "release_repair.rs"]
+mod repair;
 #[path = "release_transfer.rs"]
 mod transfer;
+pub(crate) use native::self_test;
 
 struct Job {
     root: PathBuf,
@@ -62,7 +69,7 @@ fn probe_command(action: &str) -> Process {
     cmd
 }
 
-fn runtime() -> Result<Value> {
+pub(super) fn runtime() -> Result<Value> {
     let out = probe_command("runtime").output()?;
     if !out.status.success() {
         return Err("cannot inspect installed Node ABI".into());
@@ -87,7 +94,7 @@ fn runtime() -> Result<Value> {
     Ok(runtime)
 }
 
-fn probe(stage: &Stage, action: &str) -> Result<bool> {
+pub(super) fn probe(stage: &Stage, action: &str) -> Result<bool> {
     let status = probe_command(action)
         .arg(&stage.source)
         .arg(&stage.assets)
@@ -185,14 +192,27 @@ fn stage(job: &mut Job, dir: &Path, branch: &str, name: &str) -> Result<Value> {
     // This directory is private until the final atomic pointer publication.
     write(&dir.join("ready.json"), &ready)?;
     let selected = Stage::open(&job.root, branch, name)?;
-    let runtime = runtime()?;
+    let fast = native::runtime(&selected)?;
+    let is_native = fast.is_some();
+    let runtime = match fast {
+        Some(verified) => verified,
+        None => runtime()?,
+    };
     let hash = verify(&selected, &runtime, None)?;
     let mut repair = None;
     loop {
         job.phase("dependencies")?;
+        if is_native {
+            job.phase("prestarting")?;
+            native::prestart(&selected)?;
+            break;
+        }
         if probe(&selected, "dependencies")? {
             job.phase("prestarting")?;
             if probe(&selected, "prestarting")? {
+                if selected.build.get("rustUpgrade").is_some() {
+                    native::prestart(&selected)?;
+                }
                 break;
             }
         }
@@ -205,9 +225,7 @@ fn stage(job: &mut Job, dir: &Path, branch: &str, name: &str) -> Result<Value> {
             return Err("Offline dependency check failed; no network access attempted. Use --repair-deps to allow one repair.".into());
         }
         job.phase("repairing")?;
-        if !probe(&selected, "repair")? {
-            return Err("dependency repair failed".into());
-        }
+        repair::install(&source, &runtime)?;
         let files = Inventory::new()?;
         lock::directory(&source.join("node_modules"))?;
         dependencies(
@@ -228,14 +246,18 @@ fn stage(job: &mut Job, dir: &Path, branch: &str, name: &str) -> Result<Value> {
         .create_new(true)
         .open(&receipt)?;
     let stamp = Stamp {
-        format: 1,
+        format: if is_native { 2 } else { 1 },
         source_commit: &build["sourceCommit"],
         manifest_sha256: hash,
         node: &runtime["node"],
         exec_path: &runtime["execPath"],
         completed_at: now()?,
-        native_runtime: json!({"target":runtime["target"],
-            "napi":runtime["napi"],"sha256":runtime["sha256"]}),
+        native_runtime: if is_native {
+            runtime.clone()
+        } else {
+            json!({"target":runtime["target"],
+            "napi":runtime["napi"],"sha256":runtime["sha256"]})
+        },
         dependency_files: repair,
     };
     {
@@ -266,7 +288,15 @@ fn execute(job: &mut Job, tmp: &Path) -> Result<()> {
         .and_then(|s| s.to_str())
         .ok_or("invalid staging path")?
         .to_owned();
-    let terminal = stage(job, dir.path(), branch, &name)?;
+    let local = env::var_os("QL_UPGRADE_FILE").is_some_and(|v| !v.is_empty());
+    let terminal = if local
+        || read_json::<Value>(&job.root.join("package.json"), 4 << 20)?["qinglongUpgradeFormat"]
+            == 2
+    {
+        stage(job, dir.path(), branch, &name)?
+    } else {
+        legacy::stage_source(job, dir.path(), branch, &name)?
+    };
     let state: Value = read_json(&job.root.join(JOB), 65536)?;
     if state["id"] != job.state["id"] || state["status"] != "running" {
         return Err("download lost ownership".into());

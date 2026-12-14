@@ -32,8 +32,8 @@ fn protocol(url: &str) -> Result<&'static str> {
     Err("Upgrade URLs require HTTPS".into())
 }
 
-fn fetch(url: &str, file: &Path, limit: u64, job: Option<&mut Job>) -> Result<String> {
-    let index = job.is_none();
+pub(super) fn fetch(url: &str, file: &Path, limit: u64, job: Option<&mut Job>) -> Result<String> {
+    let index = limit <= INDEX && job.is_none();
     let timeout = if index {
         30
     } else {

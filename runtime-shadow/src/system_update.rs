@@ -187,22 +187,8 @@ async fn download_worker(admin: Admin) -> Option<Value> {
     if !log.metadata().ok()?.is_file() {
         return None;
     }
-    // Preserve the one-time legacy source upgrade for pre-format-2 trees.
-    let format_two = std::env::var_os("QL_UPGRADE_FILE").is_some()
-        || fs::read(admin.root.join("package.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .is_some_and(|p| p["qinglongUpgradeFormat"] == 2);
-    let mut worker = if format_two {
-        let mut cmd = Command::new("/proc/self/exe");
-        cmd.arg("--stage-upgrade");
-        cmd
-    } else {
-        let mut cmd = Command::new("node");
-        cmd.args(["-e", include_str!("download.cjs")]);
-        cmd
-    };
-    let mut child = worker
+    let mut child = Command::new("/proc/self/exe")
+        .arg("--stage-upgrade")
         .env("QL_DIR", &admin.root)
         .env("dir_tmp", &tmp)
         .env("dir_data", &admin.data)

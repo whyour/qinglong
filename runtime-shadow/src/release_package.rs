@@ -344,7 +344,7 @@ fn install(stage: Stage, root: &Path, data: &Path, dest: &Path) -> Result<()> {
         &stage,
         dest,
         &dest.join("static"),
-        bundle::inventory(&stage, root)?,
+        bundle::inventory(&stage)?,
     )?;
     let modules = dest.join("node_modules");
     if stage.ready["dependenciesChanged"] == false {

@@ -166,6 +166,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
 async fn run_panel() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if let [mode] = args.as_slice()
+        && mode == "--upgrade-probe"
+    {
+        return panel::operations::system::release::download::self_test()
+            .map_err(|e| e.to_string().into());
+    }
+    if let [mode] = args.as_slice()
         && mode == "--stage-upgrade"
     {
         return panel::operations::system::release::download::run()
