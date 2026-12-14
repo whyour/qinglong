@@ -22,8 +22,8 @@ body {
   --ql-nav-hover-text: #1e293b;
   --ql-nav-hover-bg: #e9edf2;
   --ql-nav-pressed-bg: #d9e2ec;
-  --ql-nav-selected-bg: #e1edff;
-  --ql-nav-selected-text: #174ea6;
+  --ql-nav-selected-bg: #e6f4ff;
+  --ql-nav-selected-text: #0958d9;
 
   margin: 0;
   width: 100%;
@@ -411,6 +411,10 @@ select:-webkit-autofill:focus {
   align-items: center;
   min-height: 40px;
 
+  .ant-page-header-heading-title {
+    color: var(--ant-color-text-heading);
+  }
+
   body[data-mode='desktop'] & {
     min-height: 56px;
   }
@@ -441,6 +445,10 @@ select:-webkit-autofill:focus {
 }
 
 .ant-pro-sider .ant-menu .ant-menu-item {
+  .ant-menu-title-content > a {
+    min-width: 0;
+  }
+
   .ant-menu-title-content a,
   .ant-menu-title-content a:hover,
   .ant-menu-title-content a:active {
@@ -448,7 +456,7 @@ select:-webkit-autofill:focus {
   }
 
   &.ant-menu-item-selected {
-    font-weight: 600;
+    font-weight: 500;
   }
 
   &:focus-visible,
@@ -470,13 +478,23 @@ select:-webkit-autofill:focus {
 
   .side-menu-collapse-button {
     flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
 
     &:only-child {
       margin-inline: auto;
     }
 
-    &:hover {
-      color: #1890ff;
+    &:hover,
+    &:focus-visible {
+      color: var(--ant-color-primary-text);
     }
   }
 

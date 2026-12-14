@@ -53,6 +53,29 @@ interface TSystemInfo {
   changeLogLink: string;
 }
 
+function MenuLabel({ children }: { children: React.ReactElement }) {
+  const [title, setTitle] = useState('');
+  const measure = (event: React.SyntheticEvent<HTMLElement>) => {
+    const label = event.currentTarget.querySelector<HTMLElement>(
+      '.ant-pro-base-menu-inline-item-text',
+    );
+    setTitle(
+      label && label.scrollWidth > label.clientWidth
+        ? label.textContent || ''
+        : '',
+    );
+  };
+
+  return (
+    <Tooltip title={title} placement="right" trigger={['hover', 'focus']}>
+      {React.cloneElement(children, {
+        onMouseEnter: measure,
+        onFocus: measure,
+      })}
+    </Tooltip>
+  );
+}
+
 function PanelTheme({ children }: React.PropsWithChildren) {
   const { theme } = useTheme();
   return (
@@ -364,14 +387,15 @@ function PanelLayout() {
         />
       )}
       menuItemRender={(menuItemProps: any, defaultDom: any) => {
-        if (
+        const item =
           menuItemProps.isUrl ||
           !menuItemProps.path ||
-          location.pathname === menuItemProps.path
-        ) {
-          return defaultDom;
-        }
-        return <Link to={menuItemProps.path}>{defaultDom}</Link>;
+          location.pathname === menuItemProps.path ? (
+            defaultDom
+          ) : (
+            <Link to={menuItemProps.path}>{defaultDom}</Link>
+          );
+        return collapsed ? item : <MenuLabel>{item}</MenuLabel>;
       }}
       pageTitleRender={(props, pageName, info) => {
         const title =
@@ -409,41 +433,53 @@ function PanelLayout() {
             ]
           : undefined
       }
-      collapsedButtonRender={(collapsed) => (
-        <span
-          className="side-menu-container"
-          onClick={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-          }}
-        >
-          {!collapsed && !ctx.isPhone && (
-            <Dropdown menu={menu} placement="topLeft" trigger={['hover']}>
-              <span className="side-menu-user-wrapper">
-                <Avatar
-                  shape="square"
-                  size="small"
-                  icon={<UserOutlined />}
-                  src={
-                    user.avatar
-                      ? `${config.apiPrefix}static/${user.avatar}`
-                      : ''
-                  }
-                />
-                <span className="side-menu-username" title={user.username}>
-                  {user.username}
-                </span>
-              </span>
-            </Dropdown>
-          )}
+      collapsedButtonRender={(collapsed) => {
+        const label = collapsed ? intl.get('展开侧栏') : intl.get('收起侧栏');
+        return (
           <span
-            className="side-menu-collapse-button"
-            onClick={() => setCollapsed(!collapsed)}
+            className="side-menu-container"
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
           >
-            {collapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
+            {!collapsed && !ctx.isPhone && (
+              <Dropdown menu={menu} placement="topLeft" trigger={['hover']}>
+                <span className="side-menu-user-wrapper">
+                  <Avatar
+                    shape="square"
+                    size="small"
+                    icon={<UserOutlined />}
+                    src={
+                      user.avatar
+                        ? `${config.apiPrefix}static/${user.avatar}`
+                        : ''
+                    }
+                  />
+                  <span className="side-menu-username" title={user.username}>
+                    {user.username}
+                  </span>
+                </span>
+              </Dropdown>
+            )}
+            <Tooltip
+              title={label}
+              placement="right"
+              trigger={['hover', 'focus']}
+            >
+              <button
+                type="button"
+                className="side-menu-collapse-button"
+                aria-label={label}
+                aria-expanded={!collapsed}
+                onClick={() => setCollapsed(!collapsed)}
+              >
+                {collapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
+              </button>
+            </Tooltip>
           </span>
-        </span>
-      )}
+        );
+      }}
       {...defaultProps}
       navTheme={theme === 'vs-dark' ? 'realDark' : 'light'}
     >
