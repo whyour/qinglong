@@ -215,7 +215,9 @@ def record_waves():
                     maxStartMs=max((r[5] - r[2] for r in started), default=None),
                     maxLightWaitMs=max(light, default=None),
                     lateStarts=sum(r[5] - r[2] >= 6000 for r in started),
-                    lateFinishes=sum(r[6] is not None and r[6] - r[2] >= 6000 for r in wave))
+                    # Skips also have a settlement timestamp, but never ran.
+                    lateFinishes=sum(r[7] == 'finished' and r[6] is not None and r[6] - r[2] >= 6000
+                                     for r in started))
         if heavy and heavy[4] is not None and heavy[5] is not None:
             item.update(heavyRank=1 + sum(r[4] < heavy[4] for r in started),
                         heavyWaitMs=heavy[4] - heavy[3], heavyStartMs=heavy[5] - heavy[2])
