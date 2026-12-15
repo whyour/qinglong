@@ -227,6 +227,30 @@ async fn detail(State(db): State<Database>, Query(query): Query<DetailQuery>) ->
     .await
 }
 
+// Apply only to the standalone HTTP process. Exporting MALLOC_* would
+// also change the allocator policy of user commands and upgrade helpers.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn tune_small_panel(cores: usize) {
+    if cores > 2
+        || env::vars_os().any(|(key, _)| {
+            key == "GLIBC_TUNABLES"
+                || key == "LD_PRELOAD"
+                || key.as_encoded_bytes().starts_with(b"MALLOC_")
+        })
+    {
+        return;
+    }
+    // SAFETY: called once before the runtime or any worker starts. These
+    // glibc options take integer values only. A rejected hint is non-fatal.
+    unsafe {
+        // Keep subsequent scrypt workspaces mmap-backed after the first
+        // 16 MiB free would otherwise raise the dynamic mmap threshold.
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+        // Bound retained per-arena heaps independently of worker lifetime.
+        libc::mallopt(libc::M_ARENA_MAX, (2 * cores) as libc::c_int);
+    }
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     #[cfg(target_os = "linux")]
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--supervise")) {
@@ -239,6 +263,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         // Four database readers can be waiting on SQLite. Leave capacity
         // for filesystem work and other handlers even on one-CPU hosts.
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        tune_small_panel(cores);
         builder.max_blocking_threads(cores.saturating_mul(4).clamp(8, 32));
     }
     let runtime = builder.enable_all().build()?;

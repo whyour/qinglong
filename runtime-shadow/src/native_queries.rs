@@ -360,21 +360,21 @@ mod tests {
             assert_eq!(empty["data"]["data"], json!([]));
             assert_eq!(empty["data"]["total"], rows.len());
         }
-        let first = |db: &mut Connection| Query::build(&BTreeMap::new()).unwrap().read(db, 1, 20);
-        let status = |body: Value| {
-            body["data"]["data"]
+        let status = |db: &mut Connection, page| -> rusqlite::Result<Option<Value>> {
+            let result = Query::build(&BTreeMap::new()).unwrap().read(db, page, 20)?;
+            Ok(result["data"]["data"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .find(|row| row["id"] == 1)
-                .unwrap()["status"]
-                .clone()
+                .map(|row| row["status"].clone()))
         };
-        assert_eq!(status(first(&mut db)?), 0);
+        assert_eq!(status(&mut db, 1)?, Some(json!(0)));
         db.execute("DELETE FROM CronTriggers WHERE id='a'", [])?;
-        assert_eq!(status(first(&mut db)?), 3);
+        assert_eq!(status(&mut db, 1)?, None);
+        assert_eq!(status(&mut db, 7)?, Some(json!(3)));
         db.execute("DELETE FROM CronTriggers", [])?;
-        assert_eq!(status(first(&mut db)?), 1);
+        assert_eq!(status(&mut db, 1)?, Some(json!(1)));
         Ok(())
     }
 }
