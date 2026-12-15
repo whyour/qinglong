@@ -139,11 +139,11 @@ const ClientIp = () => {
 
   return (
     <div style={{ maxWidth: 960, padding: '12px 0 32px' }}>
-      <Space direction="vertical" size="large" style={{ width: '100%' }}>
+      <Space orientation="vertical" size="large" style={{ width: '100%' }}>
         <Alert
           type="info"
           showIcon
-          message={intl.get('可信代理配置说明')}
+          title={intl.get('可信代理配置说明')}
           description={
             <div>
               <Paragraph>
@@ -164,7 +164,7 @@ const ClientIp = () => {
           <Alert
             type="warning"
             showIcon
-            message={intl.get('当前由环境变量 QL_TRUST_PROXY 管理')}
+            title={intl.get('当前由环境变量 QL_TRUST_PROXY 管理')}
             description={intl.get(
               '请修改容器环境变量并重启，系统设置不能覆盖环境变量。',
             )}
@@ -195,7 +195,7 @@ const ClientIp = () => {
                 max={20}
                 value={hops}
                 onChange={(value) => setHops(value || 2)}
-                addonAfter={intl.get('层')}
+                suffix={intl.get('层')}
                 disabled={!configInfo?.editable}
               />
             )}

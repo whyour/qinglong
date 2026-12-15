@@ -797,7 +797,7 @@ const Dashboard = () => {
               title={intl.get('已启用')}
               value={overview?.enabled || 0}
               formatter={formatCount}
-              valueStyle={{ color: '#1677ff' }}
+              styles={{ content: { color: '#1677ff' } }}
               prefix={<CheckCircleOutlined />}
             />
           </Card>
@@ -808,7 +808,7 @@ const Dashboard = () => {
               title={intl.get('今日执行')}
               value={overview?.todayRuns || 0}
               formatter={formatCount}
-              valueStyle={{ color: '#1677ff' }}
+              styles={{ content: { color: '#1677ff' } }}
               prefix={<ThunderboltOutlined />}
             />
             {!!overview?.todayStopped && (
@@ -823,7 +823,7 @@ const Dashboard = () => {
             <Statistic
               title={intl.get('成功率')}
               value={`${overview?.successRate || '0'}%`}
-              valueStyle={{ color: '#52c41a' }}
+              styles={{ content: { color: '#52c41a' } }}
             />
           </Card>
         </Col>
@@ -846,7 +846,7 @@ const Dashboard = () => {
               title={intl.get('今日成功')}
               value={overview?.todaySuccess || 0}
               formatter={formatCount}
-              valueStyle={{ color: '#52c41a' }}
+              styles={{ content: { color: '#52c41a' } }}
               prefix={<CheckCircleOutlined />}
             />
           </Card>
@@ -870,7 +870,7 @@ const Dashboard = () => {
               title={intl.get('今日失败')}
               value={overview?.todayFail || 0}
               formatter={formatCount}
-              valueStyle={{ color: '#ff4d4f' }}
+              styles={{ content: { color: '#ff4d4f' } }}
               prefix={<CloseCircleOutlined />}
             />
           </Card>
@@ -1253,7 +1253,7 @@ const Dashboard = () => {
                   <Statistic
                     title={intl.get('堆内存')}
                     value={`${system.heapUsed} MB`}
-                    valueStyle={{ fontSize: 16 }}
+                    styles={{ content: { fontSize: 16 } }}
                   />
                   <div style={{ marginTop: 8, color: '#888', fontSize: 12 }}>
                     {intl.get('负载 1m')}: {system.loadAvg?.[0] ?? '-'} | CPU:{' '}

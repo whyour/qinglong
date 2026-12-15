@@ -11,6 +11,7 @@ import {
   Modal,
   Select,
   Checkbox,
+  Space,
   Statistic,
 } from 'antd';
 import config from '@/utils/config';
@@ -338,10 +339,9 @@ const Other = ({
         </Form.Item>
         <Form.Item
           label={intl.get('面板标题')}
-          name="panelTitle"
           tooltip={intl.get('自定义面板的站点标题，留空使用默认值“青龙”')}
         >
-          <Input.Group compact>
+          <Space.Compact>
             <Input
               style={{ width: 180 }}
               maxLength={100}
@@ -363,17 +363,15 @@ const Other = ({
             >
               {intl.get('确认')}
             </Button>
-          </Input.Group>
+          </Space.Compact>
         </Form.Item>
         <Form.Item
           label={intl.get('日志删除频率')}
-          name="frequency"
           tooltip={intl.get('每x天自动删除x天以前的日志')}
         >
-          <Input.Group compact>
+          <Space.Compact>
+            <Space.Addon>{intl.get('每')}</Space.Addon>
             <InputNumber
-              addonBefore={intl.get('每')}
-              addonAfter={intl.get('天')}
               style={{ width: 180 }}
               placeholder={intl.get('未启用')}
               min={0}
@@ -382,6 +380,7 @@ const Other = ({
                 setSystemConfig({ ...systemConfig, logRemoveFrequency: value });
               }}
             />
+            <Space.Addon>{intl.get('天')}</Space.Addon>
             <Button
               type="primary"
               onClick={() => {
@@ -391,41 +390,45 @@ const Other = ({
             >
               {intl.get('确认')}
             </Button>
-          </Input.Group>
+          </Space.Compact>
         </Form.Item>
         <Form.Item
           label={intl.get('历史数据保留与手动清理')}
           tooltip={intl.get('保留天数为0时禁用对应清理，预览不会删除数据')}
         >
           <div style={{ marginBottom: 8 }}>
-            <InputNumber
-              addonBefore={intl.get('运行实例')}
-              addonAfter={intl.get('天')}
-              min={0}
-              max={3650}
-              value={systemConfig?.runningInstanceRetentionDays || 0}
-              onChange={(value) => {
-                setSystemConfig({
-                  ...systemConfig,
-                  runningInstanceRetentionDays: value,
-                });
-              }}
-            />
+            <Space.Compact>
+              <Space.Addon>{intl.get('运行实例')}</Space.Addon>
+              <InputNumber
+                min={0}
+                max={3650}
+                value={systemConfig?.runningInstanceRetentionDays || 0}
+                onChange={(value) => {
+                  setSystemConfig({
+                    ...systemConfig,
+                    runningInstanceRetentionDays: value,
+                  });
+                }}
+              />
+              <Space.Addon>{intl.get('天')}</Space.Addon>
+            </Space.Compact>
           </div>
           <div style={{ marginBottom: 8 }}>
-            <InputNumber
-              addonBefore={intl.get('任务统计')}
-              addonAfter={intl.get('天')}
-              min={0}
-              max={3650}
-              value={systemConfig?.cronStatRetentionDays || 0}
-              onChange={(value) => {
-                setSystemConfig({
-                  ...systemConfig,
-                  cronStatRetentionDays: value,
-                });
-              }}
-            />
+            <Space.Compact>
+              <Space.Addon>{intl.get('任务统计')}</Space.Addon>
+              <InputNumber
+                min={0}
+                max={3650}
+                value={systemConfig?.cronStatRetentionDays || 0}
+                onChange={(value) => {
+                  setSystemConfig({
+                    ...systemConfig,
+                    cronStatRetentionDays: value,
+                  });
+                }}
+              />
+              <Space.Addon>{intl.get('天')}</Space.Addon>
+            </Space.Compact>
           </div>
           <div style={{ marginBottom: 8 }}>
             <Checkbox.Group
@@ -466,7 +469,7 @@ const Other = ({
             )
           }
         >
-          <Input.Group compact>
+          <Space.Compact>
             <InputNumber
               style={{ width: 180 }}
               min={1}
@@ -487,10 +490,10 @@ const Other = ({
             >
               {intl.get('确认')}
             </Button>
-          </Input.Group>
+          </Space.Compact>
         </Form.Item>
-        <Form.Item label={intl.get('时区')} name="timezone">
-          <Input.Group compact>
+        <Form.Item label={intl.get('时区')}>
+          <Space.Compact>
             <Select
               value={systemConfig?.timezone}
               style={{ width: 180 }}
@@ -515,14 +518,13 @@ const Other = ({
             >
               {intl.get('确认')}
             </Button>
-          </Input.Group>
+          </Space.Compact>
         </Form.Item>
         <Form.Item
           label={intl.get('全局SSH私钥')}
-          name="globalSshKey"
           tooltip={intl.get('用于访问所有私有仓库的全局SSH私钥')}
         >
-          <Input.Group compact>
+          <div>
             <Input.TextArea
               value={systemConfig?.globalSshKey || ''}
               style={{ width: 264 }}
@@ -535,7 +537,7 @@ const Other = ({
                 });
               }}
             />
-          </Input.Group>
+          </div>
           <Button
             type="primary"
             onClick={() => {
@@ -546,7 +548,7 @@ const Other = ({
             {intl.get('确认')}
           </Button>
         </Form.Item>
-        <Form.Item label={intl.get('语言')} name="lang">
+        <Form.Item label={intl.get('语言')}>
           <Select
             defaultValue={localStorage.getItem('lang') || ''}
             style={{ width: 264 }}
@@ -558,7 +560,7 @@ const Other = ({
             ]}
           />
         </Form.Item>
-        <Form.Item label={intl.get('数据备份还原')} name="frequency">
+        <Form.Item label={intl.get('数据备份还原')}>
           <Button
             type="primary"
             onClick={() => {
@@ -598,7 +600,7 @@ const Other = ({
             </Button>
           </Upload>
         </Form.Item>
-        <Form.Item label={intl.get('检查更新')} name="update">
+        <Form.Item label={intl.get('检查更新')}>
           <CheckUpdate systemInfo={systemInfo} />
         </Form.Item>
       </Form>

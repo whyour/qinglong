@@ -53,7 +53,10 @@ interface TSystemInfo {
   changeLogLink: string;
 }
 
-function MenuLabel({ children }: { children: React.ReactElement }) {
+const MenuLabel = React.forwardRef<
+  HTMLElement,
+  React.HTMLAttributes<HTMLElement> & { children: React.ReactElement }
+>(function MenuLabel({ children, onMouseEnter, onFocus, ...props }, ref) {
   const [title, setTitle] = useState('');
   const measure = (event: React.SyntheticEvent<HTMLElement>) => {
     const label = event.currentTarget.querySelector<HTMLElement>(
@@ -69,12 +72,20 @@ function MenuLabel({ children }: { children: React.ReactElement }) {
   return (
     <Tooltip title={title} placement="right" trigger={['hover', 'focus']}>
       {React.cloneElement(children, {
-        onMouseEnter: measure,
-        onFocus: measure,
+        ...props,
+        ref,
+        onMouseEnter: (event: React.MouseEvent<HTMLElement>) => {
+          measure(event);
+          onMouseEnter?.(event);
+        },
+        onFocus: (event: React.FocusEvent<HTMLElement>) => {
+          measure(event);
+          onFocus?.(event);
+        },
       })}
     </Tooltip>
   );
-}
+});
 
 function PanelTheme({ children }: React.PropsWithChildren) {
   const { theme } = useTheme();

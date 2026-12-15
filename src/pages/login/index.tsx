@@ -82,7 +82,7 @@ const Login = () => {
       } = data;
       localStorage.setItem(config.authKey, token);
       notification.success({
-        message: intl.get('登录成功！'),
+        title: intl.get('登录成功！'),
         description: (
           <>
             <div>
@@ -207,11 +207,13 @@ const Login = () => {
                 <Button type="primary" style={{ width: '100%' }} disabled>
                   {intl.get('请')}
                   <Countdown
-                    valueStyle={{
-                      color:
-                        theme === 'vs'
-                          ? 'rgba(0,0,0,.25)'
-                          : 'rgba(232, 230, 227, 0.25)',
+                    styles={{
+                      content: {
+                        color:
+                          theme === 'vs'
+                            ? 'rgba(0,0,0,.25)'
+                            : 'rgba(232, 230, 227, 0.25)',
+                      },
                     }}
                     className="inline-countdown"
                     onFinish={() => setWaitTime(null)}

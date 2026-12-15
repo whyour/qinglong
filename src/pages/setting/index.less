@@ -1,14 +1,15 @@
 .container {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
+  justify-content: center;
   gap: 24px;
   max-width: 720px;
-  margin: 24px 0;
+  margin: 24px auto;
   padding-inline: 2px;
 
   .logo {
-    width: 80px;
-    height: 80px;
+    width: 120px;
+    height: 120px;
     object-fit: contain;
     flex: none;
   }
@@ -32,6 +33,16 @@
   @media (max-width: 575px) {
     flex-direction: column;
     gap: 16px;
+
+    .title,
+    .desc,
+    .right > div:last-child {
+      text-align: center;
+    }
+
+    .right > :global(.ant-descriptions) {
+      align-self: center;
+    }
 
     .logo {
       width: 56px;

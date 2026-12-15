@@ -95,7 +95,7 @@ const Config = () => {
           treeExpandAction="click"
           className="config-select"
           value={select}
-          dropdownStyle={{ maxHeight: 400, overflow: 'auto' }}
+          styles={{ popup: { root: { maxHeight: 400, overflow: 'auto' } } }}
           treeData={data}
           key="value"
           defaultValue="config.sh"

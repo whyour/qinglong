@@ -317,9 +317,9 @@ const Setting = () => {
           style={{ height: '100%' }}
           defaultActiveKey="security"
           size="small"
-          tabPosition="top"
+          tabPlacement="top"
           onChange={tabChange}
-          destroyInactiveTabPane
+          destroyOnHidden
           items={[
             ...(!isDemoEnv
               ? [
