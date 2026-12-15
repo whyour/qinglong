@@ -80,8 +80,13 @@ def manual(name, command, expected, code=None):
                           'FROM CronTriggers WHERE id=?', (trigger,)).fetchone()
 
     if expected == 'stopped':
-        until(lambda: (data / 'descendant').exists())
-        child = Path('/proc', (data / 'descendant').read_text().strip())
+        # Opening the redirected file precedes writing the PID. An empty
+        # name resolves to /proc itself and can never disappear after stop.
+        marker = data / 'descendant'
+        until(lambda: marker.exists() and marker.read_bytes().endswith(b'\n'))
+        pid = marker.read_text().strip()
+        assert pid.isdecimal() and int(pid) > 1
+        child = Path('/proc', pid)
         assert child.exists()
         call('crons/stop', 'PUT', [cron])
         until(lambda: not child.exists())
