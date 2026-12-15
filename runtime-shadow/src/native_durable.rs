@@ -206,7 +206,9 @@ pub(super) fn busy(tx: &Transaction, id: i64, replay: bool) -> Result<bool> {
     Ok(tx
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM CronTriggers WHERE cron_id=?1
-        AND state IN ('queued','running') AND (?2 OR (source='recovery' AND owner='rust-timer')))",
+             AND state='queued' AND (?2 OR (source='recovery' AND owner='rust-timer')))
+             OR EXISTS(SELECT 1 FROM CronTriggers WHERE cron_id=?1
+             AND state='running' AND (?2 OR (source='recovery' AND owner='rust-timer')))",
         )?
         .query_row(params![id, replay], |r| r.get(0))?)
 }

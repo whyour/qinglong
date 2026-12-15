@@ -71,19 +71,25 @@ pub(super) fn publish(
     {
         return Ok(());
     }
-    if task.skip_pending && tx.query_row("SELECT EXISTS(SELECT 1 FROM CronTriggers WHERE cron_id=?1 AND id<>?2
- AND source IN ('node','recovery','system') AND (state='running' OR (state='queued' AND queued_at>=?3)))",
- params![task.id,id,task.revision],|r|r.get::<_,bool>(0))?{
-        return skip(tx,id,"pending")
+    // Probe each partial index separately. An IN predicate scans this
+    // task's entire history while the scheduler holds the writer lock.
+    let (count, pending) = tx
+        .prepare_cached(
+            "SELECT COUNT(*),COALESCE(MAX(pending),0) FROM (
+             SELECT 1 AS pending FROM CronTriggers WHERE cron_id=?1 AND id<>?2
+              AND state='running' AND source IN ('node','recovery','system')
+             UNION ALL
+             SELECT queued_at>=?3 FROM CronTriggers WHERE cron_id=?1 AND id<>?2
+              AND state='queued' AND source IN ('node','recovery','system'))",
+        )?
+        .query_row(params![task.id, id, task.revision], |r| {
+            Ok((r.get::<_, u64>(0)?, r.get::<_, bool>(1)?))
+        })?;
+    if task.skip_pending && pending {
+        return skip(tx, id, "pending");
     }
     // The existing timer admits one running plus five repeats per task.
-    if tx.query_row(
-        "SELECT COUNT(*) FROM CronTriggers WHERE cron_id=?1 AND id<>?2
- AND state IN ('queued','running') AND source IN('node','recovery','system')",
-        params![task.id, id],
-        |r| r.get::<_, u64>(0),
-    )? >= 6
-    {
+    if count >= 6 {
         return skip(tx, id, "capacity");
     }
     register(tx, id, owner)
@@ -583,6 +589,63 @@ mod fairness_tests {
         assert_eq!(order(&db, 2)?, [3, 4, 5, 6]);
         db.execute("DELETE FROM CronTriggers WHERE id='running'", [])?;
         assert_eq!(order(&db, 2)?, [6, 3, 4, 5]);
+        Ok(())
+    }
+
+    #[test]
+    fn active_checks_respect_replay_revision_and_repeat_limit() -> Result<()> {
+        let mut db = fixture()?;
+        let tx = db.transaction()?;
+        let mut task = Task {
+            id: 1,
+            command: "true".into(),
+            rules: vec!["*/6 * * * * *".into()],
+            revision: 100000,
+            catchup: 0,
+            wait: 0,
+            skip_pending: true,
+            multiple: false,
+        };
+        let submit = |task: &Task, id: &str| -> Result<Option<String>> {
+            publish(&tx, task, id, 101000, 101000, "owner", "node")?;
+            Ok(
+                tx.query_row("SELECT reason FROM CronTriggers WHERE id=?1", [id], |r| {
+                    r.get(0)
+                })?,
+            )
+        };
+        // An older queued revision counts towards capacity but not pending.
+        assert!(super::super::durable::busy(&tx, 1, true)?);
+        assert!(!super::super::durable::busy(&tx, 1, false)?);
+        assert_eq!(submit(&task, "fresh")?, None);
+        assert_eq!(submit(&task, "repeat")?.as_deref(), Some("pending"));
+        tx.execute(
+            "UPDATE CronTriggers SET source='manual' WHERE id='fresh'",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE CronTriggers SET source='recovery' WHERE id='job1'",
+            [],
+        )?;
+        assert!(super::super::durable::busy(&tx, 1, false)?);
+        tx.execute(
+            "UPDATE CronTriggers SET state='running' WHERE id='job1'",
+            [],
+        )?;
+        assert!(super::super::durable::busy(&tx, 1, false)?);
+        assert_eq!(submit(&task, "running")?.as_deref(), Some("pending"));
+        task.skip_pending = false;
+        for n in 1..=5 {
+            assert_eq!(submit(&task, &format!("more-{n}"))?, None);
+        }
+        assert_eq!(submit(&task, "full")?.as_deref(), Some("capacity"));
+        task.skip_pending = true;
+        assert_eq!(submit(&task, "both")?.as_deref(), Some("pending"));
+        tx.execute(
+            "UPDATE CronTriggers SET state='finished' WHERE cron_id=1",
+            [],
+        )?;
+        assert!(!super::super::durable::busy(&tx, 1, true)?);
         Ok(())
     }
 }
