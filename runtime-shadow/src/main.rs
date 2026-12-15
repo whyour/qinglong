@@ -140,13 +140,17 @@ async fn standalone_read_pressure_stays_bounded() {
     assert!(first.as_mut().poll(&mut cx).is_pending());
     assert_eq!(queue.available_permits(), 0);
     assert_eq!(
-        read_slot(slots.clone(), Some(&queue), timeout).await.unwrap_err(),
+        read_slot(slots.clone(), Some(&queue), timeout)
+            .await
+            .unwrap_err(),
         refused
     );
     drop(first);
     assert_eq!(queue.available_permits(), 1);
     assert_eq!(
-        read_slot(slots.clone(), Some(&queue), Duration::ZERO).await.unwrap_err(),
+        read_slot(slots.clone(), Some(&queue), Duration::ZERO)
+            .await
+            .unwrap_err(),
         refused
     );
     let mut next = Box::pin(read_slot(slots.clone(), Some(&queue), timeout));
@@ -228,9 +232,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--supervise")) {
         return panel::native::supervisor::run().map_err(|e| e.to_string().into());
     }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let mut builder = tokio::runtime::Builder::new_current_thread();
+    if bootstrap::enabled()
+        && env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--http"))
+    {
+        // Four database readers can be waiting on SQLite. Leave capacity
+        // for filesystem work and other handlers even on one-CPU hosts.
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        builder.max_blocking_threads(cores.saturating_mul(4).clamp(8, 32));
+    }
+    let runtime = builder.enable_all().build()?;
     let result = runtime.block_on(run_panel());
     if let Err(error) = &result {
         panel::operations::system::release::rollback(&error.to_string())

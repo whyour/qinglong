@@ -250,34 +250,64 @@ impl Query {
         if !self.conditions.is_empty() {
             source.push_str(&format!(" WHERE {}", self.conditions.join(" AND ")))
         }
-        let total: i64 = tx.query_row(
-            &format!("SELECT count(*) {source}"),
-            params_from_iter(&self.args),
-            |r| r.get(0),
-        )?;
-        let mut sql = format!(
-            "SELECT {} {source} ORDER BY {}",
-            columns(),
-            self.order.join(",")
-        );
+        let common = self.conditions.is_empty() && self.order.len() == 1;
+        let order = self.order.join(",");
+        let projection = columns();
+        let mut sql = format!("SELECT {projection} {source} ORDER BY {order}");
+        let mut total = None;
         if page > 0 && size > 0 {
-            sql.push_str(&format!(
-                " LIMIT {} OFFSET {}",
-                self.bind(size),
-                self.bind((page - 1).saturating_mul(size))
-            ))
+            let count: i64 = if self.conditions.is_empty() {
+                tx.prepare_cached("SELECT count(*) FROM Crontabs")?
+                    .query_row([], |r| r.get(0))?
+            } else {
+                tx.query_row(
+                    &format!("SELECT count(*) {source}"),
+                    params_from_iter(&self.args),
+                    |r| r.get(0),
+                )?
+            };
+            total = Some(count);
+            let offset = (page - 1).saturating_mul(size);
+            if offset >= count {
+                tx.commit()?;
+                return Ok(json!({"code":200,"data":{"data":[],"total":count}}));
+            }
+            let limit = format!("LIMIT {} OFFSET {}", self.bind(size), self.bind(offset));
+            // Keep commands and hooks out of the offset sorter. For small results
+            // the extra page lookup costs more than sorting the projected rows.
+            // Custom sorts keep their original plan, including ties on indexed fields.
+            if self.order.len() == 1 && count > size.saturating_mul(4) {
+                sql = format!(
+                    "SELECT {projection} FROM Crontabs WHERE id IN \
+                     (SELECT id {source} ORDER BY {order},id ASC {limit}) \
+                     ORDER BY {order},id ASC"
+                );
+            } else {
+                sql.push(' ');
+                sql.push_str(&limit);
+            }
         }
-        let mut rows = tx
-            .prepare(&sql)?
-            .query_map(params_from_iter(&self.args), record)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let collect = |stmt: &mut rusqlite::Statement<'_>| {
+            stmt.query_map(params_from_iter(&self.args), record)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        };
+        // Only cache fixed shapes. Filter values, view definitions and response
+        // data must not accumulate across requests on pooled readers.
+        let mut rows = if common {
+            collect(&mut *tx.prepare_cached(&sql)?)?
+        } else {
+            collect(&mut tx.prepare(&sql)?)?
+        };
         tx.commit()?;
         let mut cache = BTreeMap::new();
         let at = now();
         for row in &mut rows {
             upcoming(row, at, &mut cache)
         }
-        Ok(json!({"code":200,"data":{"data":rows,"total":total}}))
+        let total = total.unwrap_or(rows.len() as i64);
+        let mut body = json!({"code":200,"data":{"data":null,"total":total}});
+        body["data"]["data"] = Value::Array(rows);
+        Ok(body)
     }
 }
 pub(super) async fn list(State(db): State<Database>, uri: Uri) -> Response {
@@ -294,4 +324,57 @@ pub(super) async fn list(State(db): State<Database>, uri: Uri) -> Response {
     db.read(move |db| q.read(db, page, size))
         .await
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paged_tasks_match_full_projection_across_trigger_changes() -> rusqlite::Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch(include_str!("panel_schema.sql"))?;
+        db.execute_batch(
+            "WITH RECURSIVE ids(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM ids WHERE id<137)
+             INSERT INTO Crontabs(id,name,command,status,saved,isPinned,isDisabled,createdAt,updatedAt)
+             SELECT id,'job'||id,'echo '||id,1,0,id%11=0,id%9=0,'2026-01-01','2026-01-01' FROM ids;
+             INSERT INTO CronTriggers(id,cron_id,state,source,observed_at) VALUES
+             ('a',1,'running','manual',0),('b',1,'queued','manual',0),('c',2,'queued','manual',0);",
+        )?;
+        for args in [
+            BTreeMap::new(),
+            BTreeMap::from([("searchValue".into(), "name:job1".into())]),
+            BTreeMap::from([("filters".into(), r#"{"status":[0,3]}"#.into())]),
+            BTreeMap::from([("sorter".into(), r#"{"field":"name","type":"DESC"}"#.into())]),
+        ] {
+            let query = || Query::build(&args).unwrap();
+            let all = query().read(&mut db, 0, 0)?;
+            let rows = all["data"]["data"].as_array().unwrap();
+            assert_eq!(all["data"]["total"], rows.len());
+            for (i, chunk) in rows.chunks(7).enumerate() {
+                let part = query().read(&mut db, i as i64 + 1, 7)?;
+                assert_eq!(part["data"]["total"], rows.len());
+                assert_eq!(part["data"]["data"].as_array().unwrap(), chunk);
+            }
+            let empty = query().read(&mut db, i64::MAX, 7)?;
+            assert_eq!(empty["data"]["data"], json!([]));
+            assert_eq!(empty["data"]["total"], rows.len());
+        }
+        let first = |db: &mut Connection| Query::build(&BTreeMap::new()).unwrap().read(db, 1, 20);
+        let status = |body: Value| {
+            body["data"]["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == 1)
+                .unwrap()["status"]
+                .clone()
+        };
+        assert_eq!(status(first(&mut db)?), 0);
+        db.execute("DELETE FROM CronTriggers WHERE id='a'", [])?;
+        assert_eq!(status(first(&mut db)?), 3);
+        db.execute("DELETE FROM CronTriggers", [])?;
+        assert_eq!(status(first(&mut db)?), 1);
+        Ok(())
+    }
 }

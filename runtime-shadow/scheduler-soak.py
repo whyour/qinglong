@@ -100,11 +100,15 @@ def fields(file):
 def sample():
     mem = fields('memory.stat')
     pid = Path('/proc/1')
-    rss = int(next(row.split()[1] for row in (pid / 'status').read_text().splitlines() if row.startswith('VmRSS:')))
+    status = {line.split(':', 1)[0]: int(line.split()[1])
+              for line in (pid / 'status').read_text().splitlines()
+              if line.startswith(('VmRSS:', 'RssAnon:', 'RssFile:', 'Threads:', 'VmHWM:'))}
     live, queue = db.execute('SELECT (SELECT COUNT(*) FROM CronConcurrencyLeases), '
                              '(SELECT COUNT(*) FROM CronConcurrencyWaiters)').fetchone()
     assert 0 <= live <= limit
-    return dict(at=time.time_ns() // 1000000, rssKiB=rss, fd=len(list((pid / 'fd').iterdir())),
+    return dict(at=time.time_ns() // 1000000, rssKiB=status['VmRSS'], fd=len(list((pid / 'fd').iterdir())),
+                threads=status['Threads'], anonKiB=status['RssAnon'], fileKiB=status['RssFile'],
+                highWaterKiB=status['VmHWM'],
                 anon=mem['anon'], cpu=fields('cpu.stat')['usage_usec'], live=live, queue=queue)
 
 
@@ -229,6 +233,8 @@ report = dict(source=commit, seconds=duration, first=first, last=last, interval=
               errors=errors, concurrency=limit, overlapPeak=peak, maxQueue=max(s['queue'] for s in snapshots),
               cpuSeconds=round(cpu, 3), cpuPercent=round(100 * cpu / duration, 2),
               memoryEvents=fields('memory.events'), maxAnon=max(s['anon'] for s in snapshots),
+              maxThreads=max(s['threads'] for s in snapshots),
+              highWaterKiB=snapshots[-1]['highWaterKiB'],
               maxFd=max(s['fd'] for s in snapshots), maxRssKiB=max(s['rssKiB'] for s in snapshots),
               startRssKiB=statistics.median(s['rssKiB'] for s in snapshots[:240]),
               endRssKiB=statistics.median(s['rssKiB'] for s in snapshots[-240:]),
@@ -238,6 +244,9 @@ report = dict(source=commit, seconds=duration, first=first, last=last, interval=
               gateMs=describe(r[5]-r[4] for r in rows), commandMs=describe(r[5]-r[2] for r in rows),
               scriptMs=describe(script_ms), finishMs=describe(r[6]-r[2] for r in rows),
               minutes=[dict(minute=m+1, rssKiB=statistics.median(s['rssKiB'] for s in snapshots[m*240:(m+1)*240]),
+                            anonKiB=statistics.median(s['anonKiB'] for s in snapshots[m*240:(m+1)*240]),
+                            fileKiB=statistics.median(s['fileKiB'] for s in snapshots[m*240:(m+1)*240]),
+                            threads=max(s['threads'] for s in snapshots[m*240:(m+1)*240]),
                             fd=statistics.median(s['fd'] for s in snapshots[m*240:(m+1)*240]),
                             commandMs=describe(r[5]-r[2] for r in rows if (r[2]//1000-first)//60 == m))
                        for m in range(duration // 60)])
