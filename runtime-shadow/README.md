@@ -385,6 +385,7 @@ export QL_SHADOW_BIN=runtime-shadow/target/release/qinglong-runtime-shadow
 
 - 规则按本地时间编译，最小堆按下个时间点唤醒。保留主规则、附加规则和原有槽位 ID。重启时分别处理已接收的等待任务和补跑窗口内最近一次错过的触发。同一计划时间的重复请求由 SQLite 主键去重。
 - 复用 `CronConcurrencyWaiters` 和 `CronConcurrencyLeases`，按历史耗时和等待时间排序，等待满 30 秒后优先。手动、系统和其他调度进程共享额度。识别旧版本未建租约的存活进程及停止请求中的子进程。排队期间重新读取并发限制，满载时由进程统一轮询。空队列不轮询 SQLite。
+- 生产独立模式下，全部等待者由当前 Rust 进程管理且剩余名额不足时，每轮至多提前一个可执行的单实例定时任务。先看入队时间和计划时刻，同批有多个可分配名额时再优先考虑上次实际运行时间较长的任务。只剩一个可用名额时，同批沿用原顺序。等待满 30 秒、手动、开机、恢复和允许多实例的任务保留原位置。共享调度和回退仍按原顺序分配。认领时继续执行原有的计划版本、排队过期、停止和单实例重叠检查。
 - 启动前先提交进程身份、租约、实例和任务状态，再通过管道授权。提交失败不会执行命令。只结算所选任务中由该实验调度器创建的回执。重启后等待仍存活的监护进程退出，缺少明确结果时保留未知状态。
 - 首次加载成功后输出 `ready`。使用 SIGHUP 重新加载同一组 ID，配置不合法时保留上次快照。变更接管范围需重启。SIGTERM 或 SIGINT 停止接收新任务，等待在途命令完成，保留未启动队列供重启恢复。进程的就绪信号独立于 HTTP 的 gRPC 健康探针。
 
@@ -395,6 +396,10 @@ echo '{"schedule":"0 30 1 * * *","after":1793505599000,"count":3}' | TZ=America/
 ```
 
 在 dev 的隔离容器里设置下节的基线与 `QL_SHADOW_BIN` 后运行 `node -r ts-node/register/transpile-only runtime-shadow/timer-contract.test.cjs`。测试会加载 develop 原始调度代码、启动真实监护进程，并在临时目录用可控任务记录实际触发。
+
+在独立 dev 容器先初始化并登录测试账号，把会话写入 `/ql/data/session`，保持任务表为空，使用 `QL_TEST_NATIVE_ONLY=absent` 和 `/panel/` 前缀。运行 `python3 runtime-shadow/scheduler-fairness.py`。测试通过 HTTP 创建任务，用两个手动任务占满并发名额，让两批定时任务跨周期排队，再检查旧批重载任务的排位与启动、退出次数。另测真正重叠时的单实例跳过、已有任务时跳过、允许多实例并发。此测试使用独立数据目录，不和长测复用。
+
+长测在 dev 宿主机上用 `python3 runtime-shadow/scheduler-pressure.py sample 目录 面板宿主机PID` 采样，使用与写锁观察相同的目录和结束标志。运行 `scheduler-soak.py` 后创建 `done`，等采样退出，再用 `python3 runtime-shadow/scheduler-pressure.py report 目录` 对齐每 6 秒一批的调度与 CPU 计数。主线程可运行等待来自 `schedstat`，容器配额限流来自 `cpu.stat`，宿主机与容器的压力分别来自 PSI。计数按采样结束时刻归入对应批次，跨 CPU 累计限流时间可能超过墙钟时间。宿主机压力也包含被测负载，不能单凭压力或观察进程采样间隔判定外部抢占。
 
 ### 原生 HTTP 调度与任务控制
 

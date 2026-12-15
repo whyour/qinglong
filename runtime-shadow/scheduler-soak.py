@@ -192,6 +192,37 @@ actual = [(r[1], r[2]) for r in rows]
 states = Counter(r[7] for r in rows)
 errors = Counter(x[2] for x in requests if x[2] is not None)
 print('expected', len(expected), 'states', states, 'requests', len(requests), 'errors', errors, flush=True)
+
+
+# Preserve the measured window even when a later acceptance assertion fails.
+# No account data, commands or trigger IDs leave this fixture.
+def record_waves():
+    waves = [[] for _ in range(duration // 6)]
+    for row in rows:
+        waves[(row[2] // 1000 - first) // 6].append(row)
+    summary = []
+    for wave in waves:
+        heavy = next((r for r in wave if r[1] == watch), None)
+        started = [r for r in wave if r[4] is not None and r[5] is not None]
+        light = [r[4] - r[3] for r in started if r[1] != watch]
+        item = dict(count=len(wave), finished=sum(r[7] == 'finished' for r in wave),
+                    skipped=sum(r[7] == 'skipped' for r in wave),
+                    maxStartMs=max((r[5] - r[2] for r in started), default=None),
+                    maxLightWaitMs=max(light, default=None),
+                    lateStarts=sum(r[5] - r[2] >= 6000 for r in started),
+                    lateFinishes=sum(r[6] is not None and r[6] - r[2] >= 6000 for r in wave))
+        if heavy and heavy[4] is not None and heavy[5] is not None:
+            item.update(heavyRank=1 + sum(r[4] < heavy[4] for r in started),
+                        heavyWaitMs=heavy[4] - heavy[3], heavyStartMs=heavy[5] - heavy[2])
+            if heavy[6] is not None:
+                item['heavyFinishMs'] = heavy[6] - heavy[2]
+        summary.append(item)
+    report = dict(first=first, last=last, waves=summary, httpMs=describe(r[1] for r in requests),
+                  errors=sum(errors.values()), states=states)
+    (data / 'soak-waves.json').write_text(json.dumps(report) + '\n')
+
+
+record_waves()
 assert len(actual) == len(set(actual)) and set(actual) == expected
 assert all(r[7:] == ('finished', 0, 1) and r[2] <= r[3] <= r[4] <= r[5] <= r[6] for r in rows)
 assert len(set(r[0] for r in rows)) == len(rows)

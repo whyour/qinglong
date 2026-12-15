@@ -246,7 +246,14 @@ pub(super) fn reap(tx: &Transaction) -> Result<()> {
 fn expired(task: &Task, queued: i64, time: i64) -> bool {
     task.wait > 0 && time >= queued.saturating_add(task.wait)
 }
-const ORDER:&str="SELECT w.trigger_id,w.token,w.owner,t.cron_id,t.queued_at,t.source IN ('manual','boot')
+const ORDER: &str = "SELECT w.trigger_id,w.token,w.owner,t.cron_id,t.queued_at,t.source IN ('manual','boot'),
+ CASE WHEN t.queued_at>?1 AND t.owner='rust-timer' AND t.source IN ('node','system')
+ AND c.allow_multiple_instances IS NOT 1 AND NOT EXISTS(SELECT 1 FROM CronTriggers active
+ WHERE active.cron_id=t.cron_id AND active.state='running') THEN t.scheduled_at END,
+ CASE WHEN c.last_execution_time>0 AND c.last_running_time IS NOT NULL
+ AND previous.state IN('finished','failed') AND previous.observed_at>=COALESCE(c.recovery_from,0)
+ AND previous.command_started_at>=previous.started_at AND previous.finished_at>=previous.command_started_at
+ THEN CAST(previous.finished_at-previous.command_started_at AS INTEGER) END AS elapsed_ms
  FROM CronConcurrencyWaiters w JOIN CronTriggers t ON t.id=w.trigger_id
  LEFT JOIN Crontabs c ON c.id=t.cron_id
  LEFT JOIN CronTriggers previous ON previous.instance_id=c.last_instance_id AND previous.cron_id=c.id
@@ -254,12 +261,77 @@ const ORDER:&str="SELECT w.trigger_id,w.token,w.owner,t.cron_id,t.queued_at,t.so
  AND NOT EXISTS(SELECT 1 FROM CronConcurrencyLeases l WHERE l.trigger_id=w.trigger_id)
  ORDER BY CASE WHEN t.queued_at<=?1 THEN 0 ELSE 1 END,
  CASE WHEN t.queued_at<=?1 THEN t.queued_at
- ELSE CASE WHEN c.last_execution_time>0 AND c.last_running_time IS NOT NULL THEN CASE
- WHEN c.last_instance_id IS NULL THEN MAX(0,c.last_running_time)*1000
- WHEN previous.state IN('finished','failed') AND previous.observed_at>=COALESCE(c.recovery_from,0)
- AND previous.command_started_at>=previous.started_at AND previous.finished_at>=previous.command_started_at
- THEN CAST((previous.finished_at-previous.command_started_at)/1000 AS INTEGER)*1000
- ELSE 10000 END ELSE 10000 END END,t.queued_at,t.observed_at,t.id";
+ WHEN c.last_execution_time>0 AND c.last_running_time IS NOT NULL AND c.last_instance_id IS NULL
+ THEN MAX(0,c.last_running_time)*1000
+ ELSE COALESCE((elapsed_ms/1000)*1000,10000) END,t.queued_at,t.observed_at,t.id";
+
+struct Waiter {
+    id: String,
+    key: String,
+    worker: String,
+    cron: i64,
+    queued: i64,
+    is_manual: bool,
+    slot: Option<i64>,
+    elapsed_ms: Option<i64>,
+}
+
+fn ready_waiters(db: &Connection, at: i64) -> rusqlite::Result<Vec<Waiter>> {
+    db.prepare_cached(ORDER)?
+        .query_map([at - 30000], |r| {
+            Ok(Waiter {
+                id: r.get(0)?,
+                key: r.get(1)?,
+                worker: r.get(2)?,
+                cron: r.get(3)?,
+                queued: r.get(4)?,
+                is_manual: r.get(5)?,
+                slot: r.get(6)?,
+                elapsed_ms: r.get(7)?,
+            })
+        })?
+        .collect()
+}
+
+// The shared Node budget ranks short jobs first for 30 seconds. A periodic
+// job can miss several slots in that interval. Only the sole Rust owner may
+// deviate from that ordering, and only for one place per admission pass.
+fn promote_waiter(ready: &mut [Waiter], free: usize, owner: &str) {
+    if free == 0 || free >= ready.len() || ready.iter().any(|w| w.worker != owner) {
+        return;
+    }
+    let Some(first) = ready[..free].iter().position(|w| w.slot.is_some()) else {
+        return;
+    };
+    // Preserve shortest-first within the same wave on a single permit.
+    // With spare parallelism start one known long job alongside short jobs.
+    let parallel = ready[first + 1..free].iter().any(|w| w.slot.is_some());
+    let best = (first..ready.len())
+        .filter(|&i| ready[i].slot.is_some())
+        .min_by_key(|&i| {
+            let w = &ready[i];
+            let cost = if parallel {
+                w.elapsed_ms.unwrap_or(0)
+            } else {
+                0
+            };
+            (w.queued, w.slot, std::cmp::Reverse(cost))
+        })
+        .unwrap_or(first);
+    if best < free {
+        return;
+    }
+    // Rotate only eligible positions. Aged, manual, boot, multi-instance
+    // and recovery requests keep their exact positions in the budget.
+    let mut pos = best;
+    for i in (first..best).rev() {
+        if ready[i].slot.is_some() {
+            ready.swap(i, pos);
+            pos = i;
+        }
+    }
+}
+
 fn pending(db: &Connection, owner: &str) -> Result<bool> {
     Ok(db
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM CronConcurrencyWaiters WHERE owner=?1)")?
@@ -310,29 +382,28 @@ pub(super) async fn pump(
     }
     tx.execute("DELETE FROM CronConcurrencyWaiters WHERE owner=?1 AND NOT EXISTS(SELECT 1 FROM CronTriggers
  WHERE id=trigger_id AND state='queued' AND COALESCE(stop_requested,0)=0)",[owner])?;
-    let at = now();
-    let ready = tx
-        .prepare_cached(ORDER)?
-        .query_map([at - 30000], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, i64>(4)?,
-                r.get::<_, bool>(5)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut ready = ready_waiters(&tx, now())?;
+    if super::production::enabled() && !super::production::returning() {
+        promote_waiter(&mut ready, view.free, owner);
+    }
     let mut live = BTreeMap::new();
     let mut free = view.free;
     let mut launches = vec![];
-    for (id, key, worker, cron, queued, is_manual) in ready {
+    for Waiter {
+        id,
+        key,
+        worker,
+        cron,
+        queued,
+        is_manual,
+        ..
+    } in ready
+    {
         let remove = || {
-            tx.execute(
+            tx.prepare_cached(
                 "DELETE FROM CronConcurrencyWaiters WHERE trigger_id=?1 AND token=?2",
-                params![id, key],
-            )
+            )?
+            .execute(params![id, key])
         };
         if worker != owner {
             let alive = if let Some(&seen) = live.get(&worker) {
@@ -382,8 +453,8 @@ pub(super) async fn pump(
         }
         if free == 0 {
             if let Some(ctx) = &view.context {
-                tx.execute("UPDATE CronTriggers SET queue_context=COALESCE(queue_context,?2),queue_live_context=?2
- WHERE id=?1 AND state='queued' AND queue_live_context IS NOT ?2",params![id,ctx])?;
+                tx.prepare_cached("UPDATE CronTriggers SET queue_context=COALESCE(queue_context,?2),queue_live_context=?2
+ WHERE id=?1 AND state='queued' AND queue_live_context IS NOT ?2")?.execute(params![id,ctx])?;
             }
             continue;
         }
@@ -426,4 +497,92 @@ pub(super) async fn pump(
         launch.authorize(db, children, timings).await
     }
     pending(db, owner)
+}
+
+#[cfg(test)]
+mod fairness_tests {
+    use super::*;
+
+    fn fixture() -> Result<Connection> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(include_str!("panel_schema.sql"))?;
+        db.execute_batch(
+            "WITH RECURSIVE ids(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM ids WHERE id<6)
+             INSERT INTO Crontabs(id,name,last_instance_id,last_execution_time,last_running_time,createdAt,updatedAt)
+             SELECT id,'job'||id,id,1,1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP FROM ids;
+             INSERT INTO CronTriggers(id,cron_id,instance_id,source,state,observed_at,
+                                      started_at,command_started_at,finished_at)
+             SELECT 'prev'||id,id,id,'node','finished',50000,50000,50100,
+                    50100+CASE WHEN id=6 THEN 2900 ELSE 300 END FROM Crontabs;
+             INSERT INTO CronTriggers(id,cron_id,source,state,owner,observed_at,queued_at,scheduled_at)
+             SELECT 'job'||id,id,'node','queued','rust-timer',99000,99000,99000 FROM Crontabs;
+             INSERT INTO CronConcurrencyWaiters SELECT id,id,'owner' FROM CronTriggers WHERE state='queued';",
+        )?;
+        Ok(db)
+    }
+
+    fn order(db: &Connection, free: usize) -> Result<Vec<i64>> {
+        let mut ready = ready_waiters(db, 100000)?;
+        promote_waiter(&mut ready, free, "owner");
+        Ok(ready.iter().map(|w| w.cron).collect())
+    }
+
+    #[test]
+    fn single_instance_heavy_job_gets_one_parallel_place() -> Result<()> {
+        let db = fixture()?;
+        let original = vec![1, 2, 3, 4, 5, 6];
+        for free in [0, 1, 6, 7] {
+            assert_eq!(order(&db, free)?, original);
+        }
+        assert_eq!(order(&db, 2)?, [6, 1, 2, 3, 4, 5]);
+        db.execute("UPDATE Crontabs SET recovery_from=60000 WHERE id=6", [])?;
+        assert_eq!(order(&db, 2)?, original);
+        db.execute(
+            "UPDATE Crontabs SET recovery_from=0,allow_multiple_instances=1 WHERE id=6",
+            [],
+        )?;
+        assert_eq!(order(&db, 2)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn older_wave_beats_new_short_jobs_without_moving_protected_work() -> Result<()> {
+        let db = fixture()?;
+        db.execute_batch(
+            "UPDATE CronTriggers SET queued_at=93000,scheduled_at=93000 WHERE id='job6';
+             UPDATE CronTriggers SET queued_at=70000 WHERE id='job1';
+             UPDATE CronTriggers SET source='manual' WHERE id='job3';
+             UPDATE CronTriggers SET source='recovery' WHERE id='job4';
+             UPDATE CronTriggers SET source='boot' WHERE id='job5';",
+        )?;
+        assert_eq!(order(&db, 1)?, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(order(&db, 2)?, [1, 6, 3, 4, 5, 2]);
+        db.execute(
+            "DELETE FROM CronConcurrencyWaiters WHERE trigger_id='job1'",
+            [],
+        )?;
+        assert_eq!(order(&db, 1)?, [6, 3, 4, 5, 2]);
+        db.execute(
+            "UPDATE CronConcurrencyWaiters SET owner='node' WHERE trigger_id='job4'",
+            [],
+        )?;
+        assert_eq!(order(&db, 2)?, [2, 3, 4, 5, 6]);
+        Ok(())
+    }
+
+    #[test]
+    fn running_cancelled_and_leased_jobs_cannot_take_the_early_place() -> Result<()> {
+        let db = fixture()?;
+        db.execute_batch(
+            "INSERT INTO CronTriggers(id,cron_id,source,state,owner,observed_at)
+             VALUES('running',6,'node','running','rust-timer',97000);
+             UPDATE CronTriggers SET queued_at=98000 WHERE id='job6';
+             UPDATE CronTriggers SET stop_requested=1 WHERE id='job1';
+             INSERT INTO CronConcurrencyLeases(trigger_id,token,owner) VALUES('job2','token','owner');",
+        )?;
+        assert_eq!(order(&db, 2)?, [3, 4, 5, 6]);
+        db.execute("DELETE FROM CronTriggers WHERE id='running'", [])?;
+        assert_eq!(order(&db, 2)?, [6, 3, 4, 5]);
+        Ok(())
+    }
 }
