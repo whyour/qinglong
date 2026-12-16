@@ -295,6 +295,14 @@ async fn retry_unstable_batch<T>(mut attempt: impl FnMut() -> Result<Option<T>>)
     // Never retry a failed COMMIT or wait after the final attempt.
     for delay_ms in [0, 2, 4] {
         if delay_ms > 0 {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            // The outer scheduler log only sees exhausted retries. Separate
+            // transient re-scans without logging receipt names or payloads.
+            static RESCANS: AtomicUsize = AtomicUsize::new(0);
+            let total = RESCANS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            if total <= 8 || total.is_power_of_two() {
+                eprintln!("receipt rescan total={total} delay_ms={delay_ms}");
+            }
             tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
         }
         if let Some(value) = attempt()? {

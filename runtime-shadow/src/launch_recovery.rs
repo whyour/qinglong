@@ -35,6 +35,21 @@ fn only_absent_proc_entries_prove_exit() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn stat_opened_before_reaping_cannot_keep_a_dead_owner_alive() {
+    use std::io::Read;
+    let mut child = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("exit 0")
+        .spawn()
+        .unwrap();
+    let mut stat = fs::File::open(format!("/proc/{}/stat", child.id())).unwrap();
+    assert!(child.wait().unwrap().success());
+    let error = stat.read_to_string(&mut String::new()).unwrap_err();
+    assert!(missing_process(&error), "{error}");
+}
+
 // A PID alone is never evidence of a process birth. Leave live processes
 // alone even when a file with the expected digest already exists.
 pub(in crate::panel) fn dead_owner(identity: &str) -> io::Result<Option<u32>> {

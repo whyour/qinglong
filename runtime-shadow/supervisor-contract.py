@@ -13,19 +13,23 @@ import time
 assert __debug__ and Path('/.dockerenv').is_file() and os.environ['QL_RUST_PANEL'] == '1'
 
 
-def supervise(command, permit=b'run\n', sink=None):
+def supervise(command, permit=b'run\n', sink=None, duplex=False):
     with tempfile.TemporaryDirectory() as path, socket.socket() as guard:
         root = Path(path)
         key = 'run-1'
         local, remote = socket.socketpair()
         # Keep fd 3 open across the Python launcher closing other descriptors.
         with local, remote:
-            assert 3 in (guard.fileno(), local.fileno(), remote.fileno()) or os.fstat(3)
+            if duplex:
+                channel = dict(stdin=remote)
+            else:
+                assert 3 in (guard.fileno(), local.fileno(), remote.fileno()) or os.fstat(3)
+                channel = dict(stdin=subprocess.PIPE, pass_fds=(3, remote.fileno()),
+                               preexec_fn=lambda: os.dup2(remote.fileno(), 3))
             with subprocess.Popen(['/proc/1/exe', '--supervise', command, str(os.getpid()), root / key,
-                                   '/ql/back/shared/managedExit.cjs'], cwd=root, stdin=subprocess.PIPE,
+                                   '/ql/back/shared/managedExit.cjs'], cwd=root, **channel,
                                   stdout=sink or subprocess.PIPE, stderr=subprocess.PIPE,
-                                  env=dict(os.environ, QL_TRIGGER_ID=key), pass_fds=(3, remote.fileno()),
-                                  preexec_fn=lambda: os.dup2(remote.fileno(), 3)) as child:
+                                  env=dict(os.environ, QL_TRIGGER_ID=key)) as child:
                 remote.close()
                 fields = Path('/proc', str(child.pid), 'stat').read_text().rsplit(') ', 1)[1].split()
                 birth = 'crond:{}:{}:{}'.format(child.pid, fields[19],
@@ -33,7 +37,10 @@ def supervise(command, permit=b'run\n', sink=None):
                 time.sleep(.04)
                 assert not list(root.iterdir()) and child.poll() is None
                 before = time.time_ns() // 1000000
-                stdout, stderr = child.communicate(permit, timeout=12)
+                if duplex:
+                    local.sendall(permit)
+                    local.shutdown(socket.SHUT_WR)
+                stdout, stderr = child.communicate(None if duplex else permit, timeout=12)
                 after = time.time_ns() // 1000000
                 stamp = local.recv(64)
                 if permit != b'run\n':
@@ -55,6 +62,9 @@ def supervise(command, permit=b'run\n', sink=None):
                 return child.returncode, stdout, stderr, (root / 'adopted').exists()
 
 
+supervise('touch forbidden', b'', duplex=True)
+supervise('touch forbidden', b'run\nx', duplex=True)
+assert supervise('test /proc/$$/fd/0 -ef /dev/null && test ! -e /proc/$$/fd/3', duplex=True)[0] == 0
 supervise('touch forbidden', b'')
 supervise('touch forbidden', b'run\nx')
 assert supervise('test ! -e /proc/$$/fd/3 || exit 19; echo out; echo err >&2; exit 17') == (

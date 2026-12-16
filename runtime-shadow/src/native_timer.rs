@@ -470,6 +470,12 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
             guard.check()?;
         }
         let tick = async {
+            // A probe, timer or start stamp can win select! even when
+            // several children have exited. Drain them before flushing
+            // timestamps and deciding whether to reuse a permit.
+            while children.try_join_next().is_some() {
+                settle = true;
+            }
             timings.flush(&mut db)?;
             // Children of a killed worker have no local wait handle. Watch
             // only these inherited identities and stop polling on their exit.
@@ -689,8 +695,6 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
                 Err(e)=>eprintln!("scheduler reload rejected: {e}"),
             },
             _=children.join_next(),if !children.is_empty()=>{
-                // One receipt scan covers the entire completed wave.
-                while children.try_join_next().is_some() {}
                 settle=true;
             },
             _=tokio::time::sleep(Duration::from_millis(delay))=>{}
