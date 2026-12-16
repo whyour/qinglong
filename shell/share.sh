@@ -389,6 +389,11 @@ format_timestamp() {
 
 get_env_array() {
   exported_variables=()
+  # An empty file still enables JS/Python preloads in check_file.
+  # Only skip the export-name parser and its process substitution.
+  if [[ -f $file_env && ! -s $file_env ]]; then
+    return 0
+  fi
   # Preserve the legacy export-line/second-field rules without evaluating values.
   local export_name_program='/^export / { name = $2; sub(/=.*/, "", name); print name }'
   if [[ ${BASH_VERSINFO[0]} -ge 4 ]]; then

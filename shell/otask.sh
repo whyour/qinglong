@@ -99,8 +99,11 @@ append_node_dependency_path() {
 
   local pnpm_global_path
   if [[ -f "$dir_shell/node_path_cache.sh" ]]; then
-    . "$dir_shell/node_path_cache.sh"
-    pnpm_global_path=$(ql_get_node_global_path) || true
+    # Keep the cache helpers in the existing lookup subshell. Long-running
+    # tasks only need the resulting path, not the parsed helper functions.
+    pnpm_global_path=$(
+      . "$dir_shell/node_path_cache.sh" && ql_get_node_global_path
+    ) || true
   else
     pnpm_global_path=$(pnpm root -g 2>/dev/null) || true
   fi
