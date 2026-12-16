@@ -26,9 +26,9 @@ fn signal_name(signal: i32) -> String {
     }
     signals!(
         SIGHUP, SIGINT, SIGQUIT, SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGKILL, SIGUSR1,
-        SIGSEGV, SIGUSR2, SIGPIPE, SIGALRM, SIGTERM, SIGSTKFLT, SIGCHLD, SIGCONT, SIGSTOP,
-        SIGTSTP, SIGTTIN, SIGTTOU, SIGURG, SIGXCPU, SIGXFSZ, SIGVTALRM, SIGPROF, SIGWINCH,
-        SIGIO, SIGPWR, SIGSYS
+        SIGSEGV, SIGUSR2, SIGPIPE, SIGALRM, SIGTERM, SIGSTKFLT, SIGCHLD, SIGCONT, SIGSTOP, SIGTSTP,
+        SIGTTIN, SIGTTOU, SIGURG, SIGXCPU, SIGXFSZ, SIGVTALRM, SIGPROF, SIGWINCH, SIGIO, SIGPWR,
+        SIGSYS
     )
 }
 
@@ -55,6 +55,55 @@ fn shared_log() -> bool {
         && target(1).is_some_and(|file| target(2) == Some(file))
 }
 
+// For a shared append log the supervisor can pump the single pipe itself.
+// Watch the leader too: an adopted child can keep the pipe open while it
+// waits for the leader to be reaped. Never wait for EOF alone in that case.
+fn relay_bound_log(pid: u32, mut pipe: io::PipeReader) -> Option<thread::JoinHandle<()>> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    // SAFETY: pidfd_open takes a pid and flags, and returns an owned fd.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+    if fd >= 0 {
+        let leader = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+        let watch = |fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let mut fds = [watch(pipe.as_raw_fd()), watch(leader.as_raw_fd())];
+        let mut bytes = [0u8; 8192];
+        let mut log = io::stderr().lock();
+        loop {
+            // SAFETY: both descriptors outlive this two-element poll array.
+            if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if fds[0].revents & libc::POLLHUP != 0 {
+                drain(pipe, log);
+                return None;
+            }
+            if fds[1].revents != 0 || fds[0].revents != libc::POLLIN {
+                break;
+            }
+            match pipe.read(&mut bytes) {
+                Ok(0) => return None,
+                Ok(n) => {
+                    if log.write_all(&bytes[..n]).is_err() {
+                        return Some(thread::spawn(move || drain(pipe, io::sink())));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    }
+    // Older kernels, restricted containers, or writers surviving their leader.
+    Some(thread::spawn(move || drain(pipe, io::stderr().lock())))
+}
+
 fn reap_descendants() -> io::Result<()> {
     loop {
         // This is a separate process with no children other than the task.
@@ -73,7 +122,11 @@ fn set_up_child() -> io::Result<()> {
     // Do not let the timing socket or ambient descriptors reach the shell.
     for entry in fs::read_dir("/proc/self/fd")? {
         let entry = entry?;
-        let Some(fd) = entry.file_name().to_str().and_then(|v| v.parse::<i32>().ok()) else {
+        let Some(fd) = entry
+            .file_name()
+            .to_str()
+            .and_then(|v| v.parse::<i32>().ok())
+        else {
             continue;
         };
         if fd >= 3 && unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
@@ -145,11 +198,13 @@ pub(crate) fn run() -> Result<()> {
         );
         libc::close(timing_fd);
     }
-    let stdout = child.stdout.take();
-    let output = thread::spawn(move || match merged {
-        Some(input) => drain(input, io::stderr().lock()),
-        None => drain(stdout.unwrap(), io::stdout().lock()),
-    });
+    let output = match merged {
+        Some(input) => relay_bound_log(child.id(), input),
+        None => child
+            .stdout
+            .take()
+            .map(|stdout| thread::spawn(move || drain(stdout, io::stdout().lock()))),
+    };
     let errors = child
         .stderr
         .take()
@@ -183,7 +238,9 @@ pub(crate) fn run() -> Result<()> {
         }
         thread::sleep(Duration::from_secs(2));
     }
-    let _ = output.join();
+    if let Some(output) = output {
+        let _ = output.join();
+    }
     if let Some(errors) = errors {
         let _ = errors.join();
     }

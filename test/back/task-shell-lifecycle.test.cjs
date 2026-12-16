@@ -365,3 +365,16 @@ test('task wrapper tracks nounset enabled or disabled by a before hook', () => {
     assert.equal(result.stdout.trim(), flag === '-u' ? 'on' : 'off');
   }
 });
+
+test('explicit Bash keeps script paths, duplicates, spaces and empty arguments', (t) => {
+  const f = fixture(t);
+  f.write('check args.sh', 'printf "<%s>\\n" "$0" "$@"; exit 7\n');
+  const single = f.run(['bash', './check args.sh']);
+  assert.match(single.stdout, /<\.\/check args\.sh>/);
+  const args = f.run(['bash', './check args.sh', '', 'x y', './check args.sh']);
+  assert.match(
+    args.stdout,
+    /<\.\/check args\.sh>\n<>\n<x y>\n<\.\/check args\.sh>/,
+  );
+  assert.ok(args.events.includes('STATUS:1:7'));
+});

@@ -224,7 +224,12 @@ handle_log_path "${task_shell_params[@]}"
 if [[ -n $ID && -z ${QL_TRIGGER_ID:-} ]]; then init_execution_id || exit 1; fi
 init_begin_time
 
-eval '. "$dir_shell/otask.sh"' "$cmd" '; task_status=${PIPESTATUS[0]}'
+if [[ -z $cmd ]]; then
+  . "$dir_shell/otask.sh"
+  task_status=$?
+else
+  eval '. "$dir_shell/otask.sh"' "$cmd" '; task_status=${PIPESTATUS[0]}'
+fi
 if [[ -n ${QL_TRIGGER_ID:-} || ${QL_TRIGGER_SOURCE:-} == system ]]; then
   exit "$task_status"
 fi

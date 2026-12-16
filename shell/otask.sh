@@ -286,15 +286,20 @@ run_else() {
       file_param="$saved_file_param"
 
       shift
-      local new_args=()
-      for arg in "$@"; do
-        if [[ "$arg" == "$script_for_dir" ]]; then
-          new_args+=("$adjusted_script")
-        else
-          new_args+=("$arg")
-        fi
-      done
-      set -- "${new_args[@]}"
+      if [[ $# == 1 ]]; then
+        set -- "$adjusted_script"
+      elif [[ $script_for_dir != "$adjusted_script" ]]; then
+        local new_args=()
+        for arg in "$@"; do
+          if [[ "$arg" == "$script_for_dir" ]]; then
+            new_args+=("$adjusted_script")
+          else
+            new_args+=("$arg")
+          fi
+        done
+        set -- "${new_args[@]}"
+        unset new_args
+      fi
     else
       # 没有找到脚本参数，只 cd 到 scripts 目录
       enter_script_workdir true || return $?
@@ -318,6 +323,8 @@ check_file() {
   if [[ -f $file_env ]]; then
     get_env_array
     if [[ $isJsOrPythonFile == 'true' ]]; then
+      # Only the user interpreter should load sitecustomize and run hooks.
+      append_node_dependency_path
       export PREV_NODE_OPTIONS="${NODE_OPTIONS:=}"
       export PREV_PYTHONPATH="${PYTHONPATH:=}"
       if [[ $1 == *.js ]] || [[ $1 == *.ts ]] || [[ $1 == *.mjs ]]; then
@@ -327,10 +334,12 @@ check_file() {
       else
         export PYTHONPATH="${dir_preload}:${dir_config}:${PYTHONPATH}"
       fi
-    else
-      . "$file_env"
+      return 0
     fi
+    . "$file_env"
   fi
+  # Shell exports may change PATH, PNPM_HOME or npm configuration.
+  append_node_dependency_path
 }
 
 check_nounset() {
@@ -374,7 +383,6 @@ main() {
 
 handle_task_start "${task_shell_params[@]}"
 check_file "${task_shell_params[@]}"
-append_node_dependency_path
 if [[ $isJsOrPythonFile == 'false' ]]; then
   run_task_before "${task_shell_params[@]}"
 fi

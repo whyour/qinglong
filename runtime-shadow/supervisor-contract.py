@@ -80,6 +80,18 @@ with tempfile.TemporaryDirectory() as tmp, (Path(tmp) / 'job.log').open('a+b') a
     assert supervise(command, sink=log, duplex=True, combined=True)[0] == 7
     log.seek(0)
     assert log.read() == bytes(262144) + b'tail\n'
+with tempfile.TemporaryDirectory() as tmp, (Path(tmp) / 'job.log').open('a+b') as log:
+    # A descendant may retain both writers while waiting for its parent to
+    # disappear. An EOF-only relay would deadlock before waitpid here.
+    command = ('leader=$$; (while kill -0 "$leader" 2>/dev/null; do sleep .02; done; '
+               'head -c 131072 /dev/zero; echo child >&2; touch adopted) & exit 9')
+    code, _, _, adopted = supervise(command, sink=log, duplex=True, combined=True)
+    assert code == 9 and adopted
+    log.seek(0)
+    assert log.read() == bytes(131072) + b'child\n'
+    assert supervise('exec >/dev/null 2>&1; sleep .1; exit 11',
+                     sink=log, duplex=True, combined=True)[0] == 11
+    assert supervise('kill -TERM $$', sink=log, duplex=True, combined=True)[0] == -signal.SIGTERM
 with open('/dev/full', 'wb') as full:
     assert supervise('head -c 1048576 /dev/zero', sink=full)[0] == 0
 print('Supervisor gate, receipt, descriptors, signal, adopted child and full log sink OK', flush=True)
