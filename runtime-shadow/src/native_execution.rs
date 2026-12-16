@@ -4,7 +4,10 @@ use super::{Result, Selection, Task, now, queue, receipts};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use std::{
     env, fs, io,
-    os::{fd::AsRawFd, unix::net::UnixStream},
+    os::{
+        fd::{AsRawFd, OwnedFd},
+        unix::net::UnixStream,
+    },
     path::{Path, PathBuf},
     process::Stdio,
 };
@@ -74,11 +77,20 @@ impl Gate {
             .and_then(|mut statement| statement.query_row(
                 params![self.id, self.identity], |r| r.get::<_, bool>(0)))
             .unwrap_or(false);
-        let mut input = self.child.stdin.take().unwrap();
-        if allowed && self.deadline.is_none_or(|deadline| now() < deadline) {
-            let _ = input.write_all(b"run\n").await;
+        let permit = allowed && self.deadline.is_none_or(|deadline| now() < deadline);
+        if let Some(mut input) = self.child.stdin.take() {
+            // The Python supervisor still uses a separate permission pipe.
+            if permit {
+                let _ = input.write_all(b"run\n").await;
+            }
+        } else {
+            // EOF seals the exact permission, leaving the read half open
+            // for the timestamp. A dropped gate also closes the socket.
+            if permit {
+                let _ = self.timing.write_all(b"run\n").await;
+            }
+            let _ = self.timing.shutdown().await;
         }
-        drop(input);
         let sender = timings.sender.clone();
         children.spawn(async move {
             let mut stamp = [0; 13];
@@ -213,15 +225,21 @@ pub(super) fn bind(
             .env("QL_SUPERVISOR_LOG_BOUND", "1");
         log_path = Some(name);
     }
-    // SAFETY: dup2 and fcntl are async-signal-safe. The captured socket stays
-    // open through fork, and only its duplicate at descriptor 3 survives exec.
-    unsafe {
-        cmd.pre_exec(move || {
-            if libc::dup2(write.as_raw_fd(), 3) < 0 || libc::fcntl(3, libc::F_SETFD, 0) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
+    if native {
+        // Let std use posix_spawn where supported. A duplex socket avoids
+        // a second pipe and a pre_exec fork of the multi-threaded panel.
+        cmd.stdin(Stdio::from(OwnedFd::from(write)));
+    } else {
+        // SAFETY: dup2 and fcntl are async-signal-safe. The captured socket stays
+        // open through fork, and only its duplicate at descriptor 3 survives exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::dup2(write.as_raw_fd(), 3) < 0 || libc::fcntl(3, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
     let child = cmd.spawn()?;
     let pid = child.id().ok_or("supervisor launch failed")?;

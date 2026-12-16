@@ -5,7 +5,10 @@ use ring::digest::{SHA256, digest};
 use std::{
     env, fs,
     io::{self, Read, Write},
-    os::unix::{fs::OpenOptionsExt, process::ExitStatusExt},
+    os::unix::{
+        fs::{FileTypeExt, OpenOptionsExt},
+        process::ExitStatusExt,
+    },
     path::Path,
     process::{Command, Stdio},
     thread,
@@ -82,6 +85,13 @@ pub(crate) fn run() -> Result<()> {
         return Err("invalid receipt identity".into());
     }
     let birth = queue::identity(std::process::id())?;
+    // New gates pass a duplex socket on stdin. Keep the original pipe
+    // and fd 3 protocol for older launchers. Bash gets /dev/null in both.
+    let timing_fd = if fs::metadata("/proc/self/fd/0")?.file_type().is_socket() {
+        libc::STDIN_FILENO
+    } else {
+        3
+    };
     let mut permission = Vec::new();
     io::stdin().take(5).read_to_end(&mut permission)?;
     if permission != b"run\n" {
@@ -105,8 +115,13 @@ pub(crate) fn run() -> Result<()> {
     let stamp = now().to_string();
     // The parent may have disappeared since authorizing the launch.
     unsafe {
-        libc::send(3, stamp.as_ptr().cast(), stamp.len(), libc::MSG_NOSIGNAL);
-        libc::close(3);
+        libc::send(
+            timing_fd,
+            stamp.as_ptr().cast(),
+            stamp.len(),
+            libc::MSG_NOSIGNAL,
+        );
+        libc::close(timing_fd);
     }
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();

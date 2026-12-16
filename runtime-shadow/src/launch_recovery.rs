@@ -18,6 +18,23 @@ pub(super) fn proof(name: &str) -> Option<(&str, &str)> {
     .then_some((id, hash))
 }
 
+// Linux can reap a child between open(2) and read(2) of its stat file.
+// Treat ESRCH like a missing proc entry only here. Errors reading the
+// boot ID, permission failures and malformed identities remain distinct.
+fn missing_process(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ESRCH)
+}
+
+#[test]
+fn only_absent_proc_entries_prove_exit() {
+    for code in [libc::ESRCH, libc::ENOENT] {
+        assert!(missing_process(&io::Error::from_raw_os_error(code)));
+    }
+    for code in [libc::EACCES, libc::EIO, libc::EINTR] {
+        assert!(!missing_process(&io::Error::from_raw_os_error(code)));
+    }
+}
+
 // A PID alone is never evidence of a process birth. Leave live processes
 // alone even when a file with the expected digest already exists.
 pub(in crate::panel) fn dead_owner(identity: &str) -> io::Result<Option<u32>> {
@@ -39,7 +56,7 @@ pub(in crate::panel) fn dead_owner(identity: &str) -> io::Result<Option<u32>> {
     }
     let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(pid)),
+        Err(e) if missing_process(&e) => return Ok(Some(pid)),
         Err(e) => return Err(e),
     };
     let mut fields = stat
