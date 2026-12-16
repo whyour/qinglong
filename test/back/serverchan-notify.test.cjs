@@ -188,8 +188,7 @@ test('back/services/notify.ts rejects invalid scx-/sctp keys without fallback or
           !err.message.includes(badKey),
           `leaked key in: ${err.message}`,
         );
-        assert.ok(!err.message.includes('ft07.com'));
-        assert.ok(!err.message.includes('ftqq.com'));
+        assert.doesNotMatch(err.message, /(?:ft07|ftqq)\.com/i);
         return true;
       },
     );
@@ -277,8 +276,7 @@ test('sample/notify.js rejects invalid scx-/sctp PUSH_KEYs without HTTP fallback
       !combinedLogs.includes(badKey),
       `leaked key in console log: ${combinedLogs}`,
     );
-    assert.ok(!combinedLogs.includes('ft07.com'));
-    assert.ok(!combinedLogs.includes('ftqq.com'));
+    assert.doesNotMatch(combinedLogs, /(?:ft07|ftqq)\.com/i);
   }
 });
 
