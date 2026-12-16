@@ -378,12 +378,77 @@ pub(crate) async fn serve(path: &Path, scope: &str) -> Result<()> {
     run(path, scope, None).await
 }
 
+// Separate the two states so SQLite can use both partial indexes. The
+// Selection set already deduplicates tasks that still have an active slot.
 fn selection(db: &Connection, scope: &str, all: bool) -> Result<Selection> {
     if !all {
         return selected(scope);
     }
-    Ok(db.prepare("SELECT id FROM Crontabs WHERE id>0 UNION SELECT cron_id FROM CronTriggers WHERE owner='rust-timer' AND state IN ('queued','running')")?
-        .query_map([],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    Ok(db
+        .prepare_cached(
+            "SELECT id FROM Crontabs WHERE id>0
+             UNION ALL SELECT cron_id FROM CronTriggers WHERE owner='rust-timer' AND state='queued'
+             UNION ALL SELECT cron_id FROM CronTriggers WHERE owner='rust-timer' AND state='running'",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+// Check for missing waiters after every settlement. Unary + disqualifies
+// the scheduled_at range index for this NULL check. Otherwise SQLite can
+// visit the entire slot history even when the queued index is empty.
+const MISSING_WAITER: &str = "SELECT EXISTS(
+    SELECT 1 FROM CronTriggers t WHERE t.owner='rust-timer' AND t.state='queued'
+    AND +t.scheduled_at IS NOT NULL AND t.source IN ('node','system','recovery')
+    AND NOT EXISTS(SELECT 1 FROM CronConcurrencyWaiters w WHERE w.trigger_id=t.id))";
+
+const OUTSTANDING: &str = "SELECT
+    EXISTS(SELECT 1 FROM CronTriggers WHERE owner='rust-timer' AND state='queued')
+    OR EXISTS(SELECT 1 FROM CronTriggers WHERE owner='rust-timer' AND state='running')";
+
+#[test]
+fn live_slot_checks_ignore_history_and_preserve_recovery_scope() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(include_str!("panel_schema.sql"))?;
+    db.execute_batch(
+        "INSERT INTO Crontabs(id,name,createdAt,updatedAt) VALUES(1,'one',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+         INSERT INTO CronTriggers(id,cron_id,source,state,owner,observed_at,scheduled_at) VALUES
+         ('old',2,'node','finished','rust-timer',1,1),
+         ('foreign',3,'node','queued','node',1,1);",
+    )?;
+    let exists = |sql| db.query_row(sql, [], |r| r.get::<_, bool>(0));
+    assert!(!exists(MISSING_WAITER)? && !exists(OUTSTANDING)?);
+    assert_eq!(selection(&db, "all", true)?, Selection::from([1]));
+    db.execute_batch(
+        "INSERT INTO CronTriggers(id,cron_id,source,state,owner,observed_at,scheduled_at) VALUES
+         ('manual',1,'manual','queued','rust-timer',1,1),
+         ('missing',4,'node','queued','rust-timer',1,NULL),
+         ('running',5,'node','running','rust-timer',1,1),
+         ('ready',5,'system','queued','rust-timer',1,1);
+         INSERT INTO CronConcurrencyWaiters(trigger_id,token,owner) VALUES('ready','t','worker');",
+    )?;
+    assert_eq!(selection(&db, "all", true)?, Selection::from([1, 4, 5]));
+    assert_eq!(selection(&db, "2", false)?, Selection::from([2]));
+    assert!(!exists(MISSING_WAITER)? && exists(OUTSTANDING)?);
+    db.execute(
+        "UPDATE CronTriggers SET scheduled_at=0,source='recovery' WHERE id='missing'",
+        [],
+    )?;
+    assert!(exists(MISSING_WAITER)?);
+    db.execute(
+        "UPDATE CronTriggers SET state='finished' WHERE state='queued'",
+        [],
+    )?;
+    assert!(!exists(MISSING_WAITER)? && exists(OUTSTANDING)?);
+    let plan = db
+        .prepare(&format!("EXPLAIN QUERY PLAN {MISSING_WAITER}"))?
+        .query_map([], |r| r.get::<_, String>(3))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert!(
+        plan.iter().any(|s| s.contains("cron_trigger_queued_task")),
+        "{plan:?}"
+    );
+    Ok(())
 }
 
 pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> Result<()> {
@@ -554,9 +619,10 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
             if settle {
                 inherited = execution::settle(path, &mut db, &scope, &owner).await?;
                 manual::restore(&mut db, &scope, &owner)?;
-                if db.query_row("SELECT EXISTS(SELECT 1 FROM CronTriggers t WHERE owner='rust-timer' AND state='queued'
-                    AND scheduled_at IS NOT NULL AND source IN ('node','system','recovery')
-                    AND NOT EXISTS(SELECT 1 FROM CronConcurrencyWaiters w WHERE w.trigger_id=t.id))",[],|r|r.get::<_,bool>(0))?{
+                if db
+                    .prepare_cached(MISSING_WAITER)?
+                    .query_row([], |r| r.get::<_, bool>(0))?
+                {
                     let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
                     queue::restore(&tx,&timers.tasks,&timers.tasks,&scope,&owner,now())?;
                     tx.commit()?;
@@ -619,14 +685,7 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
                 && inherited.is_empty()
         });
         if stopping && children.is_empty() && !settle && !cancelling && (!handing_back || drained) {
-            if rollback
-                && db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM CronTriggers
-                WHERE owner='rust-timer' AND state IN ('queued','running'))",
-                    [],
-                    |r| r.get::<_, bool>(0),
-                )?
-            {
+            if rollback && db.query_row(OUTSTANDING, [], |r| r.get::<_, bool>(0))? {
                 return Err("cannot release outstanding Rust triggers".into());
             }
             // Rollback retains the journal until the HTTP loader has also
