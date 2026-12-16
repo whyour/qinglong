@@ -6,11 +6,10 @@ use std::collections::BTreeSet;
 
 fn update_instance(tx: &Transaction, id: &str, status: i32) -> Result<()> {
     let Some((instance, task)) = tx
-        .query_row(
+        .prepare_cached(
             "SELECT instance_id,cron_id FROM CronTriggers WHERE id=?1 AND instance_id IS NOT NULL",
-            [id],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
-        )
+        )?
+        .query_row([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
         .optional()?
     else {
         return Ok(());
@@ -18,18 +17,22 @@ fn update_instance(tx: &Transaction, id: &str, status: i32) -> Result<()> {
     let update = "UPDATE RunningInstances SET status=?1,updatedAt=CURRENT_TIMESTAMP,
  (finished_at,exit_code)=(SELECT finished_at/1000,exit_code FROM CronTriggers WHERE id=?2)
  WHERE cron_id=?3 AND id=?4 AND status=?5";
-    if tx.execute(update, params![status, id, task, instance, 0])? == 0 {
+    if tx
+        .prepare_cached(update)?
+        .execute(params![status, id, task, instance, 0])?
+        == 0
+    {
         if status != 4 {
             tx.execute(update, params![status, id, task, instance, 4])?;
         }
         return Ok(());
     }
     // A newer manual queue token or a replacement run must survive a late exit.
-    let active: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM RunningInstances WHERE cron_id=?1 AND status=0)",
-        [task],
-        |r| r.get(0),
-    )?;
+    let active: bool = tx
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM RunningInstances WHERE cron_id=?1 AND status=0)",
+        )?
+        .query_row([task], |r| r.get(0))?;
     if active {
         tx.execute(
             "UPDATE Crontabs SET status=0,(pid,log_path)=
@@ -38,11 +41,11 @@ fn update_instance(tx: &Transaction, id: &str, status: i32) -> Result<()> {
             [task],
         )?;
     } else {
-        tx.execute(
+        tx.prepare_cached(
             "UPDATE Crontabs SET status=1,pid=NULL,queued_token=NULL WHERE id=?1 AND status=0
  AND log_path IS (SELECT log_path FROM CronTriggers WHERE id=?2)",
-            params![task, id],
-        )?;
+        )?
+        .execute(params![task, id])?;
     }
     Ok(())
 }
@@ -97,9 +100,8 @@ impl Run {
         })
     }
     fn book(&self, tx: &Transaction, id: &str, exit: &Exit, bound: bool) -> Result<()> {
-        tx.execute("INSERT OR IGNORE INTO CronLegacyExitBookings(trigger_id,cron_id,source,started_at,finished_at,outcome,day,bound,stopped)
- VALUES(?1,?2,?3,?4,?5,?6,date(?5/1000,'unixepoch','localtime'),?7,?8)",
- params![id,self.task,self.source,self.start,exit.time,exit.outcome,bound,self.stopped])?;
+        tx.prepare_cached("INSERT OR IGNORE INTO CronLegacyExitBookings(trigger_id,cron_id,source,started_at,finished_at,outcome,day,bound,stopped)
+ VALUES(?1,?2,?3,?4,?5,?6,date(?5/1000,'unixepoch','localtime'),?7,?8)")?.execute(params![id,self.task,self.source,self.start,exit.time,exit.outcome,bound,self.stopped])?;
         Ok(())
     }
     fn credit(&self, tx: &Transaction, id: &str, state: &str, end: i64) -> Result<()> {
@@ -113,25 +115,23 @@ impl Run {
         end: i64,
         elapsed: i64,
     ) -> Result<()> {
-        tx.execute("INSERT INTO CrontabStats(ref_id,date,run_count,success_count,fail_count,total_time,max_time,fixed_max_time,createdAt,updatedAt)
+        tx.prepare_cached("INSERT INTO CrontabStats(ref_id,date,run_count,success_count,fail_count,total_time,max_time,fixed_max_time,createdAt,updatedAt)
  SELECT ?1,date(?2/1000,'unixepoch','localtime'),1,?3,?4,?5,?5,
  CASE WHEN EXISTS(SELECT 1 FROM CronLegacyExitBookings WHERE trigger_id=?6) THEN 0 ELSE ?5 END,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP
  WHERE NOT EXISTS(SELECT 1 FROM CronStatRetention WHERE id=1 AND first_day>date(?2/1000,'unixepoch','localtime'))
  ON CONFLICT(ref_id,date) DO UPDATE SET run_count=COALESCE(run_count,0)+1,
  success_count=COALESCE(success_count,0)+excluded.success_count,fail_count=COALESCE(fail_count,0)+excluded.fail_count,
  total_time=COALESCE(total_time,0)+excluded.total_time,max_time=MAX(COALESCE(max_time,0),excluded.max_time),
- fixed_max_time=MAX(COALESCE(fixed_max_time,max_time,0),excluded.fixed_max_time),updatedAt=excluded.updatedAt",
- params![self.task,end,state=="finished",state=="failed",elapsed,id])?;
-        tx.execute("UPDATE CronLegacyExitBookings SET stopped=?1,stat_id=(SELECT id FROM CrontabStats
+ fixed_max_time=MAX(COALESCE(fixed_max_time,max_time,0),excluded.fixed_max_time),updatedAt=excluded.updatedAt")?.execute(params![self.task,end,state=="finished",state=="failed",elapsed,id])?;
+        tx.prepare_cached("UPDATE CronLegacyExitBookings SET stopped=?1,stat_id=(SELECT id FROM CrontabStats
  WHERE ref_id=?2 AND date=date(?3/1000,'unixepoch','localtime') AND NOT EXISTS
- (SELECT 1 FROM CronStatRetention WHERE id=1 AND first_day>date(?3/1000,'unixepoch','localtime'))) WHERE trigger_id=?4",
- params![state=="stopped",self.task,end,id])?;
+ (SELECT 1 FROM CronStatRetention WHERE id=1 AND first_day>date(?3/1000,'unixepoch','localtime'))) WHERE trigger_id=?4")?.execute(params![state=="stopped",self.task,end,id])?;
         Ok(())
     }
 }
 
 fn reconcile(tx: &Transaction, id: &str, proofs: &mut BTreeSet<Exit>) -> Result<bool> {
-    let mut stmt = tx.prepare(
+    let mut stmt = tx.prepare_cached(
         "SELECT outcome,finished_at FROM CronLegacyExitBookings WHERE trigger_id=?1 AND bound=1
  UNION SELECT outcome,finished_at FROM CronUnmatchedBoundExits WHERE trigger_id=?1",
     )?;
@@ -143,11 +143,9 @@ fn reconcile(tx: &Transaction, id: &str, proofs: &mut BTreeSet<Exit>) -> Result<
     })? {
         proofs.insert(row?);
     }
-    let disputed: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM CronBoundExitConflicts WHERE trigger_id=?1)",
-        [id],
-        |r| r.get(0),
-    )?;
+    let disputed: bool = tx
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM CronBoundExitConflicts WHERE trigger_id=?1)")?
+        .query_row([id], |r| r.get(0))?;
     if !disputed && proofs.len() < 2 {
         return Ok(false);
     }
@@ -182,18 +180,15 @@ pub(super) fn apply(tx: &Transaction, id: &str, e: &Evidence) -> Result<bool> {
     }
     let bound = e.verified.first();
     let legacy = tx
-        .query_row(
+        .prepare_cached(
             "SELECT cron_id,source,started_at,stopped FROM CronLegacyExitBookings
  WHERE trigger_id=?1 AND bound=0",
-            [id],
-            Run::row,
-        )
+        )?
+        .query_row([id], Run::row)
         .optional()?;
-    let exists: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM CronTriggers WHERE id=?1)",
-        [id],
-        |r| r.get(0),
-    )?;
+    let exists: bool = tx
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM CronTriggers WHERE id=?1)")?
+        .query_row([id], |r| r.get(0))?;
     if bound.is_some() && legacy.is_some() {
         withdraw(tx, id)?;
     }
@@ -203,11 +198,10 @@ pub(super) fn apply(tx: &Transaction, id: &str, e: &Evidence) -> Result<bool> {
         };
         tx.execute("INSERT OR IGNORE INTO CronUnmatchedBoundExits(trigger_id,outcome,finished_at) VALUES(?1,?2,?3)",params![id,exit.outcome,exit.time])?;
         let pruned = tx
-            .query_row(
+            .prepare_cached(
                 "SELECT cron_id,source,started_at,0 FROM CronPrunedUnknownRuns WHERE trigger_id=?1",
-                [id],
-                Run::row,
-            )
+            )?
+            .query_row([id], Run::row)
             .optional()?;
         if let Some(run) = legacy.or(pruned) {
             let state = if run.stopped {
@@ -226,9 +220,9 @@ pub(super) fn apply(tx: &Transaction, id: &str, e: &Evidence) -> Result<bool> {
         }
         return Ok(true);
     }
-    let row=tx.query_row("SELECT cron_id,source,started_at,COALESCE(stop_requested,0),state,finished_at,exit_code,
+    let row=tx.prepare_cached("SELECT cron_id,source,started_at,COALESCE(stop_requested,0),state,finished_at,exit_code,
  COALESCE(stop_exit_verified,0),stop_exit_at FROM CronTriggers
- WHERE id=?1 AND counted=0 AND owner IS NOT NULL AND started_at IS NOT NULL",[id],|r|Ok((Run::row(r)?,r.get::<_,String>(4)?,r.get::<_,Option<i64>>(5)?,r.get::<_,Option<i64>>(6)?,r.get::<_,bool>(7)?,r.get::<_,Option<i64>>(8)?))).optional()?;
+ WHERE id=?1 AND counted=0 AND owner IS NOT NULL AND started_at IS NOT NULL")?.query_row([id],|r|Ok((Run::row(r)?,r.get::<_,String>(4)?,r.get::<_,Option<i64>>(5)?,r.get::<_,Option<i64>>(6)?,r.get::<_,bool>(7)?,r.get::<_,Option<i64>>(8)?))).optional()?;
     let Some((run, state, end, code, verified, stop_time)) = row else {
         let counted: bool =
             tx.query_row("SELECT counted FROM CronTriggers WHERE id=?1", [id], |r| {
@@ -255,11 +249,10 @@ pub(super) fn apply(tx: &Transaction, id: &str, e: &Evidence) -> Result<bool> {
                 }
             }
             run.book(tx, id, exit, bound.is_some())?;
-            tx.execute("DELETE FROM CronExitObservations WHERE trigger_id=?1", [id])?;
-            tx.execute(
-                "DELETE FROM CronUnmatchedBoundExits WHERE trigger_id=?1",
-                [id],
-            )?;
+            tx.prepare_cached("DELETE FROM CronExitObservations WHERE trigger_id=?1")?
+                .execute([id])?;
+            tx.prepare_cached("DELETE FROM CronUnmatchedBoundExits WHERE trigger_id=?1")?
+                .execute([id])?;
             if run.stopped {
                 ("stopped", exit.time, exit.code(), Some("cancelled"))
             } else if exit.code() == Some(0) {
@@ -271,11 +264,12 @@ pub(super) fn apply(tx: &Transaction, id: &str, e: &Evidence) -> Result<bool> {
         if run.stopped&&tx.execute("UPDATE CronTriggers SET stop_exit_at=?1,exit_code=?2,stop_exit_verified=1
  WHERE id=?3 AND state='running' AND instance_id IN(SELECT instance_id FROM CronStopRequests WHERE targets IS NOT NULL AND signalled=1)",
  params![time,code,id])?>0{return Ok(false)}
-        let changed = tx.execute(
-            "UPDATE CronTriggers SET state=?1,finished_at=?2,exit_code=?3,reason=?4
+        let changed = tx
+            .prepare_cached(
+                "UPDATE CronTriggers SET state=?1,finished_at=?2,exit_code=?3,reason=?4
  WHERE id=?5 AND state IN('running','queued','unknown') AND counted=0",
-            params![outcome, time, code, reason, id],
-        )?;
+            )?
+            .execute(params![outcome, time, code, reason, id])?;
         if changed != 1 {
             return Ok(false);
         }
@@ -340,15 +334,15 @@ fn settle(
         },
     )?;
     if changed {
-        tx.execute(
+        tx.prepare_cached(
             "UPDATE Crontabs SET last_running_time=?1 WHERE id=?2 AND last_execution_time=?3 AND
  (last_instance_id=(SELECT instance_id FROM CronTriggers WHERE id=?4) OR
  (last_instance_id IS NULL AND (SELECT instance_id FROM CronTriggers WHERE id=?4)=
  (SELECT id FROM RunningInstances WHERE cron_id=?2 ORDER BY started_at DESC,id DESC LIMIT 1)))",
-            params![elapsed / 1000, run.task, run.start / 1000, id],
-        )?;
+        )?
+        .execute(params![elapsed / 1000, run.task, run.start / 1000, id])?;
     }
-    if tx.execute("UPDATE CronTriggers SET counted=1,exit_pending=NULL WHERE id=?1 AND counted=0 AND started_at IS NOT NULL AND state IN('finished','failed','stopped')",[id])?==1{
+    if tx.prepare_cached("UPDATE CronTriggers SET counted=1,exit_pending=NULL WHERE id=?1 AND counted=0 AND started_at IS NOT NULL AND state IN('finished','failed','stopped')")?.execute([id])?==1{
  run.credit_duration(tx,id,state,time,elapsed)?;
  }
     Ok(true)

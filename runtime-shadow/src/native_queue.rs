@@ -58,15 +58,13 @@ pub(super) fn publish(
     {
         return Ok(());
     }
-    if tx.execute(
-        "INSERT INTO CronTriggers(id,cron_id,source,state,owner,observed_at,queued_at,scheduled_at)
+    if tx.prepare_cached("INSERT INTO CronTriggers(id,cron_id,source,state,owner,observed_at,queued_at,scheduled_at)
  VALUES(?1,?2,?3,'queued','rust-timer',?4,?4,?5)
  ON CONFLICT(id) DO UPDATE SET state='queued',source='recovery',owner='rust-timer',
  reason=NULL,resume_pending=NULL,finished_at=NULL,queued_at=excluded.queued_at,
  dequeued_at=NULL,queue_live_context=NULL,queue_context=NULL
  WHERE excluded.source='recovery' AND state='skipped' AND reason='restart' AND started_at IS NULL
- AND COALESCE(stop_requested,0)=0 AND command_identity IS NULL AND process_identity IS NULL",
-        params![id, task.id, source, queued, slot],
+ AND COALESCE(stop_requested,0)=0 AND command_identity IS NULL AND process_identity IS NULL")?.execute(params![id, task.id, source, queued, slot],
     )? == 0
     {
         return Ok(());
@@ -361,8 +359,7 @@ pub(super) async fn pump(
     if let Some(ctx) = view.context.as_ref()
         && view.stale.is_empty()
     {
-        let changes: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM CronConcurrencyWaiters w
+        let changes: bool = db.prepare_cached("SELECT EXISTS(SELECT 1 FROM CronConcurrencyWaiters w
  LEFT JOIN CronTriggers t ON t.id=w.trigger_id LEFT JOIN Crontabs c ON c.id=t.cron_id
  WHERE w.owner=?1 AND (t.state IS NOT 'queued' OR COALESCE(t.stop_requested,0)<>0 OR c.id IS NULL
  OR t.queue_live_context IS NOT ?2 OR (t.source IN ('manual','boot') AND NOT EXISTS(
@@ -370,8 +367,7 @@ pub(super) async fn pump(
  AND json_extract(m.snapshot,'$.recovery_from') IS c.recovery_from AND json_extract(m.snapshot,'$.isDisabled') IS c.isDisabled
  AND (c.allow_multiple_instances=1 OR c.queued_token=m.token)))
  OR (t.source NOT IN ('manual','boot') AND (c.isDisabled=1 OR t.queued_at<COALESCE(c.recovery_from,0)
- OR (c.max_queue_wait>0 AND t.queued_at+c.max_queue_wait*1000<=?3)))))",
-            params![owner, ctx, now()],
+ OR (c.max_queue_wait>0 AND t.queued_at+c.max_queue_wait*1000<=?3)))))")?.query_row(params![owner, ctx, now()],
             |r| r.get(0),
         )?;
         if !changes {
@@ -386,8 +382,8 @@ pub(super) async fn pump(
             params![id, key],
         )?;
     }
-    tx.execute("DELETE FROM CronConcurrencyWaiters WHERE owner=?1 AND NOT EXISTS(SELECT 1 FROM CronTriggers
- WHERE id=trigger_id AND state='queued' AND COALESCE(stop_requested,0)=0)",[owner])?;
+    tx.prepare_cached("DELETE FROM CronConcurrencyWaiters WHERE owner=?1 AND NOT EXISTS(SELECT 1 FROM CronTriggers
+ WHERE id=trigger_id AND state='queued' AND COALESCE(stop_requested,0)=0)")?.execute([owner])?;
     let mut ready = ready_waiters(&tx, now())?;
     if super::production::enabled() && !super::production::returning() {
         promote_waiter(&mut ready, view.free, owner);
@@ -466,12 +462,12 @@ pub(super) async fn pump(
         }
         let task = task.unwrap();
         if !task.multiple
-            && tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM CronTriggers WHERE cron_id=?1 AND state='running')
+            && tx
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM CronTriggers WHERE cron_id=?1 AND state='running')
  OR EXISTS(SELECT 1 FROM Crontabs WHERE id=?1 AND status IN (0,3) AND pid>0)",
-                [cron],
-                |r| r.get::<_, bool>(0),
-            )?
+                )?
+                .query_row([cron], |r| r.get::<_, bool>(0))?
         {
             skip(&tx, &id, "overlap")?;
             if is_manual {

@@ -406,6 +406,9 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
     let owner = queue::identity(std::process::id())?;
     let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     db.busy_timeout(Duration::from_secs(2))?;
+    // Only the scheduler's single writer keeps the hot admission, binding
+    // and receipt statements. Each use still reads the current transaction.
+    db.set_prepared_statement_cache_capacity(48);
     db.execute_batch("PRAGMA synchronous=EXTRA; PRAGMA foreign_keys=ON;")?;
     let mut hup = signal(SignalKind::hangup())?;
     let mut term = signal(SignalKind::terminate())?;
@@ -419,7 +422,7 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
     production::retire(&db, &paths.db)?;
     let mut daemon: Option<production::Daemon> = None;
     let mut scope = selection(&db, spec, all)?;
-    let mut inherited = execution::settle(path, &mut db, &scope, &owner)?;
+    let mut inherited = execution::settle(path, &mut db, &scope, &owner).await?;
     let mut timers = Timers::load(&mut db, &scope, &owner, &Timers::default(), all)?;
     manual::restore(&mut db, &scope, &owner)?;
     let mut subscriptions = crate::panel::operations::subscriptions::Worker::start(&mut db, path)?;
@@ -543,7 +546,7 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
                 settle |= cancelling;
             }
             if settle {
-                inherited = execution::settle(path, &mut db, &scope, &owner)?;
+                inherited = execution::settle(path, &mut db, &scope, &owner).await?;
                 manual::restore(&mut db, &scope, &owner)?;
                 if db.query_row("SELECT EXISTS(SELECT 1 FROM CronTriggers t WHERE owner='rust-timer' AND state='queued'
                     AND scheduled_at IS NOT NULL AND source IN ('node','system','recovery')

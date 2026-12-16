@@ -597,11 +597,10 @@ impl Batch {
             if let Some(scope) = scope {
                 use rusqlite::OptionalExtension;
                 let task = tx
-                    .query_row(
+                    .prepare_cached(
                         "SELECT cron_id FROM CronTriggers WHERE id=?1 AND owner='rust-timer'",
-                        [&witness.id],
-                        |r| r.get::<_, i64>(0),
-                    )
+                    )?
+                    .query_row([&witness.id], |r| r.get::<_, i64>(0))
                     .optional()?;
                 if !task.is_some_and(|id| scope.contains(&id)) {
                     continue;

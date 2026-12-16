@@ -156,10 +156,9 @@ pub(super) fn bind(
         return Err("invalid slot identity".into());
     }
     let start = now();
-    let queued:i64=tx.query_row("UPDATE CronTriggers SET state='running',started_at=?2,
+    let queued:i64=tx.prepare_cached("UPDATE CronTriggers SET state='running',started_at=?2,
  dequeued_at=CASE WHEN queued_at<=?2 THEN ?2 END,queue_live_context=NULL
- WHERE id=?1 AND owner='rust-timer' AND state='queued' AND COALESCE(stop_requested,0)=0 RETURNING queued_at",
- params![id,start],|r|r.get(0))?;
+ WHERE id=?1 AND owner='rust-timer' AND state='queued' AND COALESCE(stop_requested,0)=0 RETURNING queued_at")?.query_row(params![id,start],|r|r.get(0))?;
     let (read, write) = UnixStream::pair()?;
     read.set_nonblocking(true)?;
     let timing = tokio::net::UnixStream::from_std(read)?;
@@ -227,30 +226,28 @@ pub(super) fn bind(
     let child = cmd.spawn()?;
     let pid = child.id().ok_or("supervisor launch failed")?;
     let identity = queue::identity(pid)?;
-    tx.execute("INSERT INTO CronConcurrencyLeases(trigger_id,token,owner,command_identity) VALUES(?1,?2,?3,?4)",params![id,key,owner,identity])?;
+    tx.prepare_cached("INSERT INTO CronConcurrencyLeases(trigger_id,token,owner,command_identity) VALUES(?1,?2,?3,?4)")?.execute(params![id,key,owner,identity])?;
     let seconds = start / 1000;
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO RunningInstances(cron_id,pid,started_at,status,createdAt,updatedAt)
  VALUES(?1,?2,?3,0,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
-        params![task.id, pid, seconds],
-    )?;
+    )?
+    .execute(params![task.id, pid, seconds])?;
     let instance = tx.last_insert_rowid();
-    tx.execute("UPDATE CronTriggers SET command_identity=?2,process_identity=?2,instance_id=?3 WHERE id=?1",params![id,identity,instance])?;
-    tx.execute("UPDATE Crontabs SET last_instance_id=?2,last_execution_time=?3,last_running_time=NULL
- WHERE id=?1 AND (last_execution_time IS NULL OR last_execution_time<?3 OR (last_execution_time=?3 AND (last_instance_id IS NULL OR last_instance_id<?2)))",
- params![task.id,instance,seconds])?;
-    tx.execute(
+    tx.prepare_cached("UPDATE CronTriggers SET command_identity=?2,process_identity=?2,instance_id=?3 WHERE id=?1")?.execute(params![id,identity,instance])?;
+    tx.prepare_cached("UPDATE Crontabs SET last_instance_id=?2,last_execution_time=?3,last_running_time=NULL
+ WHERE id=?1 AND (last_execution_time IS NULL OR last_execution_time<?3 OR (last_execution_time=?3 AND (last_instance_id IS NULL OR last_instance_id<?2)))")?.execute(params![task.id,instance,seconds])?;
+    tx.prepare_cached(
         "UPDATE Crontabs SET status=0,pid=?2,log_path=NULL WHERE id=?1 AND status IS NOT 3",
-        params![task.id, pid],
-    )?;
+    )?
+    .execute(params![task.id, pid])?;
     if let Some(name) = log_path {
         tx.prepare_cached("UPDATE RunningInstances SET log_path=?2 WHERE id=?1")?
             .execute(params![instance, name])?;
         tx.prepare_cached("UPDATE CronTriggers SET log_path=?2 WHERE id=?1")?
             .execute(params![id, name])?;
-        tx.execute("UPDATE Crontabs SET status=0,pid=?2,log_path=?3,updatedAt=CURRENT_TIMESTAMP WHERE id=?1
-            AND (status IS NOT 3 OR queued_token=(SELECT token FROM CronManualSubmissions WHERE trigger_id=?4))",
-            params![task.id,pid,name,id])?;
+        tx.prepare_cached("UPDATE Crontabs SET status=0,pid=?2,log_path=?3,updatedAt=CURRENT_TIMESTAMP WHERE id=?1
+            AND (status IS NOT 3 OR queued_token=(SELECT token FROM CronManualSubmissions WHERE trigger_id=?4))")?.execute(params![task.id,pid,name,id])?;
     }
     Ok(Gate {
         child,
@@ -261,21 +258,27 @@ pub(super) fn bind(
     })
 }
 
-pub(super) fn settle(
+pub(super) async fn settle(
     path: &Path,
     db: &mut Connection,
     scope: &Selection,
     owner: &str,
 ) -> Result<Vec<String>> {
-    retry_unstable_batch(|| settle_attempt(path, db, scope, owner))
+    retry_unstable_batch(|| settle_attempt(path, db, scope, owner)).await
 }
 
 // A concurrent publisher can change the witness set before COMMIT. Drop
 // the entire attempt (including its write transaction and directory lock)
 // and rescan before declaring the scheduler unavailable. Other errors and
 // persistent churn must still reach the normal unhealthy/backoff path.
-fn retry_unstable_batch<T>(mut attempt: impl FnMut() -> Result<Option<T>>) -> Result<T> {
-    for _ in 0..3 {
+async fn retry_unstable_batch<T>(mut attempt: impl FnMut() -> Result<Option<T>>) -> Result<T> {
+    // An overlapping publication can expose a pending file followed by
+    // its canonical link. Give the publisher a turn outside both locks.
+    // Never retry a failed COMMIT or wait after the final attempt.
+    for delay_ms in [0, 2, 4] {
+        if delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
         if let Some(value) = attempt()? {
             return Ok(value);
         }
@@ -294,7 +297,7 @@ fn settle_attempt(
     let batch =
         receipts::Batch::filtered(&tx, path.parent().ok_or("invalid database")?, Some(scope))?;
     let gates = batch.native_gates(&tx, scope)?;
-    let rows=tx.prepare("SELECT id,cron_id,command_identity,COALESCE(stop_requested,0),
+    let rows=tx.prepare_cached("SELECT id,cron_id,command_identity,COALESCE(stop_requested,0),
  NOT EXISTS(SELECT 1 FROM CronConcurrencyLeases l WHERE l.trigger_id=t.id AND l.owner=?1) FROM CronTriggers t
  WHERE owner='rust-timer' AND state='running' AND command_identity IS NOT NULL
  AND NOT EXISTS(SELECT 1 FROM CronStopRequests s WHERE s.instance_id=t.instance_id AND s.targets IS NOT NULL)")?
@@ -321,39 +324,50 @@ fn settle_attempt(
     Ok(Some(inherited))
 }
 
-#[test]
-fn retry_only_uncommitted_receipts() -> Result<()> {
+#[tokio::test]
+async fn retry_only_uncommitted_receipts() -> Result<()> {
     let mut db = Connection::open_in_memory()?;
     db.execute("CREATE TABLE attempts(n INTEGER)", [])?;
     let mut tries = 0;
-    retry_unstable_batch(|| {
-        tries += 1;
-        let tx = db.transaction()?;
-        tx.execute("INSERT INTO attempts VALUES(?1)", [tries])?;
-        if tries == 1 {
-            tx.rollback()?;
-            return Ok(None);
-        }
-        tx.commit()?;
-        Ok(Some(()))
-    })?;
+    {
+        let mut scan = std::pin::pin!(retry_unstable_batch(|| {
+            tries += 1;
+            let tx = db.transaction()?;
+            tx.execute("INSERT INTO attempts VALUES(?1)", [tries])?;
+            if tries == 1 {
+                tx.rollback()?;
+                return Ok(None);
+            }
+            tx.commit()?;
+            Ok(Some(()))
+        }));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(scan.as_mut().poll(&mut cx).is_pending());
+        scan.await?;
+    }
     let rows: (i32, i32) = db.query_row("SELECT count(*), max(n) FROM attempts", [], |r| {
         Ok((r.get(0)?, r.get(1)?))
     })?;
     assert_eq!(rows, (1, 2));
     tries = 0;
-    assert!(retry_unstable_batch::<()>(|| {
-        tries += 1;
-        Ok(None)
-    })
-    .is_err());
+    assert!(
+        retry_unstable_batch::<()>(|| {
+            tries += 1;
+            Ok(None)
+        })
+        .await
+        .is_err()
+    );
     assert_eq!(tries, 3);
     tries = 0;
-    assert!(retry_unstable_batch::<()>(|| {
-        tries += 1;
-        Err("hard error".into())
-    })
-    .is_err());
+    assert!(
+        retry_unstable_batch::<()>(|| {
+            tries += 1;
+            Err("hard error".into())
+        })
+        .await
+        .is_err()
+    );
     assert_eq!(tries, 1);
     Ok(())
 }
