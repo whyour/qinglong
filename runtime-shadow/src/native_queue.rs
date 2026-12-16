@@ -336,6 +336,45 @@ fn promote_waiter(ready: &mut [Waiter], free: usize, owner: &str) {
     }
 }
 
+// After a stall, two periods of a single job may both be in the
+// admission window. Binding the first would make the second immediately
+// conflict before either gate opens. Give that position to the next
+// distinct eligible job, if any. Every job still goes through the same
+// live overlap, deadline and revision checks below.
+fn spread_periods(ready: &mut [Waiter], free: usize, owner: &str) {
+    if free < 2
+        || free >= ready.len()
+        || ready[..free].iter().all(|w| w.queued == ready[0].queued)
+        || ready.iter().any(|w| w.worker != owner)
+    {
+        return;
+    }
+
+    let mut selected = BTreeMap::new();
+    let (admitted, rest) = ready.split_at_mut(free);
+    let mut repeats = Vec::new();
+    for (i, w) in admitted.iter().enumerate() {
+        if let Some(slot) = w.slot {
+            let (queued, previous) = *selected.entry(w.cron).or_insert((w.queued, slot));
+            if w.queued > queued && slot > previous {
+                repeats.push(i);
+            }
+        }
+    }
+    let mut candidates = rest.iter_mut();
+    for pos in repeats {
+        for w in candidates.by_ref() {
+            if let Some(slot) = w.slot
+                && let std::collections::btree_map::Entry::Vacant(entry) = selected.entry(w.cron)
+            {
+                entry.insert((w.queued, slot));
+                std::mem::swap(&mut admitted[pos], w);
+                break;
+            }
+        }
+    }
+}
+
 fn pending(db: &Connection, owner: &str) -> Result<bool> {
     Ok(db
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM CronConcurrencyWaiters WHERE owner=?1)")?
@@ -387,6 +426,7 @@ pub(super) async fn pump(
     let mut ready = ready_waiters(&tx, now())?;
     if super::production::enabled() && !super::production::returning() {
         promote_waiter(&mut ready, view.free, owner);
+        spread_periods(&mut ready, view.free, owner);
     }
     let mut live = BTreeMap::new();
     let mut free = view.free;
@@ -527,6 +567,57 @@ mod fairness_tests {
         let mut ready = ready_waiters(db, 100000)?;
         promote_waiter(&mut ready, free, "owner");
         Ok(ready.iter().map(|w| w.cron).collect())
+    }
+
+    #[test]
+    fn spread_only_separately_queued_periods_with_alternatives() -> Result<()> {
+        let db = fixture()?;
+        db.execute_batch(
+            "UPDATE CronTriggers SET source='manual' WHERE id='job3';
+             UPDATE CronTriggers SET source='recovery' WHERE id='job4';",
+        )?;
+        let order = |free, queued, slot, owner: &str| -> Result<Vec<String>> {
+            let mut ready = ready_waiters(&db, 100000)?;
+            ready[1].cron = ready[0].cron;
+            ready[1].queued = queued;
+            ready[1].slot = slot;
+            ready[5].worker = owner.into();
+            spread_periods(&mut ready, free, "owner");
+            Ok(ready.into_iter().map(|w| w.id).collect())
+        };
+        let original = ["job1", "job2", "job3", "job4", "job5", "job6"];
+        // Manual and recovery positions cannot be borrowed.
+        assert_eq!(
+            order(2, 99900, Some(99900), "owner")?,
+            ["job1", "job5", "job3", "job4", "job2", "job6"]
+        );
+        for free in [0, 1, 6, 7] {
+            assert_eq!(order(free, 99900, Some(99900), "owner")?, original);
+        }
+        assert_eq!(order(2, 99900, Some(99900), "foreign")?, original);
+        assert_eq!(order(2, 99900, None, "owner")?, original);
+        assert_eq!(order(2, 99000, Some(99900), "owner")?, original);
+        assert_eq!(order(2, 99900, Some(99000), "owner")?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn a_backlog_cannot_borrow_the_same_alternative_twice() -> Result<()> {
+        let db = fixture()?;
+        let mut ready = ready_waiters(&db, 100000)?;
+        for (i, job) in ready.iter_mut().enumerate() {
+            job.cron = [1, 2, 1, 2, 3, 3][i];
+            job.queued += i as i64;
+            job.slot = Some(job.queued);
+        }
+        spread_periods(&mut ready, 4, "owner");
+        assert_eq!(
+            ready.iter().map(|w| w.cron).collect::<Vec<_>>(),
+            [1, 2, 3, 2, 1, 3]
+        );
+        assert_eq!(ready[2].id, "job5");
+        assert_eq!(ready[3].id, "job4");
+        Ok(())
     }
 
     #[test]
