@@ -342,3 +342,26 @@ for (const mode of ['desi', 'conc']) {
     assert.ok(r.events.includes(`STATUS:1:${mode === 'desi' ? 124 : 0}`));
   });
 }
+
+test('task wrapper tracks nounset enabled or disabled by a before hook', () => {
+  for (const flag of ['+u', '-u']) {
+    const result = spawnSync(
+      '/bin/bash',
+      [
+        '-ec',
+        [
+          extract(taskSource, 'check_nounset'),
+          'set_u_on=false',
+          'set ' + flag,
+          'check_nounset',
+          '[[ $- != *u* ]]',
+          'if [[ $set_u_on == true ]]; then set -u; fi',
+          'if [[ $- == *u* ]]; then echo on; else echo off; fi',
+        ].join('\n'),
+      ],
+      { encoding: 'utf8' },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), flag === '-u' ? 'on' : 'off');
+  }
+});

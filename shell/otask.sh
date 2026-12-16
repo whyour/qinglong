@@ -331,14 +331,11 @@ check_file() {
 }
 
 check_nounset() {
-  local output=$(set -o)
-  while read -r line; do
-    if [[ "$line" =~ "nounset" ]] && [[ "$line" =~ "on" ]]; then
-      set_u_on="true"
-      set +u
-      break
-    fi
-  done <<<"$output"
+  # Bash already exposes the active options, including hook changes.
+  if [[ $- == *u* ]]; then
+    set_u_on="true"
+    set +u
+  fi
 }
 
 main() {

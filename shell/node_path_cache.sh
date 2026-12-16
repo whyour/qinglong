@@ -139,7 +139,9 @@ ql_refresh_node_global_path() (
 )
 
 ql_get_node_global_path() {
-  if [[ "${QL_NODE_PATH_CACHE:-1}" == 0 ]]; then
+  # Without Node the cache key cannot be built. Avoid three subshells
+  # while preserving the fallback for standalone pnpm executables.
+  if [[ "${QL_NODE_PATH_CACHE:-1}" == 0 ]] || ! type -P node &>/dev/null; then
     pnpm root -g 2>/dev/null
     return $?
   fi
