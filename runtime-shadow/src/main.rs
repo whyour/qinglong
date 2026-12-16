@@ -101,6 +101,36 @@ fn record(row: &Row<'_>) -> rusqlite::Result<Value> {
 
 type ApiResult = Result<PanelJson, StatusCode>;
 
+#[derive(Debug, PartialEq)]
+enum ReadRefusal {
+    Busy,
+    QueueFull,
+    Timeout,
+    Closed,
+}
+
+impl ReadRefusal {
+    fn status(self, operation: &'static str) -> StatusCode {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Count each cause independently. Avoid logging user data or flooding
+        // stderr during a prolonged outage. The operation is a Rust type name.
+        static FULL: AtomicUsize = AtomicUsize::new(0);
+        static TIMEOUT: AtomicUsize = AtomicUsize::new(0);
+        static CLOSED: AtomicUsize = AtomicUsize::new(0);
+        let counter = match self {
+            Self::Busy => return StatusCode::SERVICE_UNAVAILABLE,
+            Self::QueueFull => &FULL,
+            Self::Timeout => &TIMEOUT,
+            Self::Closed => &CLOSED,
+        };
+        let n = counter.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        if n.is_power_of_two() {
+            eprintln!("standalone read refused cause={self:?} total={n} operation={operation}");
+        }
+        StatusCode::SERVICE_UNAVAILABLE
+    }
+}
+
 // Keep a short, bounded FIFO for standalone reads only. The queue holds
 // neither a SQLite connection nor a blocking worker. A cancelled request
 // drops both its waiting permit and its reservation on the work semaphore.
@@ -108,19 +138,24 @@ async fn read_slot(
     slots: Arc<Semaphore>,
     waiting: Option<&Semaphore>,
     timeout: Duration,
-) -> Result<tokio::sync::OwnedSemaphorePermit, StatusCode> {
-    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
-    if let Ok(slot) = slots.clone().try_acquire_owned() {
-        return Ok(slot);
+) -> Result<tokio::sync::OwnedSemaphorePermit, ReadRefusal> {
+    use tokio::sync::TryAcquireError;
+    match slots.clone().try_acquire_owned() {
+        Ok(slot) => return Ok(slot),
+        Err(TryAcquireError::Closed) => return Err(ReadRefusal::Closed),
+        Err(TryAcquireError::NoPermits) => {}
     }
     let _waiting = waiting
-        .ok_or(unavailable)?
+        .ok_or(ReadRefusal::Busy)?
         .try_acquire()
-        .map_err(|_| unavailable)?;
+        .map_err(|e| match e {
+            TryAcquireError::NoPermits => ReadRefusal::QueueFull,
+            TryAcquireError::Closed => ReadRefusal::Closed,
+        })?;
     tokio::time::timeout(timeout, slots.acquire_owned())
         .await
-        .map_err(|_| unavailable)?
-        .map_err(|_| unavailable)
+        .map_err(|_| ReadRefusal::Timeout)?
+        .map_err(|_| ReadRefusal::Closed)
 }
 
 #[cfg(test)]
@@ -130,11 +165,10 @@ async fn standalone_read_pressure_stays_bounded() {
     let queue = Semaphore::new(1);
     let held = slots.clone().acquire_owned().await.unwrap();
     let timeout = Duration::from_secs(1);
-    let refused = StatusCode::SERVICE_UNAVAILABLE;
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     assert_eq!(
         read_slot(slots.clone(), None, timeout).await.unwrap_err(),
-        refused
+        ReadRefusal::Busy
     );
     let mut first = Box::pin(read_slot(slots.clone(), Some(&queue), timeout));
     assert!(first.as_mut().poll(&mut cx).is_pending());
@@ -143,7 +177,7 @@ async fn standalone_read_pressure_stays_bounded() {
         read_slot(slots.clone(), Some(&queue), timeout)
             .await
             .unwrap_err(),
-        refused
+        ReadRefusal::QueueFull
     );
     drop(first);
     assert_eq!(queue.available_permits(), 1);
@@ -151,7 +185,7 @@ async fn standalone_read_pressure_stays_bounded() {
         read_slot(slots.clone(), Some(&queue), Duration::ZERO)
             .await
             .unwrap_err(),
-        refused
+        ReadRefusal::Timeout
     );
     let mut next = Box::pin(read_slot(slots.clone(), Some(&queue), timeout));
     assert!(next.as_mut().poll(&mut cx).is_pending());
@@ -161,6 +195,22 @@ async fn standalone_read_pressure_stays_bounded() {
     assert_eq!(slots.available_permits(), 0);
     drop(active);
     assert_eq!(slots.available_permits(), 1);
+    slots.close();
+    assert_eq!(
+        read_slot(slots.clone(), Some(&queue), timeout)
+            .await
+            .unwrap_err(),
+        ReadRefusal::Closed
+    );
+    assert_eq!(queue.available_permits(), 1);
+    for why in [
+        ReadRefusal::Busy,
+        ReadRefusal::QueueFull,
+        ReadRefusal::Timeout,
+        ReadRefusal::Closed,
+    ] {
+        assert_eq!(why.status("test"), StatusCode::SERVICE_UNAVAILABLE);
+    }
 }
 
 impl Database {
@@ -176,7 +226,8 @@ impl Database {
             // Do not expire their successors halfway through that budget.
             READ_BUSY_TIMEOUT,
         )
-        .await?;
+        .await
+        .map_err(|reason| reason.status(std::any::type_name::<F>()))?;
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
@@ -256,10 +307,19 @@ fn main() -> Result<(), Box<dyn Error>> {
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--supervise")) {
         return panel::native::supervisor::run().map_err(|e| e.to_string().into());
     }
-    let mut builder = tokio::runtime::Builder::new_current_thread();
-    if bootstrap::enabled()
-        && env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--http"))
-    {
+    let standalone = bootstrap::enabled()
+        && env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--http"));
+    // The main block_on thread owns the scheduler's non-Send SQLite state.
+    // One worker keeps HTTP, timers and child notifications moving while a
+    // scheduler transaction or a receipt publication waits for the filesystem.
+    let mut builder = if standalone {
+        let mut runtime = tokio::runtime::Builder::new_multi_thread();
+        runtime.worker_threads(1);
+        runtime
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+    };
+    if standalone {
         // Four database readers can be waiting on SQLite. Leave capacity
         // for filesystem work and other handlers even on one-CPU hosts.
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
@@ -392,7 +452,21 @@ async fn run_panel() -> Result<(), Box<dyn Error>> {
             let selection = env::var("QL_RUST_CRON_IDS")?;
             let scheduler = panel::native::run(&path, &selection, Some(inbox));
             tokio::try_join!(
-                async { server.await.map_err(|e| e.to_string()) },
+                async {
+                    if !bootstrap::enabled() {
+                        return server.await.map_err(|e| e.to_string());
+                    }
+                    // Dropping this branch on startup failure also aborts the
+                    // listener. A detached server must not outlive the panel.
+                    let mut serving = tokio::task::JoinSet::new();
+                    serving.spawn(async move { server.await });
+                    serving
+                        .join_next()
+                        .await
+                        .expect("one HTTP listener")
+                        .map_err(|e| e.to_string())?
+                        .map_err(|e| e.to_string())
+                },
                 async { scheduler.await.map_err(|e| e.to_string()) },
                 async {
                     panel::operations::system::release::confirm(control)
