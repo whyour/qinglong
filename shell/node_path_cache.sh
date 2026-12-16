@@ -5,7 +5,9 @@
 # pnpm accepts mixed-case npm_config_* keys. Only exported variables
 # can reach its process. Do not print values outside the cache-key pipe.
 ql_node_config_names() {
-  compgen -e | LC_ALL=C grep -Ei '^(npm_config_|pnpm_)[a-z0-9_]*$' || :
+  # Negated compgen filters retain matching names, including on Bash 3.
+  compgen -e -X '![Nn][Pp][Mm]_[Cc][Oo][Nn][Ff][Ii][Gg]_*' || :
+  compgen -e -X '![Pp][Nn][Pp][Mm]_*' || :
 }
 
 ql_node_path_cache_key() {
@@ -18,14 +20,16 @@ ql_node_path_cache_key() {
       "$pnpm_bin" "$node_bin"
     printf '%s\n' "${QL_RUST_PANEL:-}" "${QL_CONTAINER:-}" "${QL_DIR:-}" "${NODE_OPTIONS:-}"
     while IFS= read -r name; do
+      [[ $name != *[!a-zA-Z0-9_]* ]] || continue
       printf '%s=%s\n' "$name" "${!name}"
     done < <(ql_node_config_names)
     # Follow executable symlinks, detecting upgrades at the same command path.
-    stat -Lc '%n:%i:%s:%Y:%Z' "$pnpm_bin" "$node_bin" 2>/dev/null || \
-      stat -Lf '%N:%i:%z:%m:%c' "$pnpm_bin" "$node_bin" 2>/dev/null
-    if [[ $pnpm_bin == /usr/local/bin/pnpm ]]; then
-      stat -Lc '%n:%i:%s:%Y:%Z' /usr/local/lib/node_modules/pnpm/dist/pnpm.cjs 2>/dev/null || true
+    set -- "$pnpm_bin" "$node_bin"
+    if [[ $pnpm_bin == /usr/local/bin/pnpm && -f /usr/local/lib/node_modules/pnpm/dist/pnpm.cjs ]]; then
+      set -- "$@" /usr/local/lib/node_modules/pnpm/dist/pnpm.cjs
     fi
+    stat -Lc '%n:%i:%s:%Y:%Z' "$@" 2>/dev/null || \
+      stat -Lf '%N:%i:%z:%m:%c' "$@" 2>/dev/null
     directory=$PWD
     while :; do
       for file in "$directory/.npmrc" "$directory/pnpm-workspace.yaml"; do
