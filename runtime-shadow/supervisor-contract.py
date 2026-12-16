@@ -13,7 +13,7 @@ import time
 assert __debug__ and Path('/.dockerenv').is_file() and os.environ['QL_RUST_PANEL'] == '1'
 
 
-def supervise(command, permit=b'run\n', sink=None, duplex=False):
+def supervise(command, permit=b'run\n', sink=None, duplex=False, combined=False):
     with tempfile.TemporaryDirectory() as path, socket.socket() as guard:
         root = Path(path)
         key = 'run-1'
@@ -28,8 +28,9 @@ def supervise(command, permit=b'run\n', sink=None, duplex=False):
                                preexec_fn=lambda: os.dup2(remote.fileno(), 3))
             with subprocess.Popen(['/proc/1/exe', '--supervise', command, str(os.getpid()), root / key,
                                    '/ql/back/shared/managedExit.cjs'], cwd=root, **channel,
-                                  stdout=sink or subprocess.PIPE, stderr=subprocess.PIPE,
-                                  env=dict(os.environ, QL_TRIGGER_ID=key)) as child:
+                                  stdout=sink or subprocess.PIPE, stderr=sink if combined else subprocess.PIPE,
+                                  env=dict(os.environ, QL_TRIGGER_ID=key,
+                                           QL_SUPERVISOR_LOG_BOUND='1' if combined else '')) as child:
                 remote.close()
                 fields = Path('/proc', str(child.pid), 'stat').read_text().rsplit(') ', 1)[1].split()
                 birth = 'crond:{}:{}:{}'.format(child.pid, fields[19],
@@ -71,6 +72,14 @@ assert supervise('test ! -e /proc/$$/fd/3 || exit 19; echo out; echo err >&2; ex
     17, b'out\n', b'err\n', False)
 assert supervise('kill -TERM $$')[0] == -signal.SIGTERM
 assert supervise('(sleep .2; touch adopted) >/dev/null 2>&1 & exit 0')[3]
+with tempfile.TemporaryDirectory() as tmp, (Path(tmp) / 'job.log').open('a+b') as log:
+    # Both channels exceed pipe capacity. The receipt and complete log must
+    # still arrive when stdout and stderr share an append destination.
+    command = ('test /proc/$$/fd/1 -ef /proc/$$/fd/2 || exit 19; '
+               'head -c 131072 /dev/zero; head -c 131072 /dev/zero >&2; echo tail >&2; exit 7')
+    assert supervise(command, sink=log, duplex=True, combined=True)[0] == 7
+    log.seek(0)
+    assert log.read() == bytes(262144) + b'tail\n'
 with open('/dev/full', 'wb') as full:
     assert supervise('head -c 1048576 /dev/zero', sink=full)[0] == 0
 print('Supervisor gate, receipt, descriptors, signal, adopted child and full log sink OK', flush=True)

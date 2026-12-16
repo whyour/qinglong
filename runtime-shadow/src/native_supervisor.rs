@@ -40,6 +40,21 @@ fn drain(mut input: impl Read, mut output: impl Write) {
     }
 }
 
+// Only a pre-bound, shared append log can use one pipe. Keep distinct
+// destinations independent so a blocked stderr cannot stall stdout.
+fn shared_log() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let target = |fd: i32| {
+        let meta = fs::metadata(format!("/proc/self/fd/{fd}")).ok()?;
+        // SAFETY: F_GETFL reads flags for an existing descriptor.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        (meta.is_file() && flags >= 0 && flags & libc::O_APPEND != 0)
+            .then_some((meta.dev(), meta.ino()))
+    };
+    env::var("QL_SUPERVISOR_LOG_BOUND").as_deref() == Ok("1")
+        && target(1).is_some_and(|file| target(2) == Some(file))
+}
+
 fn reap_descendants() -> io::Result<()> {
     loop {
         // This is a separate process with no children other than the task.
@@ -105,13 +120,20 @@ pub(crate) fn run() -> Result<()> {
         std::process::exit(125);
     }
     set_up_child()?;
-    let mut child = Command::new("/bin/bash")
-        .arg("-c")
-        .arg(command)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let (mut child, merged) = {
+        let mut shell = Command::new("/bin/bash");
+        shell.arg("-c").arg(command).stdin(Stdio::null());
+        let merged = if shared_log() {
+            let (input, output) = io::pipe()?;
+            shell.stdout(output.try_clone()?).stderr(output);
+            Some(input)
+        } else {
+            shell.stdout(Stdio::piped()).stderr(Stdio::piped());
+            None
+        };
+        // Drop Command and its pipe writers before waiting for EOF.
+        (shell.spawn()?, merged)
+    };
     let stamp = now().to_string();
     // The parent may have disappeared since authorizing the launch.
     unsafe {
@@ -123,10 +145,15 @@ pub(crate) fn run() -> Result<()> {
         );
         libc::close(timing_fd);
     }
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let output = thread::spawn(move || drain(stdout, io::stdout().lock()));
-    let errors = thread::spawn(move || drain(stderr, io::stderr().lock()));
+    let stdout = child.stdout.take();
+    let output = thread::spawn(move || match merged {
+        Some(input) => drain(input, io::stderr().lock()),
+        None => drain(stdout.unwrap(), io::stdout().lock()),
+    });
+    let errors = child
+        .stderr
+        .take()
+        .map(|stderr| thread::spawn(move || drain(stderr, io::stderr().lock())));
     let status = child.wait()?;
     reap_descendants()?;
     let finished = now();
@@ -157,7 +184,9 @@ pub(crate) fn run() -> Result<()> {
         thread::sleep(Duration::from_secs(2));
     }
     let _ = output.join();
-    let _ = errors.join();
+    if let Some(errors) = errors {
+        let _ = errors.join();
+    }
     if let Some(sig) = status.signal() {
         unsafe {
             libc::signal(sig, libc::SIG_DFL);

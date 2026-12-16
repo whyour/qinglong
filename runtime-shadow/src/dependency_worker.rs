@@ -452,6 +452,10 @@ impl Worker {
         }))
     }
 
+    pub(crate) fn busy(&self) -> bool {
+        self.action.is_some() || self.refresh.is_some()
+    }
+
     pub(crate) fn tick(&mut self, db: &mut Connection, version: i64, stopping: bool) -> Result<()> {
         if self.idle == Some(version) && !stopping {
             return Ok(());

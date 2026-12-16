@@ -20,6 +20,8 @@ mod handoff;
 mod manual;
 #[path = "native_production.rs"]
 mod production;
+#[path = "native_refresh.rs"]
+mod refresh;
 #[path = "native_queue.rs"]
 mod queue;
 #[path = "native_spool.rs"]
@@ -478,7 +480,10 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
     let mut hup = signal(SignalKind::hangup())?;
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
-    let version = |db: &Connection| db.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0));
+    let version = |db: &Connection| {
+        db.prepare_cached("PRAGMA data_version")?
+            .query_row([], |r| r.get::<_, i64>(0))
+    };
     let mut seen = version(&db)?;
     production::check(&db)?;
     durable::initialize(&db, all)?;
@@ -517,8 +522,7 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
             json!({"ready":true,"tasks":timers.tasks.len(),"rules":timers.next.len()})
         );
     }
-    let mut watcher = tokio::time::interval(Duration::from_millis(250));
-    watcher.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut watcher = refresh::Refresh::new(&paths.db);
     let mut refresh = false;
     let mut valid = true;
     let mut cancellations = stop::Pending::default();
@@ -550,18 +554,25 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
                     break;
                 }
             }
-            if (refresh || stopping) && let Some(worker)=dependencies.as_mut(){
-                let v=version(&db)?;
-                worker.tick(&mut db,v,stopping)?;
-            }
-            if (refresh || stopping) && let Some(worker)=subscriptions.as_mut(){
-                let v=version(&db)?;
-                worker.tick(&mut db,v,stopping)?;
-            }
-            if refresh && !stopping {
-                refresh = false;
+            if refresh || stopping {
+                // data_version only advances on other connections. Never
+                // advance seen past the snapshot used by either worker.
                 let current = version(&db)?;
-                if seen != current || !valid {
+                if let Some(worker) = dependencies.as_mut() {
+                    worker.tick(&mut db, current, stopping)?;
+                }
+                if let Some(worker) = subscriptions.as_mut() {
+                    worker.tick(&mut db, current, stopping)?;
+                }
+                refresh = false;
+                if !stopping {
+                    let busy = !valid
+                        || spool.is_some()
+                        || dependencies.as_ref().is_some_and(|w| w.busy())
+                        || subscriptions.as_ref().is_some_and(|w| w.busy());
+                    watcher.arm(busy, subscriptions.as_ref().map(|w| w.deadline()));
+                }
+                if !stopping && (seen != current || !valid) {
                     let replacement = selection(&db, spec, all)?;
                     // Most external commits only change command telemetry. Do not
                     // recompile calendars or take a write lock for those.
@@ -584,6 +595,7 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
                                 pumping = true;
                             }
                             Err(e) => {
+                                watcher.arm(true, None);
                                 if valid {
                                     eprintln!("scheduler reload rejected: {e}")
                                 }
@@ -669,6 +681,7 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
             }
             if control.is_some() {
                 valid = false;
+                watcher.arm(true, None);
             }
             eprintln!("scheduler retry: {err}");
             pumping = true;

@@ -266,6 +266,14 @@ impl Worker {
         }))
     }
 
+    pub(crate) fn busy(&self) -> bool {
+        !self.active.is_empty()
+    }
+
+    pub(crate) fn deadline(&self) -> i64 {
+        self.wake
+    }
+
     pub(crate) fn tick(&mut self, db: &mut Connection, version: i64, stopping: bool) -> Result<()> {
         let at = millis();
         if !stopping && self.active.is_empty() && self.version == version && self.wake > at {
