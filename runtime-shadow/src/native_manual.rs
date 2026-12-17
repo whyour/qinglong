@@ -21,7 +21,7 @@ pub(super) fn submit_as(
 ) -> Result<Value> {
     let token = queue::token()?;
     let mut result = vec![];
-    let mut query = tx.prepare(&format!(
+    let mut query = tx.prepare_cached(&format!(
         "SELECT {} FROM Crontabs WHERE id=?1",
         crate::TASK_COLUMNS
     ))?;
@@ -31,25 +31,25 @@ pub(super) fn submit_as(
         };
         let trigger = format!("{token}-{id}");
         let overlap = row["allow_multiple_instances"] != 1
-            && tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM CronTriggers WHERE cron_id=?1 AND state='running')
+            && tx
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM CronTriggers WHERE cron_id=?1 AND state='running')
              OR EXISTS(SELECT 1 FROM Crontabs WHERE id=?1 AND status IN (0,3) AND pid>0)",
-                [id],
-                |r| r.get::<_, bool>(0),
-            )?;
+                )?
+                .query_row([id], |r| r.get::<_, bool>(0))?;
         let (state, reason) = if overlap {
             ("skipped", Some("overlap"))
         } else {
             ("queued", None)
         };
-        tx.execute("INSERT INTO CronTriggers(id,cron_id,source,state,owner,observed_at,queued_at,finished_at,reason,scheduled_at)
-            VALUES(?1,?2,?6,?3,'rust-timer',?4,?4,CASE WHEN ?3='skipped' THEN ?4 END,?5,?7)",params![trigger,id,state,now(),reason,source,scheduled])?;
+        tx.prepare_cached("INSERT INTO CronTriggers(id,cron_id,source,state,owner,observed_at,queued_at,finished_at,reason,scheduled_at)
+            VALUES(?1,?2,?6,?3,'rust-timer',?4,?4,CASE WHEN ?3='skipped' THEN ?4 END,?5,?7)")?.execute(params![trigger,id,state,now(),reason,source,scheduled])?;
         if !overlap {
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO CronManualSubmissions(trigger_id,token,snapshot) VALUES(?1,?2,?3)",
-                params![trigger, token, row.to_string()],
-            )?;
-            tx.execute("UPDATE Crontabs SET status=3,queued_token=?2,updatedAt=CURRENT_TIMESTAMP WHERE id=?1",params![id,token])?;
+            )?
+            .execute(params![trigger, token, row.to_string()])?;
+            tx.prepare_cached("UPDATE Crontabs SET status=3,queued_token=?2,updatedAt=CURRENT_TIMESTAMP WHERE id=?1")?.execute(params![id,token])?;
             queue::register(tx, &trigger, owner)?;
         }
         result.push(json!({"taskId":id,"triggerId":trigger,"state":state,"reason":reason}));
@@ -60,13 +60,13 @@ pub(super) fn submit_as(
 // Read the current row, never interpret a command copied from the journal.
 // For single-instance jobs a later submission supersedes the old queue token.
 pub(super) fn task(db: &Connection, id: i64, trigger: &str) -> Result<Option<Task>> {
-    Ok(db.query_row("SELECT c.* FROM Crontabs c JOIN CronManualSubmissions m ON m.trigger_id=?2
+    Ok(db.prepare_cached("SELECT c.* FROM Crontabs c JOIN CronManualSubmissions m ON m.trigger_id=?2
         WHERE c.id=?1 AND m.trigger_id=m.token||'-'||c.id AND json_extract(m.snapshot,'$.id')=c.id
         AND json_extract(m.snapshot,'$.command')=c.command
         AND json_extract(m.snapshot,'$.recovery_from') IS c.recovery_from
         AND json_extract(m.snapshot,'$.isDisabled') IS c.isDisabled
         AND ((c.allow_multiple_instances=1 AND json_extract(m.snapshot,'$.allow_multiple_instances')=1)
-         OR (c.status=3 AND c.queued_token=m.token))",params![id,trigger],|r|{
+         OR (c.status=3 AND c.queued_token=m.token))")?.query_row(params![id,trigger],|r|{
         let rev=r.get::<_,Option<u64>>("recovery_from")?;
         Ok(Task{id,command:command(r,id,rev)?.replacen("real_time=false ","real_time=true ",1),revision:rev.unwrap_or_default() as i64,
             rules:vec![],catchup:0,wait:0,skip_pending:false,multiple:r.get::<_,Option<i64>>("allow_multiple_instances")?==Some(1)})

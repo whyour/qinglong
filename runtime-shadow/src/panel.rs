@@ -6,7 +6,7 @@ pub(crate) mod data;
 #[path = "script_files.rs"]
 mod files;
 use account::applications;
-pub(crate) use account::applications::system_command;
+pub(crate) use account::applications::{maintain_system_token, system_command};
 pub(crate) use account::avatar;
 #[path = "health.rs"]
 mod health;

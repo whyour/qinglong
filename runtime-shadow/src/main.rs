@@ -55,9 +55,16 @@ const VIEW_COLUMNS: &str =
 const TASK_COLUMNS: &str = "id,name,command,schedule,timestamp,saved,status,isSystem,pid,isDisabled,isPinned,log_path,queued_token,labels,last_instance_id,last_running_time,last_execution_time,sub_id,extra_schedules,task_before,task_after,log_name,allow_multiple_instances,skip_if_pending,max_queue_wait,catchup_seconds,recovery_from,work_dir,createdAt,updatedAt";
 
 fn record(row: &Row<'_>) -> rusqlite::Result<Value> {
-    let mut object = Map::new();
-    for (index, name) in row.as_ref().column_names().into_iter().enumerate() {
-        let raw = row.get_ref(index)?;
+    project(&row.as_ref().column_names(), |index| row.get_ref(index))
+}
+
+fn project<'a>(
+    names: &[&str],
+    raw: impl Fn(usize) -> rusqlite::Result<ValueRef<'a>>,
+) -> rusqlite::Result<Value> {
+    let mut object = Map::with_capacity(names.len());
+    for (index, &name) in names.iter().enumerate() {
+        let raw = raw(index)?;
         let value = match (raw, name) {
             (ValueRef::Null, _) => Value::Null,
             (ValueRef::Integer(n), "saved" | "skip_if_pending") => Value::Bool(n != 0),
@@ -405,15 +412,16 @@ async fn run_panel() -> Result<(), Box<dyn Error>> {
         }
     };
     let path = PathBuf::from(path);
+    let mut maintenance = tokio::task::JoinSet::new();
     let _volume = if bootstrap::enabled() && http_port.is_some() {
         let guard =
             panel::operations::system::restore::acquire(&path).map_err(|e| e.to_string())?;
         panel::operations::system::release::boot().map_err(|e| e.to_string())?;
         bootstrap::prepare(&path)?;
-        // Publish the shell credential before the first scheduler tick. A valid
-        // database token survives restarts even when the file is missing.
-        panel::system_command(&path, false, false)
-            .map_err(|_| "could not publish the system token")?;
+        maintenance.spawn(
+            panel::maintain_system_token(&path)
+                .map_err(|_| "could not publish the system token")?,
+        );
         Some(guard)
     } else {
         None

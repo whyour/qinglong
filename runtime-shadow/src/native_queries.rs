@@ -293,12 +293,41 @@ impl Query {
         };
         // Only cache fixed shapes. Filter values, view definitions and response
         // data must not accumulate across requests on pooled readers.
-        let mut rows = if common {
-            collect(&mut *tx.prepare_cached(&sql)?)?
+        let mut rows = if common && total.is_some() && size <= 100 {
+            // Count and data must come from one snapshot. Release its shared
+            // lock before JSON, date and calendar work on the usual small pages.
+            let names: Vec<_> = TASK_COLUMNS.split(',').collect();
+            let cells = {
+                let mut stmt = tx.prepare_cached(&sql)?;
+                let mut cursor = stmt.query(params_from_iter(&self.args))?;
+                let mut cells = Vec::new();
+                while let Some(row) = cursor.next()? {
+                    for col in 0..names.len() {
+                        let raw = row.get_ref(col)?;
+                        cells.push(match raw {
+                            rusqlite::types::ValueRef::Text(_) => {
+                                Sql::Text(raw.as_str()?.to_owned())
+                            }
+                            other => Sql::from(other),
+                        });
+                    }
+                }
+                cells
+            };
+            tx.commit()?;
+            cells
+                .chunks_exact(names.len())
+                .map(|row| crate::project(&names, |i| Ok((&row[i]).into())))
+                .collect::<rusqlite::Result<Vec<_>>>()?
         } else {
-            collect(&mut tx.prepare(&sql)?)?
+            let rows = if common {
+                collect(&mut *tx.prepare_cached(&sql)?)?
+            } else {
+                collect(&mut tx.prepare(&sql)?)?
+            };
+            tx.commit()?;
+            rows
         };
-        tx.commit()?;
         let mut cache = BTreeMap::new();
         let at = now();
         for row in &mut rows {

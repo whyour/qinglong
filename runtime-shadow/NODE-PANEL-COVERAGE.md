@@ -2,7 +2,26 @@
 
 基线为 `origin/develop` 的 `eb86d3907f1218dbf5811b68cbba511747e1b30e`。本表按显式 HTTP 方法和路径计数。15 个 Express 模块共注册 163 条，包含运行时成对注册的 dashboard successes 和 failures。Express 自动处理的 HEAD、挂在入口的静态文件、SockJS、gRPC 及映射到同一套处理器的 /open 别名单列。
 
-## 当前可执行的接口
+## 2026-12-17 复核
+
+**尚未全量迁移。** 本次核对 `origin/develop` 的 `f32c3a8f2` 与实验分支 `8f0a129d6`，两者共同基线为 `eb86d3907`。此后 develop 的四次提交没有改变 `back/` 和 `shell/`。实验分支还包含为混合运行和回退增加的 Node 代码。实验开关保持关闭，不能直接删除镜像内的 Node。
+
+两棵树分别运行 `route-inventory.cjs`，15 个 Express 模块注册的 163 组方法和路径一致。独立 Rust 入口另行探测，158 条匿名请求被拒绝，5 条进入公开处理或参数校验。鉴权中间件也能在业务分发前拒绝请求，不能用这一结果推断处理器完整。下方累计的 160 条成功样本和 3 条退役响应来自不同阶段、不同入口。没有在本次启动的同一二进制上重放所有带权限的读写、副作用和回切。
+
+| Node 路径或服务 | Rust 落点（相对 `runtime-shadow/src`） | 仍需区分的行为 |
+| --- | --- | --- |
+| `loaders`、http、health、user、open、sock | `main`、`bootstrap`、`http`、`panel`、`account`、`applications`、`health`、`sockjs`、`realtime` | 独立开关下 HTTP 与调度同进程。健康检查沿用 grpc 字段。旧卷须已迁移，启动不会替代任意版本的 Node 数据迁移 |
+| `cron/scheduling`、schedule、grpc、cron | `native_timer`、`native_durable`、`native_handoff`、`native_production`、`native_spool`、`native_plans` | 原生周期、系统、开机、一次性调度有对应实现。独立运行无需常驻 Node gRPC，混合接管与回退仍要验证原服务 |
+| `cron/execution`、`cron/settlement`、`cron/history`、`cron/identity` | `native_control`、`native_manual`、`native_queue`、`native_execution`、`native_supervisor`、`native_stop`、`receipts`、`settlement` | 保留授权前持久化、单实例和回执去重。无可信回执时保留未知状态。监护进程失去父进程或回执发布失败时仍会尝试 Node 报告器 |
+| `cron/queries`、`cron/compatibility`、cronView、metrics、log、retention | `native_queries`、`native_views`、`native_history`、`legacy_status`、`dashboard`、`dashboard_audit`、`logs`、`retention` | 保留旧状态和查询投影。旧客户端、别名、实时流、冲突回执和清理并发仍要按行为验证 |
+| config、env、script、scriptHistory、notify | `panel_config`、`environment`、`scripts`、`script_runner`、`script_history`、`notifications`、`providers` | 本次对齐 Server 酱 Max 密钥的单行规则。脚本钩子、预加载和复杂命令仍保留原解释器与包装器 |
+| subscription、sshKey、dependence、system | `subscriptions`、`subscription_worker`、`system_settings`、`dependencies`、`dependency_worker`、`system_management`、`release_*` | 私有订阅和强制级联删除未实现。全局 SSH 设置写入不能证明启动时能重建全部 SSH 配置。旧包校验、源码依赖修复和包管理仍会调用 Node 或 pnpm |
+
+`loaders/initTask.ts` 的令牌周期之前只有命令行和启动发布。本轮在独立 HTTP 启动时接入按到期时间续签，保留原命令行语义。日志定期清理由 `restore_cleanup` 恢复。Shell 在令牌文件异常时的补发及 UUID 生成仍调用 Node，详见 `shell/api.sh`。后续验收须分别覆盖私有订阅凭据、强制删除与共享目录、旧卷升级、回退和异常报告，再用同一版本跑完整业务与浏览器套件。
+
+## 历史分阶段记录
+
+以下按当时的开关和验证范围保留。较早阶段的外部监护、启动及路由分工不代表当前独立模式。
 
 | 入口 | Rust 已承担 | 继续由 Node 承担 |
 | --- | --- | --- |
@@ -89,7 +108,7 @@
 | env | 14 | 14 条均有成功样本。核对 SQLite、排序、标签、导入和三种任务启动文件 |
 | health | 1 | 调度器停止、启动、断开和恢复。显式恢复模式另测计划锁、非空及空计划和并发配置 |
 | log | 7 | 6 条有成功样本。旧版 `GET /api/logs/:file` 业务码 410 已对照，不计成功 |
-| open | 6 | 6 条均有原生成功样本。系统令牌自动续签仍由 Node 调度 |
+| open | 6 | 6 条均有原生成功样本。独立面板按有效期续签系统令牌，混合模式保留 Node 调度 |
 | retention | 3 | 策略、预览、清理均有成功样本，待结算场景暂不切换 |
 | script | 15 | Rust 有 14 条成功样本。旧版 `GET /api/scripts/:file` 返回业务码 410，已对照，不计成功。两端共用格式 1 的历史归档，切换前仍需验证异常退出和文件系统差异 |
 | subscription | 12 | 4 条查询、1 条状态回写与 7 条写入有成功对照。仅覆盖部分参数，私有仓库和强制删除仍未实现。见[执行限制](README.md#订阅调度与执行) |

@@ -70,14 +70,24 @@ pub(super) enum Writer {
 impl Writer {
     pub(in crate::panel) fn active(&self, db: &Path) -> rusqlite::Result<bool> {
         use rusqlite::OptionalExtension;
-        let cache = crate::open(&db.with_file_name("keyv.sqlite"))?;
+        let path = db.with_file_name("keyv.sqlite");
         let key = match self {
             Self::Panel(_) => "keyv:authInfo",
             Self::App { .. } => "keyv:apps",
         };
-        let raw: Option<String> = cache
-            .query_row("SELECT value FROM keyv WHERE key=?1", [key], |r| r.get(0))
-            .optional()?;
+        // Both checks, including the one immediately before commit, read
+        // current Keyv data. Never pool a session, result or read transaction.
+        let read = |cache: &mut rusqlite::Connection| {
+            cache
+                .prepare_cached("SELECT value FROM keyv WHERE key=?1")?
+                .query_row([key], |r| r.get::<_, String>(0))
+                .optional()
+        };
+        let raw = if crate::bootstrap::enabled() {
+            crate::readers::query(&path, read)?
+        } else {
+            read(&mut crate::open(&path)?)?
+        };
         let Some(raw) = raw else { return Ok(false) };
         let envelope: Value =
             serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;

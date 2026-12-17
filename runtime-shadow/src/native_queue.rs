@@ -388,15 +388,20 @@ pub(super) async fn pump(
     paths: &execution::Paths,
     children: &mut JoinSet<()>,
     timings: &super::timings::Timings,
+    polling: bool,
 ) -> Result<bool> {
     if !pending(db, owner)? {
         return Ok(false);
     }
-    let view = snapshot(db)?;
-    // A full queue performs one read poll for the worker. No transaction is
-    // opened for a write if neither deadlines nor occupancy changed.
-    if let Some(ctx) = view.context.as_ref()
-        && view.stale.is_empty()
+    // Only the periodic capacity poll expects no change. After an arrival
+    // or settlement, inspect process identities once under the writer lock.
+    if (polling || !crate::bootstrap::enabled())
+        && let View {
+            context: Some(ref ctx),
+            ref stale,
+            ..
+        } = snapshot(db)?
+        && stale.is_empty()
     {
         let changes: bool = db.prepare_cached("SELECT EXISTS(SELECT 1 FROM CronConcurrencyWaiters w
  LEFT JOIN CronTriggers t ON t.id=w.trigger_id LEFT JOIN Crontabs c ON c.id=t.cron_id

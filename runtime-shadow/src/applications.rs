@@ -34,7 +34,7 @@ enum Action {
     Remove(Vec<f64>),
     Issue(String, String),
     Initialize,
-    SystemToken { renew: bool },
+    SystemToken { renew: bool, minimum: u64 },
 }
 
 enum Outcome {
@@ -275,7 +275,7 @@ fn initialize(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn system_token(db: &Connection, renew: bool) -> Result<Value> {
+fn system_token(db: &Connection, renew: bool, minimum: u64) -> Result<Value> {
     let app = system_app(db)?.ok_or("missing system app")?;
     let now = now_seconds();
     if !renew
@@ -283,7 +283,11 @@ fn system_token(db: &Connection, renew: bool) -> Result<Value> {
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|t| t["expiration"].as_u64().is_some_and(|n| n > now))
+            .filter(|t| {
+                t["expiration"]
+                    .as_u64()
+                    .is_some_and(|n| n > now.saturating_add(minimum))
+            })
             .min_by_key(|t| std::cmp::Reverse(t["expiration"].as_u64()))
     {
         return Ok(current.clone());
@@ -365,7 +369,7 @@ fn run(path: &Path, session: Option<&Verified>, action: Action) -> Result<Outcom
             initialize(&tx)?;
             None
         }
-        Action::SystemToken { renew } => Some(system_token(&tx, renew)?),
+        Action::SystemToken { renew, minimum } => Some(system_token(&tx, renew, minimum)?),
     };
     publish(&tx)?;
     lock.check()?;
@@ -378,11 +382,78 @@ fn run(path: &Path, session: Option<&Verified>, action: Action) -> Result<Outcom
     Ok(Outcome::Success(result))
 }
 
+// A 30-day token is due for renewal after 28 days. Derive the deadline
+// from the committed credential, so restarts cannot postpone it indefinitely.
+const RENEW_BEFORE: u64 = 2 * 86400;
+fn publish_current(path: &Path) -> Result<u64> {
+    let action = Action::SystemToken {
+        renew: false,
+        minimum: RENEW_BEFORE,
+    };
+    let Outcome::Success(Some(token)) = run(path, None, action)? else {
+        return Err("system token unavailable".into());
+    };
+    let expiry = token["expiration"].as_u64().ok_or("invalid expiration")?;
+    Ok(expiry
+        .saturating_sub(now_seconds())
+        .saturating_sub(RENEW_BEFORE)
+        .clamp(1, 28 * 86400))
+}
+
+pub(crate) fn maintain_system_token(
+    path: &Path,
+) -> Result<impl Future<Output = ()> + Send + 'static> {
+    // First publication must succeed before any tasks can run. A failed
+    // refresh retries under the same lock, including after file I/O failure.
+    let mut wait = publish_current(path)?;
+    let path = path.to_owned();
+    Ok(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+            let file = path.clone();
+            wait = match tokio::task::spawn_blocking(move || publish_current(&file)).await {
+                Ok(Ok(delay)) => delay,
+                _ => {
+                    eprintln!("system token refresh failed, retrying in 60s");
+                    60
+                }
+            };
+        }
+    })
+}
+
+#[test]
+fn system_token_renewal_uses_expiry_and_keeps_cli_semantics() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(include_str!("panel_schema.sql"))?;
+    initialize(&db)?;
+    let old = json!({"value":"existing","expiration":now_seconds()+3600});
+    db.execute(
+        "UPDATE Apps SET tokens=?1 WHERE name='system'",
+        [json!([old]).to_string()],
+    )?;
+    assert!(system_token(&db, false, 0)? == old);
+    let new = system_token(&db, false, RENEW_BEFORE)?;
+    assert!(new != old);
+    assert!(new["expiration"].as_u64().unwrap() >= now_seconds() + 29 * 86400);
+    assert!(system_token(&db, false, RENEW_BEFORE)? == new);
+    let forced = system_token(&db, true, 0)?;
+    assert!(forced != new);
+    assert_eq!(
+        system_app(&db)?.unwrap()["tokens"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    Ok(())
+}
+
 pub(crate) fn system_command(path: &Path, initialize: bool, renew: bool) -> Result<Option<String>> {
     let action = if initialize {
         Action::Initialize
     } else {
-        Action::SystemToken { renew }
+        Action::SystemToken { renew, minimum: 0 }
     };
     match run(path, None, action)? {
         Outcome::Success(Some(token)) => {

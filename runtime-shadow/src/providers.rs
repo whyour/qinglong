@@ -81,6 +81,8 @@ fn server_chan(key: &str) -> Sent<String> {
             || id.starts_with('0')
             || !id.bytes().all(|b| b.is_ascii_digit())
             || rest.is_empty()
+            // Match the single-line suffix in develop's ServerChan Max regex.
+            || rest.contains(['\r','\n','\u{2028}','\u{2029}'])
         {
             return Err(Failure);
         }
@@ -537,7 +539,24 @@ fn server_chan_routes() {
         server_chan("key").unwrap(),
         "https://sctapi.ftqq.com/key.send"
     );
-    for bad in ["", "scx-0-key", "scx-1-", "sctpbad"] {
-        assert!(server_chan(bad).is_err());
+    for bad in [
+        "",
+        "scx-0-key",
+        "scx-1-",
+        "sctpbad",
+        "scx-2-x\nsecret",
+        "scx-2-x\ry",
+        "scx-2-x\u{2028}y",
+        "scx-2-x\u{2029}y",
+        "scx-123456789012345678901-key",
+        "sctpbad.FTQQ.COM",
+        "scx-bad.FT07.COM",
+    ] {
+        let Err(error) = server_chan(bad) else {
+            panic!("invalid ServerChan key accepted")
+        };
+        let message = format!("{error:?}").to_ascii_lowercase();
+        assert!(!message.contains("ft07.com") && !message.contains("ftqq.com"));
+        assert!(bad.is_empty() || !message.contains(&bad.to_ascii_lowercase()));
     }
 }

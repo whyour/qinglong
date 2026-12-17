@@ -37,6 +37,16 @@ impl Timings {
         self.receiver.recv_many(&mut self.pending, available).await;
     }
 
+    // Stay inside select! so a completion, cancellation, probe or deadline
+    // always interrupts the collection window. flush drains the channel
+    // before settlement even if this future was cancelled after receive().
+    pub async fn receive_group(&mut self, concurrent: bool) {
+        self.receive().await;
+        if concurrent && self.pending.len() < LIMIT {
+            tokio::time::sleep(std::time::Duration::from_millis(4)).await;
+        }
+    }
+
     pub fn flush(&mut self, db: &mut Connection) -> Result<()> {
         // A completed child can win select! before receive(). Drain first
         // so that its timestamp is visible when reconciling the exit.
@@ -84,6 +94,35 @@ mod tests {
                 })
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn interrupted_collection_keeps_start_stamps() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE CronTriggers(id TEXT PRIMARY KEY,command_identity TEXT,
+            started_at INTEGER,command_started_at INTEGER);
+            INSERT INTO CronTriggers VALUES ('a','x',100,NULL),('b','y',100,NULL);",
+        )?;
+        let mut times = Timings::new();
+        submit(&times, "a", "x", 101);
+        tokio::select! {
+            biased;
+            _ = times.receive_group(true) => panic!("should have yielded"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(times.pending.len(), 1);
+        submit(&times, "b", "y", 102);
+        times.flush(&mut db)?;
+        assert_eq!(
+            db.query_row(
+                "SELECT sum(command_started_at) FROM CronTriggers",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            203
+        );
+        Ok(())
     }
 
     #[tokio::test]

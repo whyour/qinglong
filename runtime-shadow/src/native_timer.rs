@@ -476,6 +476,12 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
     // Only the scheduler's single writer keeps the hot admission, binding
     // and receipt statements. Each use still reads the current transaction.
     db.set_prepared_statement_cache_capacity(48);
+    let standalone = crate::bootstrap::enabled() && !rollback && control.is_some();
+    if standalone {
+        // Retain the rollback journal protocol and EXTRA durability. Reuse the
+        // zero-length file instead of unlinking it on every scheduler commit.
+        db.pragma_update(None, "journal_mode", "TRUNCATE")?;
+    }
     db.execute_batch("PRAGMA synchronous=EXTRA; PRAGMA foreign_keys=ON;")?;
     let mut hup = signal(SignalKind::hangup())?;
     let mut term = signal(SignalKind::terminate())?;
@@ -679,7 +685,7 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
                     if !stopping && let Some(inbox) = control.as_mut() {
                         inbox.probes(&db, valid, handoff.as_ref())?;
                     }
-                    pumping = queue::pump(&mut db, &timers.tasks, &owner, &paths, &mut children, &timings).await?;
+                    pumping = queue::pump(&mut db, &timers.tasks, &owner, &paths, &mut children, &timings, repoll.is_some()).await?;
                     repoll = pumping.then(|| tokio::time::Instant::now() + Duration::from_millis(100));
                 }
             }
@@ -760,12 +766,15 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
             delay = delay.min(remaining.max(1))
         }
         tokio::select! {
-            _=timings.receive()=>{},
+            _=timings.receive_group(standalone && children.len() > 1)=>{},
             _=watcher.tick(),if control.is_some() && !stopping=>refresh=true,
             Some(request)=async {control.as_mut().unwrap().recv().await},if control.is_some() && !stopping=>{
                 // Amortize the queue scan and supervisor launch, never the
                 // authorization check, transaction or reply. Do not wait to fill a batch.
-                let first = request.single_submission().filter(|_| all && crate::bootstrap::enabled());
+                let first = request.single_submission().filter(|_| all && standalone);
+                // Give waiters an earlier dispatch turn without scanning
+                // the whole queue separately for every new request.
+                let limit = if pumping { 4 } else { 6 };
                 let mut seen = Selection::from_iter(first);
                 let started = std::time::Instant::now();
                 let mut current = request;
@@ -777,7 +786,7 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
                     cancelling|=stopped;
                     settle|=stopped;
                     if all && submitted {refresh=true;}
-                    if !submitted || seen.is_empty() || seen.len() >= 8 || started.elapsed() >= Duration::from_millis(16) {
+                    if !submitted || seen.is_empty() || seen.len() >= limit || started.elapsed() >= Duration::from_millis(10) {
                         break;
                     }
                     let Some(next) = control.as_mut().unwrap().next_submission(&mut seen) else { break };

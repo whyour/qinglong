@@ -25,6 +25,28 @@ struct Reader {
 
 static IDLE: Mutex<VecDeque<Reader>> = Mutex::new(VecDeque::new());
 
+// SQLite's default busy timeout can sleep for another 100 ms after a
+// short exclusive commit has ended. Retry only lock acquisition, never the
+// user's query, and count time lost to CPU throttling against the same budget.
+fn retry_read(attempt: i32) -> bool {
+    use std::time::{Duration, Instant};
+    thread_local! {
+        static START: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
+    }
+    START.with(|start| {
+        if attempt == 0 {
+            start.set(Instant::now());
+        }
+        let left = crate::READ_BUSY_TIMEOUT.saturating_sub(start.get().elapsed());
+        if left.is_zero() {
+            return false;
+        }
+        let delay = Duration::from_millis(1 << attempt.clamp(0, 3));
+        std::thread::sleep(delay.min(left));
+        true
+    })
+}
+
 pub(super) fn query<T>(
     path: &Path,
     read: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
@@ -44,6 +66,12 @@ pub(super) fn query<T>(
         Some(r) => r,
         None => {
             let db = super::open(path)?;
+            if path
+                .file_name()
+                .is_some_and(|name| name == "database.sqlite")
+            {
+                db.busy_handler(Some(retry_read))?;
+            }
             db.pragma_update(None, "cache_size", -256)?;
             Reader {
                 path: path.to_owned(),
@@ -77,6 +105,26 @@ mod tests {
 
     fn current(db: &mut Connection) -> rusqlite::Result<i64> {
         db.query_row("SELECT value FROM sessions", [], |r| r.get(0))
+    }
+
+    #[test]
+    fn locked_pages_observe_committed_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("database.sqlite");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch("CREATE TABLE sessions(value);INSERT INTO sessions VALUES(1)")
+            .unwrap();
+        assert_eq!(query(&path, current).unwrap(), 1);
+        writer
+            .execute_batch("BEGIN EXCLUSIVE;UPDATE sessions SET value=2")
+            .unwrap();
+        std::thread::scope(|scope| {
+            let read = scope.spawn(|| query(&path, current));
+            std::thread::sleep(std::time::Duration::from_millis(35));
+            writer.execute_batch("COMMIT").unwrap();
+            assert_eq!(read.join().unwrap().unwrap(), 2);
+        });
     }
 
     #[test]
