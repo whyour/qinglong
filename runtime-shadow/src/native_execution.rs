@@ -142,14 +142,31 @@ fn stable_log(command: &str, folder: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_.-/".contains(&b))
         && !command.trim_start().starts_with("ql ")
-        && command
+        && (command
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_.-/ ".contains(&b))
+            || literal_schedule(command.trim_matches(' ')))
+}
+
+fn literal_schedule(command: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        super::supervisor::direct::literal_task(command)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = command;
+        false
+    }
 }
 
 #[test]
 fn only_simple_schedules_prebind_logs() {
     assert!(stable_log("bash /ql/data/scripts/foo.sh", "folder/foo"));
+    #[cfg(target_os = "linux")]
+    assert!(stable_log("task nested/a.py now -- --name='a b'", "folder"));
+    assert!(!stable_log("task nested/a.py -- --name=$HOME", "folder"));
+    assert!(!stable_log("task bash a.sh 'foo' | cat", "folder"));
     for name in ["", "/dev/null", "../logs", "a//b", "a/./b", "a b"] {
         assert!(!stable_log("task foo.py", name));
     }

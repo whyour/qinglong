@@ -38,11 +38,16 @@ impl Handoff {
             .and_then(Path::parent)
             .ok_or("missing data root")?
             .join("config");
-        // A SIGKILL leaves proper-lockfile's 30 s lease behind. Only an
-        // unfinished transfer may wait through that window. Never force-unlock.
+        // Only standalone Rust can recover its own fenced marker. An
+        // interrupted handoff can still wait through a legacy 30 s lease.
+        let acquire = if standalone {
+            Lock::standalone_scheduler
+        } else {
+            Lock::scheduler
+        };
         let mut retries = if durable::phase(db)?.is_some() { 7 } else { 0 };
         let lock = loop {
-            match Lock::scheduler(&config) {
+            match acquire(&config) {
                 Ok(lease) => break lease,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && retries > 0 => {
                     retries -= 1

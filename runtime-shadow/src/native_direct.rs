@@ -17,13 +17,20 @@ use std::{
 
 const SCRIPTS: &str = "/ql/data/scripts";
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    External,
+    Normal,
+    Positional,
+}
+
 struct Invocation<'a> {
     log: &'a str,
     env: Vec<(&'a str, &'a str)>,
-    program: &'a str,
-    // task file.{js,mjs,py,pyc} [-- args] uses run_normal, not run_else.
-    implicit: bool,
-    args: Vec<&'a str>,
+    work_dir: Option<&'a str>,
+    program: String,
+    mode: Mode,
+    args: Vec<String>,
 }
 
 fn literal(s: &str) -> bool {
@@ -41,39 +48,40 @@ fn script(s: &str) -> bool {
     )
 }
 
-// Consume complete literal words only. A quoted word must stand alone.
-// In particular, never turn a partial parse into an executable command.
-fn words(mut input: &str) -> Option<Vec<&str>> {
-    let mut out = Vec::new();
+// Only concatenate literal fragments within one word. In particular, never
+// run a partial parse, do field splitting or evaluate an expansion in Rust.
+fn words(input: &str) -> Option<Vec<String>> {
     if input.chars().any(char::is_control) {
         return None;
     }
-    loop {
-        input = input.trim_start_matches(' ');
-        let Some(first) = input.chars().next() else {
-            return Some(out);
-        };
-        if matches!(first, '\'' | '"') {
-            let (word, tail) = input[1..].split_once(first)?;
-            if (!tail.is_empty() && !tail.starts_with(' '))
-                || first == '"' && word.contains(['$', '\\', '\x60'])
-            {
-                return None;
-            }
-            out.push(word);
-            input = tail;
-        } else {
-            let (word, tail) = input.split_once(' ').unwrap_or((input, ""));
-            if !word
-                .chars()
-                .all(|c| c.is_alphanumeric() || "_./-+:@,%".contains(c))
-            {
-                return None;
-            }
-            out.push(word);
-            input = tail;
+    let mut chars = input.chars().peekable();
+    let mut out = Vec::new();
+    while chars.peek().is_some() {
+        if chars.next_if_eq(&' ').is_some() {
+            continue;
         }
+        let mut word = String::new();
+        while let Some(c) = chars.next() {
+            match c {
+                ' ' => break,
+                '\'' | '"' => loop {
+                    let part = chars.next()?;
+                    if part == c {
+                        break;
+                    }
+                    if c == '"' && matches!(part, '$' | '\\' | '\x60') {
+                        return None;
+                    }
+                    word.push(part);
+                },
+                '\\' => word.push(chars.next_if(|c| matches!(c, ' ' | '\\' | '\'' | '"'))?),
+                c if c.is_alphanumeric() || "_./-+:@,%=".contains(c) => word.push(c),
+                _ => return None,
+            }
+        }
+        out.push(word);
     }
+    Some(out)
 }
 
 fn parse(text: &str, manual: bool) -> Option<Invocation<'_>> {
@@ -82,6 +90,16 @@ fn parse(text: &str, manual: bool) -> Option<Invocation<'_>> {
         return None;
     }
     let (prefix, body) = rest.split_once("task ")?;
+    let (prefix, work_dir) = match prefix.rsplit_once("work_dir=") {
+        Some((before, quoted)) => {
+            let dir = quoted.strip_prefix('\'')?.strip_suffix("' ")?;
+            if !relative(dir.strip_prefix('/').unwrap_or(dir)) {
+                return None;
+            }
+            (before, Some(dir))
+        }
+        None => (prefix, None),
+    };
     let mut fields = prefix
         .split_ascii_whitespace()
         .map(|s| s.split_once('='))
@@ -118,39 +136,64 @@ fn parse(text: &str, manual: bool) -> Option<Invocation<'_>> {
         return None;
     }
     fields.push(("real_log_path", log));
-    let argv = words(body)?;
-    let (&program, args) = argv.split_first()?;
+    if let Some(dir) = work_dir {
+        fields.push(("work_dir", dir));
+    }
+    let (program, args, mode) = operands(body)?;
+    Some(Invocation {
+        log,
+        env: fields,
+        work_dir,
+        program,
+        args,
+        mode,
+    })
+}
+
+// Scheduled commands with quoting must pass exactly the same grammar as a
+// manual launch before the scheduler may assign a log on their behalf.
+pub(crate) fn literal_task(command: &str) -> bool {
+    operands(command.strip_prefix("task ").unwrap_or(command)).is_some()
+}
+
+fn operands(body: &str) -> Option<(String, Vec<String>, Mode)> {
+    let mut argv = words(body)?.into_iter();
+    let program = argv.next()?;
+    let mut args: Vec<_> = argv.collect();
     let interpreter = match program.rsplit_once('.') {
         Some((_, "js" | "mjs")) => Some("node"),
         Some((_, "py" | "pyc")) => Some("python3"),
         _ => None,
     };
     if let Some(interpreter) = interpreter {
-        if program.starts_with('-') || !args.is_empty() && args[0] != "--" {
+        if program.starts_with('-') {
             return None;
         }
-        let mut script_args = vec![program];
-        script_args.extend_from_slice(args.get(1..).unwrap_or_default());
-        return Some(Invocation {
-            log,
-            env: fields,
-            program: interpreter,
-            implicit: true,
-            args: script_args,
-        });
+        // task.sh separates script parameters at the first "--". run_normal
+        // consumes "now"; run_else receives the original positional arguments.
+        let (skip, mode) = match args.first().map(String::as_str) {
+            None => (0, Mode::Normal),
+            Some("--") => (1, Mode::Normal),
+            Some("now") if args.len() == 1 => (1, Mode::Normal),
+            Some("now") if args.get(1).is_some_and(|a| a == "--") => (2, Mode::Normal),
+            Some("conc" | "desi" | "now") => return None,
+            _ if args.iter().any(|s| s == "--") => return None,
+            _ => (0, Mode::Positional),
+        };
+        args.splice(..skip, [program]);
+        return Some((interpreter.to_owned(), args, mode));
     }
     if args
         .iter()
-        .any(|a| matches!(*a, "--" | "now" | "desi" | "conc" | "-c"))
+        .any(|a| matches!(a.as_str(), "--" | "now" | "desi" | "conc" | "-c"))
     {
         return None;
     }
-    match program {
+    match program.as_str() {
         "bash" | "sh" | "python" | "python3" | "node" => {
-            let first = match (program, args) {
-                ("python" | "python3", ["-u" | "-B", file, ..]) => *file,
-                (_, [file, ..]) => *file,
-                _ => return None,
+            let first = match (program.as_str(), args.first()?.as_str()) {
+                ("python" | "python3", "-u" | "-B") => args.get(1)?,
+                (_, file) => file,
             };
             if first.starts_with('-') || !script(first) {
                 return None;
@@ -164,51 +207,58 @@ fn parse(text: &str, manual: bool) -> Option<Invocation<'_>> {
         | "xargs" | "which" | "unzip" | "zip" | "nproc" | "timeout" => {}
         _ => return None,
     }
-    Some(Invocation {
-        log,
-        env: fields,
-        program,
-        implicit: false,
-        args: args.to_vec(),
-    })
+    Some((program, args, Mode::External))
 }
 
 impl Invocation<'_> {
     fn command(&self) -> Option<Command> {
-        let path = stock::executable(self.program)?;
+        // run_else clears generated names before starting an implicit script.
+        // Retain the wrapper when that could change the inherited environment.
+        if self.mode == Mode::Positional {
+            match fs::symlink_metadata("/ql/shell/preload/env.sh") {
+                Ok(meta) if meta.is_file() && meta.len() == 0 => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                _ => return None,
+            }
+        }
+        let path = stock::executable(&self.program)?;
         let mut cmd = Command::new(&path);
-        cmd.arg0(self.program)
+        cmd.arg0(&self.program)
             .env("_", &path)
             .envs(self.env.iter().copied());
         // otask.sh run_else changes directory for the first script operand
         // and replaces every equal operand. Preserve both logical directories.
         let mut cwd = PathBuf::from(SCRIPTS);
         let mut old = "/ql";
-        let mut args = self.args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut args = self.args.clone();
+        if let Some(dir) = self.work_dir {
+            cwd.push(dir);
+        }
         if let Some(file) = self.args.iter().find(|a| script(a))
             && let Some((dir, name)) = file.rsplit_once('/')
         {
-            if dir.is_empty() || dir.starts_with('-') || dir.starts_with("//") {
-                return None;
-            }
-            if dir != "." {
-                let clean = dir.strip_prefix("./").unwrap_or(dir);
-                if !relative(clean.trim_start_matches('/')) {
+            if self.work_dir.is_none() {
+                if dir.is_empty() || dir.starts_with('-') || dir.starts_with("//") {
                     return None;
                 }
-                cwd.push(clean);
-            }
-            old = SCRIPTS;
-            if self.implicit {
-                if name.starts_with('-') {
-                    return None;
+                if dir != "." {
+                    let clean = dir.strip_prefix("./").unwrap_or(dir);
+                    if !relative(clean.trim_start_matches('/')) {
+                        return None;
+                    }
+                    cwd.push(clean);
                 }
-                // run_normal passes the basename, leaving script arguments untouched.
-                args[0] = name.to_owned();
-            } else {
-                for arg in &mut args {
-                    if arg.as_str() == *file {
-                        *arg = format!("./{name}")
+                old = SCRIPTS;
+            }
+            match self.mode {
+                Mode::Normal if name.starts_with('-') => return None,
+                Mode::Normal => args[0] = name.to_owned(),
+                Mode::Positional => args[0] = format!("./{name}"),
+                Mode::External => {
+                    for arg in &mut args {
+                        if arg == file {
+                            *arg = format!("./{name}")
+                        }
                     }
                 }
             }
@@ -217,9 +267,9 @@ impl Invocation<'_> {
             return None;
         }
         cmd.current_dir(&cwd).env("PWD", &cwd).env("OLDPWD", old);
-        if matches!(self.program, "python3" | "node") {
+        if matches!(self.program.as_str(), "python3" | "node") {
             let file = cwd.join(args.first()?);
-            if self.implicit && !file.is_file() {
+            if self.mode != Mode::External && !file.is_file() {
                 return None;
             }
             if file.is_file() {
@@ -318,7 +368,10 @@ pub(super) fn launch(
     }
     let task = parse(text.to_str()?, shared)?;
     let mut cmd = task.command()?;
-    let en = stock::prepare(&mut cmd, task.implicit.then_some(task.program))?;
+    let en = stock::prepare(
+        &mut cmd,
+        (task.mode != Mode::External).then_some(task.program.as_str()),
+    )?;
     let mut session = Session {
         start: now() / 1000,
         en,
@@ -370,7 +423,7 @@ mod tests {
             "real_log_path='job/1.log' no_delay=true real_time=true no_tee=true ID=8 task ";
         let text = format!("{manual}nested/测试.py -- 'a b' 'literal $x' \"\" nested/测试.py");
         let job = parse(&text, true).unwrap();
-        assert!(job.implicit);
+        assert_eq!(job.mode, Mode::Normal);
         assert_eq!(job.program, "python3");
         assert_eq!(
             job.args,
@@ -390,6 +443,30 @@ mod tests {
     }
 
     #[test]
+    fn script_modes_and_literal_fragments() {
+        let job = parse(r#"real_log_path='job/1.log' no_delay=true real_time=true no_tee=true ID=8 work_dir='folder' task nested/test.py now -- --key="two words" a'b' c\ d '' 'x$y' "z"end"#, true).unwrap();
+        assert_eq!(job.work_dir, Some("folder"));
+        assert_eq!(job.mode, Mode::Normal);
+        assert_eq!(
+            job.args,
+            [
+                "nested/test.py",
+                "--key=two words",
+                "ab",
+                "c d",
+                "",
+                "x$y",
+                "zend"
+            ]
+        );
+        let (program, args, mode) =
+            operands("nested/test.js --input='a b' nested/test.js").unwrap();
+        assert_eq!(mode, Mode::Positional);
+        assert_eq!(program, "node");
+        assert_eq!(args, ["nested/test.js", "--input=a b", "nested/test.js"]);
+    }
+
+    #[test]
     fn only_prebound_simple_commands() {
         let manual = "real_log_path='job/1.log' no_delay=true QL_CRON_REVISION=4 real_time=true no_tee=true ID=8 ";
         let scheduled = "real_log_path='job/1.log' real_time=false no_tee=true ID=8 log_name=job ";
@@ -403,7 +480,7 @@ mod tests {
             "task task.ts",
             "task foo.js conc KEY",
             "task foo.py desi KEY",
-            "task foo.py now",
+            "task foo.py now unexpected",
             "task -m 1 sleep 3",
             "task echo hi",
             "task bash -c id",
@@ -411,7 +488,14 @@ mod tests {
             "task sleep 1 | cat",
             "task cat ~/x",
             "task ls *",
-            "task cat 'foo'bar",
+            "task cat 'foo'bar$x",
+            "task cat a*'b'",
+            "task cat dir/../$x",
+            "task cat ~root/foo",
+            "task cat --name=\"$(id)\"",
+            "task cat --name={a,b}",
+            "task foo.py a -- b",
+            "task cat a\\",
             "task cat 'unterminated",
             "task cat \"$HOME\"",
             "task cat \"\x60id\x60\"",
@@ -420,7 +504,9 @@ mod tests {
             "task id\nid",
             "task id >tmp",
             "task_before='hi' task id",
-            "work_dir='dir' task id",
+            "work_dir='../dir' task id",
+            "work_dir='dir//sub' task id",
+            "work_dir='dir' task_before='echo x' task id",
             "ql check",
         ] {
             assert!(parse(&format!("{manual}{body}"), true).is_none(), "{body}");

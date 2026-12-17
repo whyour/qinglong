@@ -30,7 +30,148 @@ use tokio::sync::{mpsc, oneshot};
 
 #[derive(Clone)]
 pub(crate) struct Control(mpsc::Sender<Request>);
-pub(crate) type Inbox = mpsc::Receiver<Request>;
+pub(crate) struct Inbox {
+    rx: mpsc::Receiver<Request>,
+    pending: Option<Request>,
+}
+
+impl Request {
+    pub(super) fn single_submission(&self) -> Option<i64> {
+        match &self.action {
+            Action::Submit(_, ids) if ids.len() == 1 => ids.first().copied(),
+            _ => None,
+        }
+    }
+}
+
+impl Inbox {
+    // Only take a distinct manual submission already waiting at the front.
+    // A duplicate must see the first job's normal overlap/queue decision.
+    pub(super) fn next_submission(&mut self, seen: &mut Selection) -> Option<Request> {
+        let request = self.pending.take().or_else(|| self.rx.try_recv().ok())?;
+        if request
+            .single_submission()
+            .is_some_and(|id| seen.insert(id))
+        {
+            return Some(request);
+        }
+        self.pending = Some(request);
+        None
+    }
+
+    pub(super) async fn recv(&mut self) -> Option<Request> {
+        match self.pending.take() {
+            Some(r) => Some(r),
+            None => self.rx.recv().await,
+        }
+    }
+
+    // Only service consecutive probes at the head of the FIFO. Do not move
+    // mutations across scheduler phases or let a flood of probes stall jobs.
+    pub(super) fn probes(
+        &mut self,
+        db: &Connection,
+        ready: bool,
+        lease: Option<&super::handoff::Handoff>,
+    ) -> Result<()> {
+        if self.pending.is_some() {
+            return Ok(());
+        }
+        for _ in 0..8 {
+            let Ok(request) = self.rx.try_recv() else {
+                break;
+            };
+            if request.reply.is_closed() {
+                continue;
+            }
+            if !matches!(request.action, Action::Probe) {
+                self.pending = Some(request);
+                break;
+            }
+            if let Some(guard) = lease {
+                guard.check()?;
+            }
+            let _ = request.reply.send(probe(db, ready));
+        }
+        Ok(())
+    }
+}
+
+fn probe(db: &Connection, ready: bool) -> Reply {
+    if ready
+        && db
+            .prepare_cached("SELECT COUNT(*) FROM Crontabs WHERE id=0")
+            .and_then(|mut stmt| stmt.query_row([], |r| r.get::<_, u64>(0)))
+            .is_ok()
+    {
+        Reply::new(json!({"code":200}))
+    } else {
+        Reply::unavailable()
+    }
+}
+
+#[tokio::test]
+async fn manual_batches_stop_at_the_first_duplicate_or_other_action() {
+    let (control, mut inbox) = channel();
+    let submit = |id| {
+        Action::Submit(
+            Writer::App {
+                token: String::new(),
+                scope: "crons",
+            },
+            Selection::from([id]),
+        )
+    };
+    let mut replies = vec![];
+    for action in [submit(2), submit(1), Action::Probe, submit(3)] {
+        let (reply, rx) = oneshot::channel();
+        assert!(control.0.try_send(Request { action, reply }).is_ok());
+        replies.push(rx);
+    }
+    let mut seen = Selection::from([1]);
+    assert_eq!(
+        inbox
+            .next_submission(&mut seen)
+            .unwrap()
+            .single_submission(),
+        Some(2)
+    );
+    assert!(inbox.next_submission(&mut seen).is_none());
+    assert_eq!(inbox.recv().await.unwrap().single_submission(), Some(1));
+    assert!(inbox.next_submission(&mut seen).is_none());
+    assert!(matches!(inbox.recv().await.unwrap().action, Action::Probe));
+    assert_eq!(inbox.recv().await.unwrap().single_submission(), Some(3));
+}
+
+#[tokio::test]
+async fn probes_preserve_fifo_readiness_and_live_database_checks() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE Crontabs(id INTEGER PRIMARY KEY)")?;
+    let (control, mut inbox) = channel();
+    let send = |action| {
+        let (reply, rx) = oneshot::channel();
+        assert!(control.0.try_send(Request { action, reply }).is_ok());
+        rx
+    };
+    let head = send(Action::Probe);
+    let _poll = send(Action::Poll(vec![42]));
+    let mut tail = send(Action::Probe);
+    inbox.probes(&db, true, None)?;
+    assert_eq!(head.await?.body["code"], 200);
+    inbox.probes(&db, true, None)?;
+    assert!(matches!(
+        tail.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(inbox.recv().await.unwrap().action,Action::Poll(ids) if ids == [42]));
+    inbox.probes(&db, false, None)?;
+    assert_eq!(tail.await?.body["code"], 503);
+    db.execute_batch("DROP TABLE Crontabs")?;
+    let stale = send(Action::Probe);
+    inbox.probes(&db, true, None)?;
+    assert_eq!(stale.await?.body["code"], 503);
+    Ok(())
+}
 pub(crate) struct Request {
     action: Action,
     reply: oneshot::Sender<Reply>,
@@ -73,7 +214,7 @@ impl Reply {
 
 pub(crate) fn channel() -> (Control, Inbox) {
     let (tx, rx) = mpsc::channel(64);
-    (Control(tx), rx)
+    (Control(tx), Inbox { rx, pending: None })
 }
 
 impl Control {
@@ -130,21 +271,7 @@ pub(super) fn handle(
     let mut changed = false;
     let result = (|| -> Result<Reply> {
         let (writer, ids) = match &action {
-            Action::Probe => {
-                return Ok(
-                    if ready
-                        && db
-                            .query_row("SELECT COUNT(*) FROM Crontabs WHERE id=0", [], |r| {
-                                r.get::<_, u64>(0)
-                            })
-                            .is_ok()
-                    {
-                        Reply::new(json!({"code":200}))
-                    } else {
-                        Reply::unavailable()
-                    },
-                );
-            }
+            Action::Probe => return Ok(probe(db, ready)),
             Action::Poll(ids) => return stop::poll(db, ids),
             // Views are panel metadata. Their IDs do not refer to jobs.
             Action::View(_, change) if !ready && change.needs_ready() => {

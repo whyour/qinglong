@@ -538,6 +538,11 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
         if let Some(guard) = &handoff {
             guard.check()?;
         }
+        // A burst can keep the writer busy across several independent commits.
+        // Answer queued health checks between phases, never inside a transaction.
+        if !stopping && let Some(inbox) = control.as_mut() {
+            inbox.probes(&db, valid, handoff.as_ref())?;
+        }
         let tick = async {
             // A probe, timer or start stamp can win select! even when
             // several children have exited. Drain them before flushing
@@ -629,6 +634,9 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
                 settle |= cancelling;
             }
             if settle {
+                if !stopping && let Some(inbox) = control.as_mut() {
+                    inbox.probes(&db, valid, handoff.as_ref())?;
+                }
                 inherited = execution::settle(path, &mut db, &scope, &owner).await?;
                 manual::restore(&mut db, &scope, &owner)?;
                 if db
@@ -668,6 +676,9 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
                 // existing 100 ms poll deadline even under a stream of probes.
                 // New work, cancellations and completions bypass this delay.
                 if pumping && (stopping || repoll.is_none_or(|until| tokio::time::Instant::now() >= until)) {
+                    if !stopping && let Some(inbox) = control.as_mut() {
+                        inbox.probes(&db, valid, handoff.as_ref())?;
+                    }
                     pumping = queue::pump(&mut db, &timers.tasks, &owner, &paths, &mut children, &timings).await?;
                     repoll = pumping.then(|| tokio::time::Instant::now() + Duration::from_millis(100));
                 }
@@ -752,13 +763,26 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
             _=timings.receive()=>{},
             _=watcher.tick(),if control.is_some() && !stopping=>refresh=true,
             Some(request)=async {control.as_mut().unwrap().recv().await},if control.is_some() && !stopping=>{
-                if let Some(guard)=&handoff {guard.check()?;}
-                let (submitted,stopped)=control::handle(request,&mut db,&mut scope,all,&mut timers,&owner,valid,&paths);
-                if submitted || stopped { repoll = None; }
-                pumping|=submitted || stopped;
-                cancelling|=stopped;
-                settle|=stopped;
-                if all && submitted {refresh=true;}
+                // Amortize the queue scan and supervisor launch, never the
+                // authorization check, transaction or reply. Do not wait to fill a batch.
+                let first = request.single_submission().filter(|_| all && crate::bootstrap::enabled());
+                let mut seen = Selection::from_iter(first);
+                let started = std::time::Instant::now();
+                let mut current = request;
+                loop {
+                    if let Some(guard)=&handoff {guard.check()?;}
+                    let (submitted,stopped)=control::handle(current,&mut db,&mut scope,all,&mut timers,&owner,valid,&paths);
+                    if submitted || stopped { repoll = None; }
+                    pumping|=submitted || stopped;
+                    cancelling|=stopped;
+                    settle|=stopped;
+                    if all && submitted {refresh=true;}
+                    if !submitted || seen.is_empty() || seen.len() >= 8 || started.elapsed() >= Duration::from_millis(16) {
+                        break;
+                    }
+                    let Some(next) = control.as_mut().unwrap().next_submission(&mut seen) else { break };
+                    current = next;
+                }
             },
             _=term.recv()=>if rollback{return Err("rollback interrupted".into())}else{stopping=true},
             _=interrupt.recv()=>if rollback{return Err("rollback interrupted".into())}else{stopping=true},
