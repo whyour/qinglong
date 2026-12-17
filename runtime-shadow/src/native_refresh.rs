@@ -4,9 +4,13 @@ use std::{path::Path, time::Duration};
 use tokio::time::{Instant, sleep_until};
 
 const FAST: Duration = Duration::from_millis(250);
-const IDLE: Duration = Duration::from_secs(2);
+// After a filesystem hint, keep one short follow-up check: the write
+// may precede COMMIT. Only a complete quiet window earns a longer sleep.
+const FOLLOW_UP: Duration = Duration::from_secs(2);
+const IDLE: Duration = Duration::from_secs(10);
 
 pub(super) struct Refresh {
+    quiet: bool,
     next: Instant,
     earliest: Instant,
     #[cfg(target_os = "linux")]
@@ -16,6 +20,7 @@ pub(super) struct Refresh {
 impl Refresh {
     pub(super) fn new(path: &Path) -> Self {
         Self {
+            quiet: false,
             next: Instant::now(),
             earliest: Instant::now(),
             #[cfg(target_os = "linux")]
@@ -33,7 +38,18 @@ impl Refresh {
         let fast = true;
         let now = Instant::now();
         self.earliest = now + FAST;
-        self.next = now + until_due.min(if fast { FAST } else { IDLE });
+        let limit = if fast {
+            FAST
+        } else if self.quiet {
+            IDLE
+        } else {
+            FOLLOW_UP
+        };
+        let wait = until_due.min(limit);
+        self.next = now + wait;
+        // If a control message arms us again before this sleep completes
+        // we have no evidence that the interval was quiet.
+        self.quiet = false;
     }
 
     pub(super) async fn tick(&mut self) {
@@ -42,7 +58,10 @@ impl Refresh {
             && self.next > Instant::now() + FAST
         {
             tokio::select! {
-                _ = sleep_until(self.next) => return,
+                _ = sleep_until(self.next) => {
+                    self.quiet = self.next.duration_since(self.earliest) >= FOLLOW_UP - FAST;
+                    return;
+                }
                 result = changed(changes) => {
                     if result.is_err() {
                         self.changes = None;
@@ -127,6 +146,41 @@ async fn changed(fd: &tokio::io::unix::AsyncFd<std::fs::File>) -> std::io::Resul
 mod tests {
     use super::*;
     use rusqlite::Connection;
+
+    #[tokio::test]
+    async fn only_back_off_after_a_quiet_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let writer = Connection::open(&path).unwrap();
+        let mut refresh = Refresh::new(&path);
+        refresh.arm(false, None);
+        assert!(refresh.next <= Instant::now() + FOLLOW_UP);
+        refresh.tick().await;
+        refresh.arm(false, None);
+        assert!(refresh.next > Instant::now() + FOLLOW_UP);
+        // Neither a real commit nor losing the watched directory should
+        // wait for the long safety timeout.
+        writer.execute_batch("CREATE TABLE t(x)").unwrap();
+        tokio::time::timeout(Duration::from_secs(1), refresh.tick())
+            .await
+            .unwrap();
+        refresh.arm(false, None);
+        assert!(refresh.next <= Instant::now() + FOLLOW_UP);
+        refresh.quiet = true;
+        refresh.arm(false, Some(super::super::now() + 70));
+        assert!(refresh.next <= Instant::now() + Duration::from_millis(70));
+        refresh.quiet = true;
+        refresh.arm(true, None);
+        assert!(refresh.next <= Instant::now() + FAST);
+        drop(writer);
+        refresh.quiet = true;
+        refresh.arm(false, None);
+        dir.close().unwrap();
+        tokio::time::timeout(Duration::from_secs(1), refresh.tick())
+            .await
+            .unwrap();
+        assert!(refresh.changes.is_none());
+    }
 
     #[tokio::test]
     async fn idle_wakes_on_external_commits_and_falls_back_without_a_watch() {

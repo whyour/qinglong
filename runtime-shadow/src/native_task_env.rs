@@ -293,7 +293,36 @@ fn config(cmd: &mut Command, text: &str, generated: bool) -> Option<()> {
     Some(())
 }
 
-pub(super) fn prepare(cmd: &mut Command) -> Option<bool> {
+// For implicit scripts check_file lets the existing language preload
+// consume env.js/env.py and run the language-specific hooks. Never source
+// env.sh as well, or inject these options into explicit interpreters.
+fn preload(cmd: &mut Command, implicit: Option<&str>) -> Option<()> {
+    let file = "/ql/shell/preload/env.sh";
+    let Some(program) = implicit else {
+        return config(cmd, &contents(file)?, true);
+    };
+    if absent(file) {
+        return Some(());
+    }
+    if !fs::symlink_metadata(file).ok()?.is_file()
+        || cmd.get_envs().any(|(key, _)| key == "PYTHONPATH")
+    {
+        return None;
+    }
+    let python = env::var_os("PYTHONPATH").unwrap_or_default();
+    cmd.env("PREV_NODE_OPTIONS", "")
+        .env("PREV_PYTHONPATH", &python);
+    if program == "node" {
+        cmd.env("NODE_OPTIONS", "-r \"/ql/shell/preload/sitecustomize.js\" ");
+    } else {
+        let mut paths = std::ffi::OsString::from("/ql/shell/preload:/ql/data/config:");
+        paths.push(python);
+        cmd.env("PYTHONPATH", paths);
+    }
+    Some(())
+}
+
+pub(super) fn prepare(cmd: &mut Command, implicit: Option<&str>) -> Option<bool> {
     let expected = env::var(STAMP).ok()?;
     stock()?;
     paths(cmd)?;
@@ -313,7 +342,7 @@ pub(super) fn prepare(cmd: &mut Command) -> Option<bool> {
     if !matches!(lang.as_str(), "" | "zh" | "en") {
         return None;
     }
-    config(cmd, &contents("/ql/shell/preload/env.sh")?, true)?;
+    preload(cmd, implicit)?;
     for hook in [
         "/ql/data/config/task_before.sh",
         "/ql/data/config/task_after.sh",

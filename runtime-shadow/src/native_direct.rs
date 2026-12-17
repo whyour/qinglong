@@ -21,6 +21,8 @@ struct Invocation<'a> {
     log: &'a str,
     env: Vec<(&'a str, &'a str)>,
     program: &'a str,
+    // task file.{js,mjs,py,pyc} [-- args] uses run_normal, not run_else.
+    implicit: bool,
     args: Vec<&'a str>,
 }
 
@@ -37,6 +39,41 @@ fn script(s: &str) -> bool {
         s.rsplit_once('.'),
         Some((_, "sh" | "js" | "mjs" | "py" | "pyc" | "ts"))
     )
+}
+
+// Consume complete literal words only. A quoted word must stand alone.
+// In particular, never turn a partial parse into an executable command.
+fn words(mut input: &str) -> Option<Vec<&str>> {
+    let mut out = Vec::new();
+    if input.chars().any(char::is_control) {
+        return None;
+    }
+    loop {
+        input = input.trim_start_matches(' ');
+        let Some(first) = input.chars().next() else {
+            return Some(out);
+        };
+        if matches!(first, '\'' | '"') {
+            let (word, tail) = input[1..].split_once(first)?;
+            if (!tail.is_empty() && !tail.starts_with(' '))
+                || first == '"' && word.contains(['$', '\\', '\x60'])
+            {
+                return None;
+            }
+            out.push(word);
+            input = tail;
+        } else {
+            let (word, tail) = input.split_once(' ').unwrap_or((input, ""));
+            if !word
+                .chars()
+                .all(|c| c.is_alphanumeric() || "_./-+:@,%".contains(c))
+            {
+                return None;
+            }
+            out.push(word);
+            input = tail;
+        }
+    }
 }
 
 fn parse(text: &str, manual: bool) -> Option<Invocation<'_>> {
@@ -81,34 +118,58 @@ fn parse(text: &str, manual: bool) -> Option<Invocation<'_>> {
         return None;
     }
     fields.push(("real_log_path", log));
-    let mut words = body.split(' ').filter(|s| !s.is_empty());
-    let program = words.next()?;
-    // Exclude shell builtins, task functions, implicit script interpreters and
-    // special task options. None of these commands source the user's script.
-    let args: Vec<_> = words.collect();
-    if !args
+    let argv = words(body)?;
+    let (&program, args) = argv.split_first()?;
+    let interpreter = match program.rsplit_once('.') {
+        Some((_, "js" | "mjs")) => Some("node"),
+        Some((_, "py" | "pyc")) => Some("python3"),
+        _ => None,
+    };
+    if let Some(interpreter) = interpreter {
+        if program.starts_with('-') || !args.is_empty() && args[0] != "--" {
+            return None;
+        }
+        let mut script_args = vec![program];
+        script_args.extend_from_slice(args.get(1..).unwrap_or_default());
+        return Some(Invocation {
+            log,
+            env: fields,
+            program: interpreter,
+            implicit: true,
+            args: script_args,
+        });
+    }
+    if args
         .iter()
-        .all(|a| literal(a) && !matches!(*a, "--" | "now" | "desi" | "conc" | "-c"))
+        .any(|a| matches!(*a, "--" | "now" | "desi" | "conc" | "-c"))
     {
         return None;
     }
     match program {
         "bash" | "sh" | "python" | "python3" | "node" => {
-            if args.first()?.starts_with('-') || !script(args[0]) {
+            let first = match (program, args) {
+                ("python" | "python3", ["-u" | "-B", file, ..]) => *file,
+                (_, [file, ..]) => *file,
+                _ => return None,
+            };
+            if first.starts_with('-') || !script(first) {
                 return None;
             }
         }
         "sleep" | "cat" | "date" | "uname" | "id" | "whoami" | "hostname" | "uptime" | "ls"
         | "df" | "du" | "free" | "stat" | "wc" | "head" | "tail" | "sort" | "uniq" | "touch"
         | "mkdir" | "printenv" | "env" | "curl" | "wget" | "git" | "tar" | "gzip" | "rsync"
-        | "cp" | "mv" | "find" | "grep" | "sed" | "awk" => {}
+        | "cp" | "mv" | "find" | "grep" | "sed" | "awk" | "cut" | "diff" | "tr" | "tee"
+        | "realpath" | "basename" | "dirname" | "sha256sum" | "sha512sum" | "md5sum" | "jq"
+        | "xargs" | "which" | "unzip" | "zip" | "nproc" | "timeout" => {}
         _ => return None,
     }
     Some(Invocation {
         log,
         env: fields,
         program,
-        args,
+        implicit: false,
+        args: args.to_vec(),
     })
 }
 
@@ -138,9 +199,17 @@ impl Invocation<'_> {
                 cwd.push(clean);
             }
             old = SCRIPTS;
-            for arg in &mut args {
-                if arg.as_str() == *file {
-                    *arg = format!("./{name}")
+            if self.implicit {
+                if name.starts_with('-') {
+                    return None;
+                }
+                // run_normal passes the basename, leaving script arguments untouched.
+                args[0] = name.to_owned();
+            } else {
+                for arg in &mut args {
+                    if arg.as_str() == *file {
+                        *arg = format!("./{name}")
+                    }
                 }
             }
         }
@@ -150,6 +219,9 @@ impl Invocation<'_> {
         cmd.current_dir(&cwd).env("PWD", &cwd).env("OLDPWD", old);
         if matches!(self.program, "python3" | "node") {
             let file = cwd.join(args.first()?);
+            if self.implicit && !file.is_file() {
+                return None;
+            }
             if file.is_file() {
                 let id = env::var("QL_TRIGGER_ID").ok()?;
                 cmd.env("QL_SCRIPT_START_FILE", format!("/ql/.tmp/cron-start-{id}"))
@@ -246,7 +318,7 @@ pub(super) fn launch(
     }
     let task = parse(text.to_str()?, shared)?;
     let mut cmd = task.command()?;
-    let en = stock::prepare(&mut cmd)?;
+    let en = stock::prepare(&mut cmd, task.implicit.then_some(task.program))?;
     let mut session = Session {
         start: now() / 1000,
         en,
@@ -293,6 +365,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn literal_arguments_and_automatic_interpreters() {
+        let manual =
+            "real_log_path='job/1.log' no_delay=true real_time=true no_tee=true ID=8 task ";
+        let text = format!("{manual}nested/测试.py -- 'a b' 'literal $x' \"\" nested/测试.py");
+        let job = parse(&text, true).unwrap();
+        assert!(job.implicit);
+        assert_eq!(job.program, "python3");
+        assert_eq!(
+            job.args,
+            ["nested/测试.py", "a b", "literal $x", "", "nested/测试.py"]
+        );
+        for body in [
+            "foo.js",
+            "nested/a.mjs -- --flag",
+            "foo.pyc",
+            "cat 'a b'",
+            "bash \"a b.sh\" 1",
+            "python3 -u foo.py",
+            "sha256sum data",
+        ] {
+            assert!(parse(&format!("{manual}{body}"), true).is_some(), "{body}");
+        }
+    }
+
+    #[test]
     fn only_prebound_simple_commands() {
         let manual = "real_log_path='job/1.log' no_delay=true QL_CRON_REVISION=4 real_time=true no_tee=true ID=8 ";
         let scheduled = "real_log_path='job/1.log' real_time=false no_tee=true ID=8 log_name=job ";
@@ -303,7 +400,9 @@ mod tests {
         assert!(parse(&format!("{scheduled}task sleep 3"), false).is_some());
         for body in [
             "task test.sh",
-            "task task.js",
+            "task task.ts",
+            "task foo.js conc KEY",
+            "task foo.py desi KEY",
             "task foo.py now",
             "task -m 1 sleep 3",
             "task echo hi",
@@ -312,7 +411,11 @@ mod tests {
             "task sleep 1 | cat",
             "task cat ~/x",
             "task ls *",
-            "task cat 'foo'",
+            "task cat 'foo'bar",
+            "task cat 'unterminated",
+            "task cat \"$HOME\"",
+            "task cat \"\x60id\x60\"",
+            "task cat 'x' > /tmp/y",
             "task sleep $x",
             "task id\nid",
             "task id >tmp",
