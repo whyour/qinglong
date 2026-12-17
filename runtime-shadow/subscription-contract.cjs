@@ -227,7 +227,53 @@ module.exports = async function subscriptions(
     },
   );
   await t.test(
-    'invalid input, unsupported operations, lock and process identity',
+    'private credentials, shared storage and atomic validation',
+    async () => {
+      const repo = {
+        ...payload,
+        type: 'private-repo',
+        url: 'https://example.invalid/team/project.git',
+        pull_type: 'user-pwd',
+        pull_option: { username: 'user', password: 'fixture@secret' },
+        alias: 'private/one',
+        branch: 'release',
+      };
+      const create = async (doc) => {
+        const res = await call(rust, root, 'POST', doc, token);
+        assert.equal(res.status, 200);
+        assert.ok(!res.body.data.command.includes('fixture@secret'));
+        return res.body.data.id;
+      };
+      const first = await create(repo);
+      const second = await create({
+        ...repo,
+        alias: 'private/two',
+        branch: 'release/one',
+      });
+      const raw = await create({ ...payload, alias: 'files/other' });
+      const base = path.join(dir, 'repo/team_project_release');
+      const nested = path.join(base, 'one');
+      const script = path.join(dir, 'scripts/raw_owner_payload.sh');
+      fs.mkdirSync(nested, { recursive: true });
+      fs.writeFileSync(script, 'test');
+      await api(rust, 'DELETE', '?force=true', [first]);
+      assert.ok(fs.existsSync(nested));
+      fs.unlinkSync(script);
+      fs.symlinkSync(nested, script);
+      assert.equal(
+        (await call(rust, root + '?force=true', 'DELETE', [second, raw], token))
+          .status,
+        400,
+      );
+      assert.ok(row(second) && row(raw) && fs.existsSync(nested));
+      fs.unlinkSync(script);
+      fs.writeFileSync(script, 'test');
+      await api(rust, 'DELETE', '?force=true', [second, raw]);
+      assert.ok(!fs.existsSync(nested) && !fs.existsSync(script));
+    },
+  );
+  await t.test(
+    'invalid input, subscription lock and process identity',
     async () => {
       const post = (body) => call(rust, root, 'POST', body, token);
       for (const alias of ['../bad', '/abs', 'a//b', '~ssh', 'a/./b', 'a b'])
@@ -238,7 +284,7 @@ module.exports = async function subscriptions(
       );
       assert.equal(
         (await post({ ...payload, type: 'private-repo' })).status,
-        501,
+        400,
       );
       assert.equal(
         (
@@ -272,11 +318,6 @@ module.exports = async function subscriptions(
         (await post({ ...payload, alias: 'protected' })).status,
         409,
       );
-      assert.equal(
-        (await call(rust, root + '?force=true', 'DELETE', [id], token)).status,
-        501,
-      );
-      assert.ok(row(id));
       db.prepare('UPDATE Subscriptions SET pid=? WHERE id=?').run(
         process.pid,
         id,
@@ -286,7 +327,8 @@ module.exports = async function subscriptions(
         409,
       );
       db.prepare('UPDATE Subscriptions SET pid=NULL WHERE id=?').run(id);
-      await api(rust, 'DELETE', '', [id]);
+      await api(rust, 'DELETE', '?force=true', [id]);
+      assert.ok(!row(id));
     },
   );
 };

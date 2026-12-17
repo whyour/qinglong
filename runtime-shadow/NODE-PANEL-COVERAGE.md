@@ -12,12 +12,12 @@
 | --- | --- | --- |
 | `loaders`、http、health、user、open、sock | `main`、`bootstrap`、`http`、`panel`、`account`、`applications`、`health`、`sockjs`、`realtime` | 独立开关下 HTTP 与调度同进程。健康检查沿用 grpc 字段。旧卷须已迁移，启动不会替代任意版本的 Node 数据迁移 |
 | `cron/scheduling`、schedule、grpc、cron | `native_timer`、`native_durable`、`native_handoff`、`native_production`、`native_spool`、`native_plans` | 原生周期、系统、开机、一次性调度有对应实现。独立运行无需常驻 Node gRPC，混合接管与回退仍要验证原服务 |
-| `cron/execution`、`cron/settlement`、`cron/history`、`cron/identity` | `native_control`、`native_manual`、`native_queue`、`native_execution`、`native_supervisor`、`native_stop`、`receipts`、`settlement` | 保留授权前持久化、单实例和回执去重。无可信回执时保留未知状态。监护进程失去父进程或回执发布失败时仍会尝试 Node 报告器 |
+| `cron/execution`、`cron/settlement`、`cron/history`、`cron/identity` | `native_control`、`native_manual`、`native_queue`、`native_execution`、`native_supervisor`、`native_stop`、`receipts`、`settlement` | 保留授权前持久化、单实例和回执去重。无可信回执时保留未知状态。独立监护进程已使用 Rust 异常报告器，旧模式保留 Node 回退 |
 | `cron/queries`、`cron/compatibility`、cronView、metrics、log、retention | `native_queries`、`native_views`、`native_history`、`legacy_status`、`dashboard`、`dashboard_audit`、`logs`、`retention` | 保留旧状态和查询投影。旧客户端、别名、实时流、冲突回执和清理并发仍要按行为验证 |
 | config、env、script、scriptHistory、notify | `panel_config`、`environment`、`scripts`、`script_runner`、`script_history`、`notifications`、`providers` | 本次对齐 Server 酱 Max 密钥的单行规则。脚本钩子、预加载和复杂命令仍保留原解释器与包装器 |
-| subscription、sshKey、dependence、system | `subscriptions`、`subscription_worker`、`system_settings`、`dependencies`、`dependency_worker`、`system_management`、`release_*` | 私有订阅和强制级联删除未实现。全局 SSH 设置写入不能证明启动时能重建全部 SSH 配置。旧包校验、源码依赖修复和包管理仍会调用 Node 或 pnpm |
+| subscription、sshKey、dependence、system | `subscriptions`、`subscription_worker`、`system_settings`、`dependencies`、`dependency_worker`、`system_management`、`release_*` | 已接入私有仓库和强制级联删除，仍使用 ql、Git 和 OpenSSH。全局 SSH 设置写入不能证明启动时能重建全部 SSH 配置。旧包校验、源码依赖修复和包管理仍会调用 Node 或 pnpm |
 
-`loaders/initTask.ts` 的令牌周期之前只有命令行和启动发布。本轮在独立 HTTP 启动时接入按到期时间续签，保留原命令行语义。日志定期清理由 `restore_cleanup` 恢复。Shell 在令牌文件异常时的补发及 UUID 生成仍调用 Node，详见 `shell/api.sh`。后续验收须分别覆盖私有订阅凭据、强制删除与共享目录、旧卷升级、回退和异常报告，再用同一版本跑完整业务与浏览器套件。
+`loaders/initTask.ts` 的令牌周期之前只有命令行和启动发布。本轮在独立 HTTP 启动时接入按到期时间续签，保留原命令行语义。日志定期清理由 `restore_cleanup` 恢复。Shell 在令牌文件异常时的补发及 UUID 生成仍调用 Node，详见 `shell/api.sh`。后续验收须分别覆盖外部 Git 服务、旧卷升级、回退和磁盘写满时的异常报告，再用同一版本跑完整业务与浏览器套件。
 
 ## 历史分阶段记录
 
@@ -37,11 +37,11 @@
 | 存储清理 | 策略、预览、历史和统计清理、按类型移除依赖缓存、按需压缩 SQLite | 同事务重放、清理，无法确认时回滚。自动清理周期仍由 Node 负责 |
 | 健康检查 | 自身进程身份、内存和运行时间，双向 TLS 请求调度服务，异常返回 503 | 显式恢复模式等待退出回放、并发设置、计划确认及复核。生产启动及未被探测到的重启仍待覆盖 |
 | 调度及结算 | 实验模式在原版调度器上恢复周期计划和并发，原生回放退出回执，更新实例与统计，处理迟到、重复和冲突回执 | 旧恢复实验仍注册到 Node。独立容器启动路径见下方 |
-| 原生计时及全局并发 | 按任务 ID 启动 Rust 计时器，复用全局队列、进程身份、启动授权管道与回执。测试跨 Node 争用、补跑、重载和重启续跑 | 可独立运行或与 Rust HTTP 同进程，按 SQLite 变更刷新计划，接入就绪检查。保留 Python 监护进程、Node 异常报告器和用户任务依赖 |
+| 原生计时及全局并发 | 按任务 ID 启动 Rust 计时器，复用全局队列、进程身份、启动授权管道与回执。测试跨 Node 争用、补跑、重载和重启续跑 | 可独立运行或与 Rust HTTP 同进程，按 SQLite 变更刷新计划，接入就绪检查。非独立模式保留 Python 和 Node 回退，用户任务依赖不变 |
 | 原生任务控制 | 显式开启后支持面板和 Open API 的手动运行、批量停止、单实例停止，复核凭据及执行快照，重启恢复等待和停止请求 | 独立专项验证，默认路由统计未计入。生产交接、旧版无身份进程仍需验证 |
 | 原生周期计划 | 显式启用后支持列表、详情、预览、增删改、批量启停、置顶和标签，共 13 条。真实 Node 调度器可通过全量快照撤下和交还周期任务，失败时验证回滚 | 不含生产入口和旧系统计划发布。专项测试未计入默认路由统计 |
 | 持久调度实验 | 仅全库模式可选。专用 BusyBox crond 信号和缺失回退、逻辑启动去重、手动及带时间的单次任务、游标重放、撤下与交还时丢失确认 | 带时间的单次任务属于扩展。独立运行时需提供启动标识与进程管理。无回执的外部副作用仍需核对 |
-| 容器入口接管 | 默认关闭。核对原系统计划，保留外部条目，持久化调度权并接管 BusyBox。独立启动、健康和恢复不依赖 Node gRPC。另测显式回退、发布中断后重试和正常重启 | 需另装 Rust 二进制。开启 `QL_RUST_PANEL=1` 后由 Rust 直接启动，保留异常报告器。只有回退到 Node 时拉起目标 gRPC。未验证物理掉电与多实例 |
+| 容器入口接管 | 默认关闭。核对原系统计划，保留外部条目，持久化调度权并接管 BusyBox。独立启动、健康和恢复不依赖 Node gRPC。另测显式回退、发布中断后重试和正常重启 | 需另装 Rust 二进制。开启 `QL_RUST_PANEL=1` 后由 Rust 直接启动并处理异常回执。只有回退到 Node 时拉起目标 gRPC。未验证物理掉电与多实例 |
 | 原生执行记录 | 显式启用后支持实例、触发记录、每日结果、任务日志和列表、状态回执，共 6 条。回执与实例和统计同事务，复测并发重试和重启重放 | 旧版回执存在身份歧义时不认领。错误正文及生产任务调用链待完整对照，专项未计入默认路由统计 |
 | 视图与导入 | 原生调度模式另测视图增删改、移动和批量启停，及全库接管下的系统计划导入。视图 ID 与任务 ID 隔离，导入后核对实际触发与统计 | 导入本身不接管系统 crond。启动切换使用独立开关，需排除其他调度源 |
 | 脚本 | 目录树、分页搜索、目录版本检查、详情、下载、创建、上传、保存、另存为、历史列表和预览、恢复、重命名、删除、手动执行和停止。生产 Shell 包装器在隔离数据目录下运行，WebSocket 和 XHR 均能收到 `manuallyRunScript` | 兼容旧路径和特殊文件名、上传限制、跨进程写入中断、并发排队、崩溃恢复、日志目录清理和跨平台文件访问。功能限制详见[实验说明](README.md) |
@@ -111,7 +111,7 @@
 | open | 6 | 6 条均有原生成功样本。独立面板按有效期续签系统令牌，混合模式保留 Node 调度 |
 | retention | 3 | 策略、预览、清理均有成功样本，待结算场景暂不切换 |
 | script | 15 | Rust 有 14 条成功样本。旧版 `GET /api/scripts/:file` 返回业务码 410，已对照，不计成功。两端共用格式 1 的历史归档，切换前仍需验证异常退出和文件系统差异 |
-| subscription | 12 | 4 条查询、1 条状态回写与 7 条写入有成功对照。仅覆盖部分参数，私有仓库和强制删除仍未实现。见[执行限制](README.md#订阅调度与执行) |
+| subscription | 12 | 4 条查询、1 条状态回写与 7 条写入有成功对照。仅覆盖部分参数，新增私有仓库和强制删除路径需要独立验收。见[执行限制](README.md#订阅调度与执行) |
 | system | 26 | 默认已验 2 条，独立入口另有 23 条对照样本，含同卷切换后的并发配置。重载另有 1 条原生升级专项。见[系统管理](README.md#系统管理) |
 | update | 3 | 普通重启和数据恢复按固定目标执行，系统升级已用离线双版本包验证 |
 | user | 16 | 16 条均有原生成功样本。已对照实时连接撤销，仍须验证异常配置和生产代理 |

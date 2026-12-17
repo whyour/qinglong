@@ -37,15 +37,22 @@ impl Paths {
         if db != database.canonicalize()? || env::var("DeployEnv").as_deref() == Ok("demo") {
             return Err("native scheduling not allowed for this data directory".into());
         }
-        let supervisor = root.join("shell/cron-command.py").canonicalize()?;
+        // Only the legacy Python launcher needs files from the Node package.
+        let legacy = |name: &str| -> std::io::Result<PathBuf> {
+            let file = root.join(name);
+            if cfg!(target_os = "linux") && crate::bootstrap::enabled() {
+                Ok(file)
+            } else {
+                file.canonicalize()
+            }
+        };
+        let supervisor = legacy("shell/cron-command.py")?;
         let exits = db.parent().ok_or("invalid database")?.join("cron-exits");
         fs::create_dir_all(&exits)?;
         if !exits.symlink_metadata()?.is_dir() {
             return Err("invalid receipt directory".into());
         }
-        // develop's supervisor uses the reporter only on loss of its parent
-        // or publication failure. Ordinary task launches do not start Node.
-        let reporter = root.join("back/shared/managedExit.cjs").canonicalize()?;
+        let reporter = legacy("back/shared/managedExit.cjs")?;
         Ok(Self {
             db,
             supervisor,
@@ -225,7 +232,7 @@ pub(super) fn bind(
             .arg(command)
             .arg(std::process::id().to_string())
             .arg(marker)
-            .arg(&paths.reporter);
+            .arg("--native-report");
         cmd
     } else {
         let mut cmd = Command::new("python3");

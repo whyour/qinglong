@@ -49,9 +49,8 @@ fn cli(doc: &Value) -> Command {
     if doc["type"] == "file" {
         cmd.args(["raw", string(doc, "url"), string(doc, "proxy")]);
     } else {
-        cmd.arg("repo");
+        cmd.arg("repo").arg(access::remote(doc));
         for k in [
-            "url",
             "whitelist",
             "blacklist",
             "dependences",
@@ -83,6 +82,7 @@ enum Step {
 struct Job {
     doc: Value,
     log: File,
+    access: access::Access,
     child: Option<Child>,
     step: Step,
     start: Instant,
@@ -138,6 +138,7 @@ impl Job {
             Self {
                 doc,
                 log,
+                access: access::Access::default(),
                 child: None,
                 step: Step::Before,
                 start: Instant::now(),
@@ -155,6 +156,7 @@ impl Job {
                 return Ok(false);
             }
             self.child = None;
+            self.access = access::Access::default();
         }
         if cancel {
             self.step = Step::Done;
@@ -183,7 +185,9 @@ impl Job {
                 }
                 Step::Pull => {
                     self.step = Step::After;
-                    cli(&self.doc)
+                    let mut cmd = cli(&self.doc);
+                    self.access.configure(&self.doc, &mut cmd)?;
+                    cmd
                 }
                 Step::Done => {
                     if !self.closed {

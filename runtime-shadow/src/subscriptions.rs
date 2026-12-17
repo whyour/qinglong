@@ -7,6 +7,11 @@ use super::{
 use crate::panel::native::next_subscription;
 use rusqlite::params_from_iter;
 use std::time::{Duration, Instant};
+#[path = "subscription_access.rs"]
+mod access;
+#[path = "subscription_cleanup.rs"]
+mod cleanup;
+pub(super) use cleanup::Cleanup;
 #[path = "subscription_worker.rs"]
 mod worker;
 pub(crate) use worker::{Worker, connect};
@@ -60,7 +65,8 @@ fn interval(doc: &Value) -> Option<i64> {
 
 fn ready(doc: &Value) -> bool {
     let url = string(doc, "url");
-    matches!(string(doc, "type"), "file" | "public-repo")
+    (matches!(string(doc, "type"), "file" | "public-repo")
+        || (doc["type"] == "private-repo" && access::valid(doc)))
         && !url.is_empty()
         && !url.starts_with('-')
         && !url.contains(['\0', '\r', '\n'])
@@ -139,9 +145,6 @@ fn save(db: &Connection, c: &Call, at: i64) -> Result<Value> {
         if busy(db, id)? || old["status"] == 0 || old["status"] == 3 {
             return Ok(conflict());
         }
-        if old["type"] == "private-repo" {
-            return Ok(unsupported());
-        }
         old
     } else {
         json!({"status":1,"autoAddCron":0,"autoDelCron":0})
@@ -166,9 +169,6 @@ fn save(db: &Connection, c: &Call, at: i64) -> Result<Value> {
             }
             _ => return Ok(invalid()),
         };
-    }
-    if doc["type"] == "private-repo" {
-        return Ok(unsupported());
     }
     if !ready(&doc)
         || !matches!(string(&doc, "schedule_type"), "interval" | "crontab")
@@ -274,8 +274,7 @@ pub(super) fn write(db: &Connection, c: &Call, tail: &str) -> Result<Value> {
     }
     if tail.is_empty() {
         match c.params.get("force").map(String::as_str) {
-            None | Some("false") => (),
-            Some("true") => return Ok(unsupported()),
+            None | Some("false" | "true") => (),
             _ => return Ok(invalid()),
         }
     }
@@ -297,7 +296,7 @@ pub(super) fn write(db: &Connection, c: &Call, tail: &str) -> Result<Value> {
         match tail {
             "/run" => {
                 if !ready(&doc) {
-                    return Ok(unsupported());
+                    return Ok(invalid());
                 }
                 if !owned && (doc["status"] == 0 || doc["status"] == 3) {
                     return Ok(conflict());
@@ -318,9 +317,6 @@ pub(super) fn write(db: &Connection, c: &Call, tail: &str) -> Result<Value> {
                 }
             }
             "/disable" | "/enable" => {
-                if doc["type"] == "private-repo" {
-                    return Ok(unsupported());
-                }
                 let disabled = i64::from(tail == "/disable");
                 if disabled == 0 && !ready(&doc) {
                     return Ok(invalid());
@@ -341,13 +337,24 @@ pub(super) fn write(db: &Connection, c: &Call, tail: &str) -> Result<Value> {
                 }
             }
             "" if c.method == "DELETE" => {
-                if doc["type"] == "private-repo" {
-                    return Ok(unsupported());
-                }
                 if owned || doc["status"] == 0 || doc["status"] == 3 {
                     return Ok(conflict());
                 }
                 db.execute("DELETE FROM RustSubscriptionClock WHERE id=?1", [id])?;
+                if c.params.get("force").is_some_and(|s| s == "true") {
+                    let active = db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM Crontabs c WHERE c.sub_id=?1 AND
+                         (c.status IN (0,3) OR EXISTS(SELECT 1 FROM CronTriggers t
+                            WHERE t.cron_id=c.id AND t.state IN ('running','queued'))
+                         OR EXISTS(SELECT 1 FROM RunningInstances r WHERE r.cron_id=c.id AND r.status=0)))",
+                        [id],
+                        |r| r.get::<_, bool>(0),
+                    )?;
+                    if active {
+                        return Ok(conflict());
+                    }
+                    db.execute("DELETE FROM Crontabs WHERE sub_id=?1", [id])?;
+                }
                 db.execute("DELETE FROM Subscriptions WHERE id=?1", [id])?;
             }
             _ => return Ok(unsupported()),

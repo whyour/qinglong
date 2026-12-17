@@ -122,6 +122,63 @@ impl<'a> Publication<'a> {
     }
 }
 
+// The marker remains replayable if the database is busy or the owner is
+// already collecting it. Never retire a receipt from its own supervisor.
+#[cfg(target_os = "linux")]
+impl Publication<'_> {
+    pub(in crate::panel) fn report(
+        &self,
+        dir: &Path,
+        birth: &str,
+        published: bool,
+    ) -> Result<bool> {
+        let root = dir.parent().ok_or("missing database directory")?;
+        if dir.file_name() != Some("cron-exits".as_ref()) {
+            return Err("invalid receipt path".into());
+        }
+        let Some((exit, true)) = decode(self.id, self.body.as_bytes()) else {
+            return Err("invalid receipt".into());
+        };
+        let mut db = Connection::open_with_flags(
+            root.join("database.sqlite"),
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        db.busy_timeout(std::time::Duration::from_secs(2))?;
+        db.execute_batch("PRAGMA synchronous=EXTRA; PRAGMA foreign_keys=ON;")?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let owned = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM CronTriggers WHERE id=?1 AND owner='rust-timer'
+             AND command_identity=?2 AND started_at<=?3)",
+            rusqlite::params![self.id, birth, exit.time],
+            |r| r.get::<_, bool>(0),
+        )?;
+        if !owned {
+            return Ok(false);
+        }
+        let mut proof = Evidence {
+            verified: BTreeSet::from([exit]),
+            sample: script_sample(self.id),
+            ..Default::default()
+        };
+        // Include conflicting durable observations exactly as on panel recovery.
+        // An inaccessible receipt directory is itself a reason for direct reporting.
+        let _guard = collector(root)?;
+        match scan(root) {
+            Ok(files) => {
+                for file in files.iter().filter(|w| w.id == self.id) {
+                    proof.canonical |= file.name == self.id;
+                    proof.add(self.id, &file.name, &file.read(root)?);
+                }
+            }
+            Err(e) if published => return Err(e.into()),
+            Err(_) => {}
+        }
+        let settled = settlement::apply(&tx, self.id, &proof)?;
+        tx.commit()?;
+        Ok(settled)
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn native_publications_survive_missing_body_and_conflicting_canonical() {

@@ -14,7 +14,7 @@ cargo build --release --locked --manifest-path runtime-shadow/Cargo.toml
 - `JWT_SECRET` 必须与原面板一致。复用 `QL_DIR`、`QL_DATA_DIR`、`BACK_PORT`、`QlBaseUrl` 和原时区。独立模式默认监听所有 IPv4 地址，实验设置 `BIND_HOST=127.0.0.1` 并使用隔离网络。在容器外设置重启策略，Rust 退出后由容器管理器重启。
 - 新空卷用 `panel_schema.sql` 创建 develop 的表及迁移记录。旧卷只接受已迁移的结构及回滚日志模式。账户恢复副本与 Keyv 快照不一致、缺失或附带过期时间时中止，避免覆盖撤销记录。不支持从任意旧版本直接升级。
 - 沿用下文的系统计划接管与显式回退流程。回退先停止 Rust，删除环境中的 `QL_RUST_PANEL` 和 `QL_RUST_STARTUP`，保留原密钥、数据卷和二进制，使用本分支入口和编译后端设置 `QL_RUST_ROLLBACK=1`。确认交接完成后移除回退开关再正常重启。禁止手动删除所有权标记或并行启动第二个写入者。
-- Linux 独立面板通过自身的 `--supervise` 子进程监护任务。非独立模式的 Python 监护、异常退出的 Node 报告器和用户任务自身依赖仍存在。已验证的案例不覆盖完整 UI 浏览器操作、多副本、物理掉电、全部更新与任务副作用。未实现的管理写入明确拒绝，禁止将该模式作为生产默认入口。
+- Linux 独立面板通过自身的 `--supervise` 子进程监护任务。独立模式的退出报告也由 Rust 处理。非独立模式保留 Python 监护及 Node 报告器，用户脚本仍按原语言执行。已验证的案例不覆盖完整 UI 浏览器操作、多副本、物理掉电、全部更新与任务副作用。未实现的管理写入明确拒绝，禁止将该模式作为生产默认入口。
 
 ### 升级启动延迟和并发稳定性
 
@@ -252,12 +252,13 @@ QL_OFFLINE_PACKAGE_TEST=1 node -r ts-node/register/transpile-only runtime-shadow
 
 ### 订阅调度与执行
 
-在 `QL_RUST_PANEL=1` 下，文件与公开仓库订阅使用同一个 Rust 计时器。新增、修改、普通删除沿用 `scripts.subscriptions.lock` 协调配置写入。登录会话、订阅行、下一次时间和队列的更新在 SQLite 事务内完成。服务直接向 `ql raw` 或 `ql repo` 传入参数及 `SUB_ID`，响应中的 `command` 仅用于显示。订阅前后钩子仍按 Shell 语义执行。需要镜像提供原有的 ql、Shell、Git、Python 等任务依赖。
+在 `QL_RUST_PANEL=1` 下，文件、公开仓库与私有仓库订阅使用同一个 Rust 计时器。新增、修改、删除沿用 `scripts.subscriptions.lock` 协调配置写入。登录会话、订阅行、下一次时间和队列的更新在 SQLite 事务内完成。服务直接向 `ql raw` 或 `ql repo` 传入参数及 `SUB_ID`，响应中的 `command` 仅用于显示。订阅前后钩子仍按 Shell 语义执行。需要镜像提供原有的 ql、Shell、Git、Python 等任务依赖。
 
 - `RustSubscriptionClock` 保存每条有效计划的下一次时间。启停和修改在同一事务里撤下或重排。启动时从当前订阅重建计划，停机期间的每个周期不逐次重放。
 - `RustSubscriptionQueue` 与普通任务分开限流，并发上限沿用 develop 的在线 CPU 数和 4 两者中的较大值。同一订阅的重复执行请求合并。未领取的请求重启后继续执行。停止请求在本进程内终止所持有的进程组并等待子进程回收，数据库记录的 PID 不用于发信号。
 - 队列的 `started` 为 0 表示未领取，1 表示已领取，重启时未结算的 1 转为 2。此时无法确认上次拉取、文件更新或钩子的结果，拒绝重跑、删除和状态覆盖，阻止直接交回 Node。需在隔离副本中按订阅 ID、执行日志和实际文件核对，尚无自动对账功能。领取提交与子进程真正启动之间仍有中断窗口。
-- 普通删除仅删除订阅配置。私有仓库的凭据和 SSH 配置、`force=true` 级联删除关联任务和共享存储仍未移植，对未支持的操作返回 501。已有私有订阅不会在 Rust 模式中自动执行。切换前须盘点这些配置。
+- 私有仓库沿用界面中的 SSH 私钥和用户名密码两种配置。HTTPS 使用按仓库作用域匹配的 Git 凭据助手，SSH 使用独立配置和严格主机密钥校验。迁移前请为运行账户预置可信的 known_hosts，GitHub 连接使用 ssh.github.com 的 443 端口。私钥和凭据通过 Linux 匿名文件提供给拉取进程，钩子不继承这些设置。订阅表和授权接口仍包含原始凭据，需保护数据库、备份与访问权限。
+- 普通删除保留文件和任务。force=true 预检整批路径，保留其他订阅正在使用的同名、上层和下层目录，拒绝符号链接及活动中的关联任务。事务内删除订阅与关联任务，保留历史执行记录。提交后仍持有订阅锁，核对文件设备号和 inode 后再清理。提交到文件清理之间若进程退出，可能残留文件，需要手工核对。不会重建全局 SSH 配置。
 - 在配置好上述参考环境的禁网容器里，可单独运行 `node -r ts-node/register/transpile-only runtime-shadow/subscription-contract.cjs`。用回环 HTTP 服务验证 develop 下载脚本和两份落盘文件。仓库测试核对 argv，长任务使用可停止的替身。尚未验证外部 Git 服务和自动增删脚本任务。
 
 ## 独立 HTTP 和混合面板
@@ -387,7 +388,9 @@ export QL_SHADOW_BIN=runtime-shadow/target/release/qinglong-runtime-shadow
 "$QL_SHADOW_BIN" --native-scheduler "$QL_DATA_DIR/db/database.sqlite" 101,102
 ```
 
-要求 Linux、同一 PID 命名空间、相同的本地时区、已迁移的 SQLite 数据库、可用的 `task` 和 `ql`，以及 `QL_DIR` 中的 `shell/cron-command.py` 和 `back/shared/managedExit.cjs`。Linux 独立模式用当前 Rust 可执行文件作为监护进程，其他模式沿用 Python 监护。监护进程遇到父进程退出或发布故障时仍用 develop 的 Node 报告器。用户任务本身也可能需要 Node。
+要求 Linux、同一 PID 命名空间、相同的本地时区、已迁移的 SQLite 数据库，以及可用的 task 和 ql。独立模式用当前 Rust 可执行文件监护任务。父进程退出或回执发布失败时，监护进程用触发 ID 和进程身份核对数据库，复用现有退出结算。数据库繁忙时已发布的回执留待恢复。若文件系统与数据库都不可写，不能保证恢复真实退出码。其他模式继续使用 shell/cron-command.py 和 back/shared/managedExit.cjs，用户任务也可能需要 Node。
+
+在禁网临时容器里启动独立面板、创建一个任务后，可运行 python3 runtime-shadow/standalone-exit-contract.py。测试只在数据库副本注入触发记录，覆盖孤儿进程、锁争用、缺少回执目录、身份不符和重复恢复。
 
 - 规则按本地时间编译，最小堆按下个时间点唤醒。保留主规则、附加规则和原有槽位 ID。重启时分别处理已接收的等待任务和补跑窗口内最近一次错过的触发。同一计划时间的重复请求由 SQLite 主键去重。
 - 复用 `CronConcurrencyWaiters` 和 `CronConcurrencyLeases`，按历史耗时和等待时间排序，等待满 30 秒后优先。手动、系统和其他调度进程共享额度。识别旧版本未建租约的存活进程及停止请求中的子进程。排队期间重新读取并发限制，满载时由进程统一轮询。空队列不轮询 SQLite。

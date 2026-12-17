@@ -123,17 +123,31 @@ fn reap_descendants() -> io::Result<()> {
 
 fn set_up_child() -> io::Result<()> {
     // Do not let the timing socket or ambient descriptors reach the shell.
-    for entry in fs::read_dir("/proc/self/fd")? {
-        let entry = entry?;
-        let Some(fd) = entry
-            .file_name()
-            .to_str()
-            .and_then(|v| v.parse::<i32>().ok())
-        else {
-            continue;
-        };
-        if fd >= 3 && unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-            return Err(io::Error::last_os_error());
+    // A single CLOEXEC range avoids opening and walking procfs per launch.
+    // Keep the timing socket live until exec and support older kernels and
+    // containers whose syscall filters reject close_range.
+    // SAFETY: numeric descriptors and flags only. This process is single-threaded.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            3u32,
+            u32::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        )
+    } != 0
+    {
+        for entry in fs::read_dir("/proc/self/fd")? {
+            let entry = entry?;
+            let Some(fd) = entry
+                .file_name()
+                .to_str()
+                .and_then(|v| v.parse::<i32>().ok())
+            else {
+                continue;
+            };
+            if fd >= 3 && unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
         }
     }
     // Keep descendants even when they call setsid() or close both outputs.
@@ -145,7 +159,7 @@ fn set_up_child() -> io::Result<()> {
 
 pub(crate) fn run() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(2).collect();
-    let [command, owner, marker, reporter] = args.as_slice() else {
+    let [command, owner, marker, _legacy_reporter] = args.as_slice() else {
         return Err("invalid supervisor arguments".into());
     };
     let owner = owner.to_str().ok_or("invalid parent")?.parse::<i32>()?;
@@ -239,23 +253,24 @@ pub(crate) fn run() -> Result<()> {
         None => status.code().ok_or("unknown command outcome")?.to_string(),
     };
     let receipt = receipts::Publication::new(&id, outcome, finished)?;
+    let mut retries = 0;
     loop {
         let published = receipt.publish(dir);
         if published.is_ok() && unsafe { libc::getppid() } == owner {
             break;
         }
-        // Preserve the legacy emergency reporter. An orphan with a durable
-        // marker can also be collected on reopen without a Node executable.
-        let reported = Command::new("node")
-            .arg(reporter)
-            .arg(&receipt.body)
-            .env_remove(direct::STAMP)
-            .env_remove("NODE_OPTIONS")
-            .status();
-        if published.is_ok() || reported.as_ref().is_ok_and(|s| s.success()) {
+        let reported = receipt.report(dir, &birth, published.is_ok());
+        if published.is_ok() || matches!(reported, Ok(true)) {
             break;
         }
         let error = published.unwrap_err();
+        // With neither a durable marker nor a committed report, retry a
+        // transient database failure. Never relaunch the command.
+        if reported.is_err() && retries < 2 {
+            retries += 1;
+            thread::sleep(Duration::from_millis(100 * retries));
+            continue;
+        }
         if !matches!(error.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) {
             return Err(error.into());
         }

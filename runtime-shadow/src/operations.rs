@@ -248,6 +248,9 @@ async fn handle(State(db): State<Database>, request: Request) -> Response {
         if active_account(&tx, session)?.is_none() {
             return Ok(json!({"code":401}));
         }
+        let Some(cleanup) = subscriptions::Cleanup::plan(&tx, &c)? else {
+            return Ok(invalid());
+        };
         let output = if stats {
             dashboard::record(&tx, &c.body, finished.as_deref())?
         } else {
@@ -258,6 +261,9 @@ async fn handle(State(db): State<Database>, request: Request) -> Response {
                 guard.check()?;
             }
             tx.commit()?;
+            if cleanup.finish(&c.data).is_err() {
+                return Ok(json!({"code":500,"message":"Subscription change committed but storage cleanup is incomplete"}));
+            }
             if c.path == "/api/dependencies/cancel" && !dependencies::wait_cancel(&db, &c.body)? {
                 return Ok(
                     json!({"code":503,"message":"Dependency cancellation is still pending"}),
