@@ -15,6 +15,9 @@ use std::{
     time::Duration,
 };
 
+#[path = "native_direct.rs"]
+pub(super) mod direct;
+
 fn signal_name(signal: i32) -> String {
     macro_rules! signals {
         ($($name:ident),*) => {
@@ -173,20 +176,25 @@ pub(crate) fn run() -> Result<()> {
         std::process::exit(125);
     }
     set_up_child()?;
-    let (mut child, merged) = {
-        let mut shell = Command::new("/bin/bash");
-        shell.arg("-c").arg(command).stdin(Stdio::null());
-        let merged = if shared_log() {
-            let (input, output) = io::pipe()?;
-            shell.stdout(output.try_clone()?).stderr(output);
-            Some(input)
+    let shared = shared_log();
+    let (mut child, merged, session) =
+        if let Some((child, pipe, session)) = direct::launch(command, shared) {
+            (child, pipe, Some(session))
         } else {
-            shell.stdout(Stdio::piped()).stderr(Stdio::piped());
-            None
+            let mut shell = Command::new("/bin/bash");
+            shell.env_remove(direct::STAMP);
+            shell.arg("-c").arg(command).stdin(Stdio::null());
+            let merged = if shared {
+                let (input, output) = io::pipe()?;
+                shell.stdout(output.try_clone()?).stderr(output);
+                Some(input)
+            } else {
+                shell.stdout(Stdio::piped()).stderr(Stdio::piped());
+                None
+            };
+            // Drop Command and its pipe writers before waiting for EOF.
+            (shell.spawn()?, merged, None)
         };
-        // Drop Command and its pipe writers before waiting for EOF.
-        (shell.spawn()?, merged)
-    };
     let stamp = now().to_string();
     // The parent may have disappeared since authorizing the launch.
     unsafe {
@@ -198,7 +206,7 @@ pub(crate) fn run() -> Result<()> {
         );
         libc::close(timing_fd);
     }
-    let output = match merged {
+    let mut output = match merged {
         Some(input) => relay_bound_log(child.id(), input),
         None => child
             .stdout
@@ -212,6 +220,20 @@ pub(crate) fn run() -> Result<()> {
     let status = child.wait()?;
     reap_descendants()?;
     let finished = now();
+    // The task wrapper reports a signalled command as 128 + signal.
+    // Flush the final output before the footer and durable publication.
+    let status = if let Some(session) = session {
+        if let Some(output) = output.take() {
+            let _ = output.join();
+        }
+        let code = status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
+        session.finish(code, status.signal(), finished);
+        std::process::ExitStatus::from_raw(code << 8)
+    } else {
+        status
+    };
     let outcome = match status.signal() {
         Some(signal) => signal_name(signal),
         None => status.code().ok_or("unknown command outcome")?.to_string(),
@@ -227,6 +249,7 @@ pub(crate) fn run() -> Result<()> {
         let reported = Command::new("node")
             .arg(reporter)
             .arg(&receipt.body)
+            .env_remove(direct::STAMP)
             .env_remove("NODE_OPTIONS")
             .status();
         if published.is_ok() || reported.as_ref().is_ok_and(|s| s.success()) {

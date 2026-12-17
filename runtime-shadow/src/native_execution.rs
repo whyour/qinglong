@@ -21,6 +21,8 @@ pub(super) struct Paths {
     pub(super) db: PathBuf,
     pub(super) supervisor: PathBuf,
     reporter: PathBuf,
+    #[cfg(target_os = "linux")]
+    bundle: Option<String>,
     pub(super) exits: PathBuf,
 }
 impl Paths {
@@ -48,6 +50,8 @@ impl Paths {
             db,
             supervisor,
             reporter,
+            #[cfg(target_os = "linux")]
+            bundle: super::supervisor::direct::bundle(),
             exits,
         })
     }
@@ -134,9 +138,13 @@ fn scheduled_log(tx: &Transaction, task: &Task, id: &str) -> Result<Option<Strin
 fn stable_log(command: &str, folder: &str) -> bool {
     !folder.split('/').any(|p| matches!(p, "" | "." | ".."))
         && folder.len() <= 100
-        && folder.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-/".contains(&b))
+        && folder
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-/".contains(&b))
         && !command.trim_start().starts_with("ql ")
-        && command.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-/ ".contains(&b))
+        && command
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-/ ".contains(&b))
 }
 
 #[test]
@@ -192,6 +200,10 @@ pub(super) fn bind(
     let marker = paths.exits.join(id);
     let mut cmd = if native {
         let mut cmd = Command::new("/proc/self/exe");
+        #[cfg(target_os = "linux")]
+        if let Some(stamp) = &paths.bundle {
+            cmd.env(super::supervisor::direct::STAMP, stamp);
+        }
         cmd.arg("--supervise")
             .arg(command)
             .arg(std::process::id().to_string())
