@@ -345,6 +345,15 @@ fn main() -> Result<(), Box<dyn Error>> {
 async fn run_panel() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if let [mode] = args.as_slice()
+        && mode == "--execution-uuid"
+    {
+        println!(
+            "{}",
+            panel::execution_uuid().ok_or("randomness unavailable")?
+        );
+        return Ok(());
+    }
+    if let [mode] = args.as_slice()
         && mode == "--upgrade-probe"
     {
         return panel::operations::system::release::download::self_test()
@@ -407,7 +416,7 @@ async fn run_panel() -> Result<(), Box<dyn Error>> {
         ),
         _ => {
             return Err(
-                "usage: qinglong-runtime-shadow [--panel] DATABASE | --http DATABASE PORT | --cron-slots | --native-scheduler DATABASE IDS | --recover-exits DATABASE | --init-apps DATABASE | --system-token DATABASE [--renew]".into(),
+                "usage: qinglong-runtime-shadow [--panel] DATABASE | --http DATABASE PORT | --cron-slots | --native-scheduler DATABASE IDS | --recover-exits DATABASE | --execution-uuid | --init-apps DATABASE | --system-token DATABASE [--renew]".into(),
             );
         }
     };

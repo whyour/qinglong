@@ -12,7 +12,8 @@ cargo build --release --locked --manifest-path runtime-shadow/Cargo.toml
 
 - `QL_RUST_PANEL=1` 和 `QL_RUST_BIN` 的绝对路径。入口在 PM2 初始化前用 `exec` 启动 Rust，由同一进程监听 HTTP 和运行全库持久调度。无 Node HTTP、gRPC 及 PM2 常驻进程。默认入口维持原状。
 - `JWT_SECRET` 必须与原面板一致。复用 `QL_DIR`、`QL_DATA_DIR`、`BACK_PORT`、`QlBaseUrl` 和原时区。独立模式默认监听所有 IPv4 地址，实验设置 `BIND_HOST=127.0.0.1` 并使用隔离网络。在容器外设置重启策略，Rust 退出后由容器管理器重启。
-- 新空卷用 `panel_schema.sql` 创建 develop 的表及迁移记录。旧卷只接受已迁移的结构及回滚日志模式。账户恢复副本与 Keyv 快照不一致、缺失或附带过期时间时中止，避免覆盖撤销记录。不支持从任意旧版本直接升级。
+- 新空卷用 `panel_schema.sql` 创建 develop 的表及迁移记录。已有数据卷要求保留核心业务表、账户和 Keyv 快照，SQLite 使用回滚日志。独立面板和备份恢复共用迁移事务，按 develop 的清单补列、迁移退出冲突、修复历史统计和环境标签。对已清理的统计日期保留空缺。账户快照不一致、缺失、带过期时间，或已登记迁移却丢失关键执行记录表时回滚并拒绝启动。升级前仍需备份整卷，回退不会移除新增列或撤销已提交的数据修复。不支持从任意旧版本直接升级。
+- 独立模式下 Shell 优先读取现有令牌，失效时通过同一 Rust 二进制的 `--system-token` 重新发布，401 只重试一次。没有内核 UUID 文件时使用 `--execution-uuid`。显式回退仍用 Node，用户的 JS 和 TS 脚本仍需要对应解释器。
 - 沿用下文的系统计划接管与显式回退流程。回退先停止 Rust，删除环境中的 `QL_RUST_PANEL` 和 `QL_RUST_STARTUP`，保留原密钥、数据卷和二进制，使用本分支入口和编译后端设置 `QL_RUST_ROLLBACK=1`。确认交接完成后移除回退开关再正常重启。禁止手动删除所有权标记或并行启动第二个写入者。
 - Linux 独立面板通过自身的 `--supervise` 子进程监护任务。独立模式的退出报告也由 Rust 处理。非独立模式保留 Python 监护及 Node 报告器，用户脚本仍按原语言执行。已验证的案例不覆盖完整 UI 浏览器操作、多副本、物理掉电、全部更新与任务副作用。未实现的管理写入明确拒绝，禁止将该模式作为生产默认入口。
 
@@ -71,6 +72,7 @@ export QL_TEST_MEMORY=512
 out=$(mktemp -d)
 export QL_DEFAULT_REPORT="$out/default.json"
 export QL_STANDALONE_REPORT="$out/standalone.json"
+TZ=UTC node -r ts-node/register/transpile-only runtime-shadow/migration-contract.cjs
 node runtime-shadow/migration-gate.cjs "$QL_DEFAULT_REPORT"
 for suite in views events plans control; do
   prefix="$out/$suite$QL_TEST_MEMORY"

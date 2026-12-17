@@ -600,7 +600,7 @@ fn hash_password(password: &str) -> Option<String> {
     Some(format!("scrypt${salt}${}", hex(&key)))
 }
 
-pub(super) fn uuid() -> Option<String> {
+pub(crate) fn uuid() -> Option<String> {
     use ring::rand::{SecureRandom, SystemRandom};
     let mut id = [0u8; 16];
     SystemRandom::new().fill(&mut id).ok()?;

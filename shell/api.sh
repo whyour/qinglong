@@ -1,6 +1,25 @@
 #!/usr/bin/env bash
 
+# Match the entrypoint even when an exec shell did not inherit its exports.
+ql_rust_command() {
+  local binary="${QL_RUST_BIN:-$dir_root/bin/qinglong-runtime-shadow}"
+  if [[ -z ${QL_RUST_BIN:-} && ! -x "$binary" ]]; then
+    binary="$dir_root/static/build/qinglong-runtime-shadow"
+  fi
+  [[ "$binary" == /* && -f "$binary" && -x "$binary" ]] || return 1
+  "$binary" "$@"
+}
+
 create_token() {
+  if [[ ${QL_RUST_PANEL:-} == 1 && ${QL_RUST_ROLLBACK:-} != 1 ]]; then
+    __ql_token__=""
+    local token
+    [[ -n ${dir_db:-} ]] || return 1
+    token=$(ql_rust_command --system-token "$dir_db/database.sqlite") || return $?
+    [[ -n "$token" && "$token" != *$'\n'* && "$token" != *$'\r'* ]] || return 1
+    __ql_token__=$token
+    return 0
+  fi
   local token_file="${dir_root}/static/build/token.js"
   if [[ -f $token_file ]]; then
     __ql_token__=$(node "$token_file")
@@ -184,6 +203,9 @@ init_execution_id() {
   local uuid
   if [[ -r /proc/sys/kernel/random/uuid ]]; then
     IFS= read -r uuid < /proc/sys/kernel/random/uuid || return 1
+  elif [[ ${QL_RUST_PANEL:-} == 1 && ${QL_RUST_ROLLBACK:-} != 1 ]]; then
+    uuid=$(ql_rust_command --execution-uuid) || return 1
+    [[ $uuid =~ ^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$ ]] || return 1
   else
     uuid=$(node -p "require('crypto').randomUUID()") || return 1
   fi

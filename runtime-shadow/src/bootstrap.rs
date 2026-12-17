@@ -1,5 +1,7 @@
 //! First start and reopen for the foreground panel. The schema is a
 //! snapshot of develop after sequelize.sync() and migrateSchema().
+#[path = "migrations.rs"]
+mod migrations;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{Value, json};
 use std::{env, error::Error, fs, path::Path, time::Duration};
@@ -63,6 +65,8 @@ pub(crate) fn prepare(path: &Path) -> Result<(), Box<dyn Error>> {
             return Err("incomplete data volume, refusing account reset".into());
         }
         tx.execute_batch(include_str!("panel_schema.sql"))?;
+    } else {
+        migrations::upgrade(&tx)?;
     }
     tx.prepare(&format!(
         "SELECT {} FROM Crontabs LIMIT 0",
