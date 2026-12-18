@@ -121,12 +121,12 @@ struct SearchState {
     sealed: bool,
 }
 impl Searches {
-    fn join(&self, term: &str) -> Option<usize> {
+    fn join(&self, term: &str, width: usize) -> Option<usize> {
         let mut state = self.0.lock().unwrap();
         if let Some(i) = state.terms.iter().position(|v| v == term) {
             return Some(i);
         }
-        if state.sealed || state.terms.len() == 8 {
+        if state.sealed || state.terms.len() >= width {
             return None;
         }
         state.terms.push(term.to_owned());
@@ -192,7 +192,7 @@ where
 fn subscribe_read<F>(
     mut key: Key,
     read: F,
-    search: Option<(String, Searches)>,
+    search: Option<(String, Searches, usize)>,
     mut index: usize,
 ) -> Option<(watch::Receiver<Result>, usize)>
 where
@@ -200,8 +200,8 @@ where
 {
     let mut pending = PENDING.lock().unwrap();
     while let Some(flight) = pending.get(&key) {
-        if let Some((term, _)) = &search {
-            if let Some(i) = flight.searches.as_ref()?.join(term) {
+        if let Some((term, _, width)) = &search {
+            if let Some(i) = flight.searches.as_ref()?.join(term, *width) {
                 return Some((flight.sender.subscribe(), i));
             }
             let QueryKey::Searches(_, slot) = &mut key.query else {
@@ -212,8 +212,8 @@ where
             return Some((flight.sender.subscribe(), index));
         }
     }
-    let searches = if let Some((term, group)) = search {
-        index = group.join(&term)?;
+    let searches = if let Some((term, group, width)) = search {
+        index = group.join(&term, width)?;
         Some(group)
     } else {
         None
@@ -279,7 +279,6 @@ pub(super) async fn list(
         Some((QueryKey::Window(mut args, _), w))
             if w.first == 1
                 && w.index == 0
-                && w.size <= 12
                 && args.len() == 2
                 && args
                     .get("searchValue")
@@ -287,7 +286,13 @@ pub(super) async fn list(
         {
             let group = Searches::default();
             request.extensions_mut().insert(group.clone());
-            search = Some((args.remove("searchValue").unwrap(), group));
+            // Use the same row budget as adjacent pages. At size 500 only
+            // two predicates can share a snapshot, never eight full pages.
+            search = Some((
+                args.remove("searchValue").unwrap(),
+                group,
+                w.width as usize,
+            ));
             (QueryKey::Searches(w.size, 0), 0)
         }
         Some((key, window)) => {
@@ -367,17 +372,22 @@ mod tests {
 
     #[test]
     fn search_count_is_bounded_and_sealed() {
-        let group = Searches::default();
-        for i in 0..8 {
-            assert_eq!(group.join(&i.to_string()), Some(i))
+        for (size, limit) in [(12, 8), (13, 7), (20, 5), (50, 2), (500, 2)] {
+            let (_, window) = Window::parse(&format!("page=1&size={size}")).unwrap();
+            let width = window.width as usize;
+            assert_eq!(width, limit);
+            let group = Searches::default();
+            for i in 0..width {
+                assert_eq!(group.join(&i.to_string(), width), Some(i));
+            }
+            assert_eq!(group.join("another", width), None);
+            assert_eq!(group.seal().len(), width);
+            assert_eq!(group.join("1", width), Some(1));
         }
-        assert_eq!(group.join("another"), None);
-        assert_eq!(group.seal().len(), 8);
-        assert_eq!(group.join("6"), Some(6));
         let small = Searches::default();
-        assert_eq!(small.join("a"), Some(0));
+        assert_eq!(small.join("a", 8), Some(0));
         assert_eq!(small.seal(), ["a"]);
-        assert_eq!(small.join("b"), None);
+        assert_eq!(small.join("b", 8), None);
     }
 
     fn key(query: &str) -> Key {

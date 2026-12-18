@@ -573,14 +573,20 @@ mod tests {
                     "命令",
                 ],
             ] {
-                let batch = Query::search_pages(&mut db, terms.map(str::to_owned).to_vec(), 10)?;
-                for (i, term) in terms.iter().enumerate() {
-                    let q = Query::build(&BTreeMap::from([(
-                        "searchValue".to_owned(),
-                        term.to_string(),
-                    )]))
-                    .unwrap();
-                    assert_eq!(batch[i], q.read(&mut db, 1, 10)?, "term {term}");
+                for size in [10, 13, 20, 50, 100, 200, 500] {
+                    let width = (100usize / size as usize).clamp(2, 8);
+                    for chunk in terms.chunks(width) {
+                        let searches = chunk.iter().map(|term| (*term).to_owned()).collect();
+                        let batch = Query::search_pages(&mut db, searches, size)?;
+                        for (i, term) in chunk.iter().enumerate() {
+                            let q = Query::build(&BTreeMap::from([(
+                                "searchValue".to_owned(),
+                                term.to_string(),
+                            )]))
+                            .unwrap();
+                            assert_eq!(batch[i], q.read(&mut db, 1, size)?, "term {term}, {size}");
+                        }
+                    }
                 }
             }
             for size in [51, 100, 200, 500] {
