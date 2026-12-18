@@ -140,3 +140,129 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 1
+
+  baseline:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run: ${{ steps.baseline.outputs.run }}
+      sha: ${{ steps.baseline.outputs.sha }}
+      build: ${{ steps.baseline.outputs.build }}
+    steps:
+      - name: Pin the previous verified image build on this branch
+        id: baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/rust-candidate.yml/runs" \
+            -f branch="$GITHUB_REF_NAME" -f event=push -f status=completed -F per_page=30 > runs.json
+          read -r run sha attempt < <(jq -r --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" --argjson id "$GITHUB_RUN_ID" '
+            [.workflow_runs[] | select(.head_sha != $sha and .id < $id and .head_repository.full_name == $repo and (.conclusion == "success" or .conclusion == "failure"))]
+              | first | [.id,.head_sha,.run_attempt] | @tsv' runs.json)
+          [[ "$run" =~ ^[0-9]+$ && "$sha" =~ ^[0-9a-f]{40}$ && "$attempt" =~ ^[0-9]+$ ]]
+          # After artifact expiry the first run produces a new baseline but cannot prove
+          # a transition. Only accept such a run if baseline was the sole failure.
+          if [[ $(jq -r --argjson id "$run" '.workflow_runs[] | select(.id == $id) | .conclusion' runs.json) != success ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" > jobs.json
+            jq -e '[.jobs[] | select(.conclusion == "failure") | .name] == ["baseline"]' jobs.json || {
+              read -r run sha attempt < <(jq -r --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" --argjson id "$GITHUB_RUN_ID" '
+                [.workflow_runs[] | select(.conclusion == "success" and .head_sha != $sha and .id < $id and .head_repository.full_name == $repo)]
+                  | first | [.id,.head_sha,.run_attempt] | @tsv' runs.json)
+              [[ "$run" =~ ^[0-9]+$ && "$sha" =~ ^[0-9a-f]{40}$ && "$attempt" =~ ^[0-9]+$ ]]
+            }
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts?per_page=100" > assets.json
+          jq -e --arg sha "$sha" '[.artifacts[] | select(.name | endswith("-"+$sha)) | select(.expired == false)] | length > 0' assets.json || {
+            echo "::error::Previous candidate expired. Build a fresh baseline before verifying rollback."
+            exit 1
+          }
+          printf 'run=%s\nsha=%s\nbuild=%s-%s\n' "$run" "$sha" "$run" "$attempt" >> "$GITHUB_OUTPUT"
+
+  channels:
+    needs: [baseline, images]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+        with:
+          version: '8.3.1'
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: '.nvmrc'
+          cache: pnpm
+      - run: pnpm install --prod --frozen-lockfile && npm --prefix cli ci
+      - run: node scripts/build-bundle-installer.cjs installer.cjs
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: rust-*-${{ needs.baseline.outputs.sha }}
+          path: prior
+          run-id: ${{ needs.baseline.outputs.run }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: rust-*-${{ github.sha }}
+          path: current
+      - name: Prepare both official indexes without publishing
+        env:
+          OLD_SHA: ${{ needs.baseline.outputs.sha }}
+          OLD_BUILD: ${{ needs.baseline.outputs.build }}
+        run: |
+          node runtime-shadow/acceptance/channel-index.cjs prior indexes/prior "$OLD_SHA" "$OLD_BUILD" installer.cjs
+          node runtime-shadow/acceptance/channel-index.cjs current indexes/current "$GITHUB_SHA" "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" installer.cjs
+      - uses: actions/upload-artifact@v6
+        with:
+          name: indexes-${{ github.sha }}
+          path: indexes/
+          if-no-files-found: error
+          retention-days: 7
+
+  transition:
+    needs: [static, baseline, channels]
+    runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-22.04' }}
+    timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.static.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@v4
+        if: matrix.platform != 'linux/amd64' && matrix.platform != 'linux/arm64'
+      - uses: actions/download-artifact@v7
+        with:
+          name: rust-${{ matrix.name }}-${{ needs.baseline.outputs.sha }}
+          path: prior
+          run-id: ${{ needs.baseline.outputs.run }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v7
+        with:
+          name: rust-${{ matrix.name }}-${{ github.sha }}
+          path: current
+      - uses: actions/download-artifact@v7
+        with:
+          name: indexes-${{ github.sha }}
+          path: indexes
+      - name: Exercise installation, upgrade and rollback in a disconnected container
+        run: |
+          for d in prior current; do (cd "$d" && sha256sum -c SHA256SUMS); done
+          docker load -i current/image.tar.gz
+          python3 runtime-shadow/acceptance/rehearse-channel.py current prior indexes result
+      - uses: actions/upload-artifact@v6
+        with:
+          name: transition-${{ matrix.name }}-${{ github.sha }}
+          path: result/
+          if-no-files-found: error
+          retention-days: 7

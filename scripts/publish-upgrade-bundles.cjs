@@ -106,18 +106,15 @@ function stageReleaseAssets(directory, commit, buildId, channel) {
 function stageDevelopmentAssets(directory, commit, buildId) {
   return stageReleaseAssets(directory, commit, buildId, 'develop');
 }
-function publishBundles({
+// Shared by the read-only candidate rehearsal and the release writer.
+// No token, network calls or moving release pointers while preparing indexes.
+function buildChannelIndex({
   directory,
   commit,
   repository,
   branch,
   version,
   buildId,
-  gh = (...args) =>
-    execFileSync('gh', args, {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-    }),
 }) {
   if (!['master', 'develop'].includes(branch))
     throw new Error('Only master or develop images publish bundles');
@@ -149,6 +146,29 @@ function publishBundles({
       tag,
     )}/install-bundle-${buildId}.cjs`,
   };
+  return { index, development, tag };
+}
+function publishBundles({
+  directory,
+  commit,
+  repository,
+  branch,
+  version,
+  buildId,
+  gh = (...args) =>
+    execFileSync('gh', args, {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }),
+}) {
+  const { index, development, tag } = buildChannelIndex({
+    directory,
+    commit,
+    repository,
+    branch,
+    version,
+    buildId,
+  });
   fs.writeFileSync(
     path.join(directory, 'latest.json'),
     JSON.stringify(index) + '\n',
@@ -334,7 +354,7 @@ function publishBundles({
     fs.rmSync(staged.staged, { recursive: true, force: true });
   }
 }
-module.exports = { releaseIndex, platforms, publishBundles };
+module.exports = { releaseIndex, platforms, buildChannelIndex, publishBundles };
 if (require.main === module) {
   const [directory, commit, repository, branch] = process.argv.slice(2);
   const version = require('../package.json').version;
