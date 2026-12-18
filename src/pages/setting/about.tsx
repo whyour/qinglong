@@ -22,17 +22,17 @@ const About = ({ systemInfo }: { systemInfo: SharedContext['systemInfo'] }) => {
             '支持python3、javascript、shell、typescript 的定时任务管理面板',
           )}
         </span>
-        <Descriptions>
-          <Descriptions.Item label={intl.get('版本')} span={3}>
+        <Descriptions column={1}>
+          <Descriptions.Item label={intl.get('版本')}>
             {systemInfo?.branch === 'develop'
               ? intl.get('开发版')
               : intl.get('正式版')}{' '}
             v{systemInfo.version}
           </Descriptions.Item>
-          <Descriptions.Item label={intl.get('更新时间')} span={3}>
+          <Descriptions.Item label={intl.get('更新时间')}>
             {dayjs(systemInfo.publishTime * 1000).format('YYYY-MM-DD HH:mm')}
           </Descriptions.Item>
-          <Descriptions.Item label={intl.get('更新日志')} span={3}>
+          <Descriptions.Item label={intl.get('更新日志')}>
             <Link
               href={`https://qn.whyour.cn/version.yaml?t=${Date.now()}`}
               target="_blank"

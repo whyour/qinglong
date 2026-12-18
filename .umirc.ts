@@ -13,6 +13,8 @@ export default defineConfig({
   },
   outputPath: 'static/dist',
   fastRefresh: true,
+  // The panel handles light, dark and system themes from the first render.
+  metas: [{ name: 'darkreader-lock' }],
   favicons: [`https://qn.whyour.cn/favicon.svg`],
   publicPath: process.env.NODE_ENV === 'production' ? './' : '/',
   proxy: {

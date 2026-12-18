@@ -1,6 +1,6 @@
 import intl from 'react-intl-universal';
 import React, { useState, useEffect, useRef } from 'react';
-import { Button, InputNumber, Form, message, Input, Alert, Select } from 'antd';
+import { Button, Form, message, Input, Space, Select } from 'antd';
 import config from '@/utils/config';
 import { request } from '@/utils/http';
 import './index.less';
@@ -22,7 +22,6 @@ const Dependence = () => {
     pythonMirror?: string;
     linuxMirror?: string;
   }>();
-  const [form] = Form.useForm();
   const [log, setLog] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(false);
   const [cleanType, setCleanType] = useState<string>('node');
@@ -117,17 +116,16 @@ const Dependence = () => {
 
   return (
     <div className="dependence-config-wrapper">
-      <Form layout="vertical" form={form} style={{ flexShrink: 0 }}>
+      <Form layout="vertical" style={{ flexShrink: 0 }}>
         <Form.Item
           label={intl.get('代理')}
-          name="proxy"
           extra={intl.get('代理与镜像源二选一即可')}
           tooltip={{
             title: intl.get('代理地址, 支持HTTP(S)/SOCK5'),
             placement: 'topLeft',
           }}
         >
-          <Input.Group compact>
+          <Space.Compact>
             <Input
               placeholder={'http://1.1.1.1:8080'}
               style={{ width: 250 }}
@@ -149,14 +147,13 @@ const Dependence = () => {
             >
               {intl.get('确认')}
             </Button>
-          </Input.Group>
+          </Space.Compact>
         </Form.Item>
         <Form.Item
           label={intl.get('Node 软件包镜像源')}
-          name="node"
           tooltip={intl.get('NPM 镜像源')}
         >
-          <Input.Group compact>
+          <Space.Compact>
             <Input
               style={{ width: 250 }}
               placeholder={'https://registry.npmmirror.com'}
@@ -178,14 +175,13 @@ const Dependence = () => {
             >
               {intl.get('确认')}
             </Button>
-          </Input.Group>
+          </Space.Compact>
         </Form.Item>
         <Form.Item
           label={intl.get('Python 软件包镜像源')}
-          name="python"
           tooltip={intl.get('PyPI 镜像源')}
         >
-          <Input.Group compact>
+          <Space.Compact>
             <Input
               style={{ width: 250 }}
               placeholder={'https://pypi.doubanio.com/simple/'}
@@ -207,14 +203,13 @@ const Dependence = () => {
             >
               {intl.get('确认')}
             </Button>
-          </Input.Group>
+          </Space.Compact>
         </Form.Item>
         <Form.Item
           label={intl.get('Linux 软件包镜像源')}
-          name="linux"
           tooltip={intl.get('debian linux 镜像源')}
         >
-          <Input.Group compact>
+          <Space.Compact>
             <Input
               style={{ width: 250 }}
               placeholder={'http://mirrors.aliyun.com'}
@@ -236,17 +231,16 @@ const Dependence = () => {
             >
               {intl.get('确认')}
             </Button>
-          </Input.Group>
+          </Space.Compact>
         </Form.Item>
         <Form.Item
           label={intl.get('清除依赖缓存')}
-          name="clean"
           tooltip={{
             title: intl.get('清除依赖缓存'),
             placement: 'topLeft',
           }}
         >
-          <Input.Group compact>
+          <Space.Compact>
             <Select
               defaultValue={'node'}
               style={{ width: 100 }}
@@ -268,7 +262,7 @@ const Dependence = () => {
             >
               {intl.get('确认')}
             </Button>
-          </Input.Group>
+          </Space.Compact>
         </Form.Item>
       </Form>
       <pre

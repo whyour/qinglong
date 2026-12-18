@@ -885,6 +885,7 @@ const Crontab = () => {
       title={intl.get('定时任务')}
       extra={[
         <Search
+          key="search"
           placeholder={intl.get('请输入名称或者关键词')}
           style={{ width: 'auto' }}
           enterButton
@@ -905,13 +906,13 @@ const Crontab = () => {
         defaultActiveKey="all"
         size="small"
         activeKey={activeKey}
-        tabPosition="top"
+        tabPlacement="top"
         className={`crontab-view ${moreMenuActive ? 'more-active' : ''}`}
         tabBarExtraContent={
           <Dropdown
             menu={menu}
             trigger={['click']}
-            overlayStyle={{ minWidth: 200 }}
+            styles={{ root: { minWidth: 200 } }}
           >
             <div className={`view-more ${moreMenuActive ? 'active' : ''}`}>
               <Space>
