@@ -928,12 +928,12 @@ export default class NotificationService {
         ?.replaceAll('$title', encodeURIComponent(this.title))
         ?.replaceAll('$content', encodeURIComponent(this.content));
       const res = await httpClient.request(formatUrl, options);
-      const text = await res.body.text();
-      if (String(res.statusCode).startsWith('20')) {
-        return true;
-      } else {
-        throw new Error(await res.body.text());
+      // Drain the single-use response once, even on a rejected delivery.
+      await res.body.text();
+      if (!String(res.statusCode).startsWith('20')) {
+        throw new Error(`Webhook HTTP ${res.statusCode}`);
       }
+      return true;
     } catch (error: any) {
       throw new Error(error.response ? error.response.body : error);
     }

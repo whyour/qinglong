@@ -1,4 +1,6 @@
 const fs = require('node:fs/promises');
+const { execFileSync } = require('node:child_process');
+const assert = require('node:assert/strict');
 const path = require('node:path');
 const tar = require('tar/core');
 const bundle = require('../cli/src/internal/maintenance/platformBundle.cjs');
@@ -109,7 +111,41 @@ async function buildBundle(root, output) {
       static: path.join(roundtrip, 'qinglong/static'),
     };
     await bundle.verifyPayload(extracted, manifest, target);
-    await verifyUpgrade(extracted.source, extracted.static);
+    const archived = await verifyUpgrade(extracted.source, extracted.static);
+    let rustUpgrade;
+    const native = 'build/qinglong-runtime-shadow';
+    if (build.rustUpgrade || build.files[native]) {
+      // The uploaded artifact must run after tar round-trip, with the
+      // identical Node executable that verified the SQLite bindings.
+      const key = bundle.targetKey(target);
+      assert.deepEqual(archived.rustUpgrade, {
+        format: 1,
+        node: process.version,
+        napi: Number(process.versions.napi),
+        nodeSha256: bundle.sha256(await fs.readFile(process.execPath)),
+      });
+      assert.equal(archived.sourceCommit, build.sourceCommit);
+      assert.equal(archived.files[native], build.files[native]);
+      const probe = JSON.parse(
+        execFileSync(path.join(extracted.static, native), ['--upgrade-probe'], {
+          timeout: 30000,
+          encoding: 'utf8',
+        }),
+      );
+      assert.deepEqual(probe, {
+        format: 1,
+        sourceCommit: build.sourceCommit,
+        target: key,
+        sqlite: 42,
+        slot: 2208988860000,
+      });
+      rustUpgrade = {
+        ...archived.rustUpgrade,
+        target: key,
+        sourceCommit: build.sourceCommit,
+        backendSha256: archived.files[native],
+      };
+    }
     await bundle.smokeDependencies(extracted.source);
     console.log('Archived production dependencies and SQLite verified');
     const bytes = await fs.readFile(path.join(output, filename));
@@ -120,6 +156,7 @@ async function buildBundle(root, output) {
       target: bundle.targetKey(target),
       filename,
       baseImage: process.env.QL_BUNDLE_BASE_IMAGE,
+      ...(rustUpgrade && { rustUpgrade }),
       size: bytes.length,
       sha256: bundle.sha256(bytes),
     };

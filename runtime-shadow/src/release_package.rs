@@ -155,6 +155,48 @@ impl Stage {
     }
 }
 
+// Match the Node apply path while both upgrade locks are held. Refusing
+// a conflicting or live job must never replace its state.
+fn select_for_apply(root: &Path, mut current: Value) -> Result<Stage> {
+    let selected = (|| -> Result<Stage> {
+        let stage = Stage::select(root)?;
+        if current["status"] == "ready"
+            && (["sourceCommit", "version", "stageDirectory"]
+                .iter()
+                .any(|k| current[*k] != stage.meta[*k])
+                // Node and older Rust stagers only bound the JS entry here.
+                || current["backendSha256"] != stage.build["files"][BACKEND]
+                || current.get("nativeSha256").is_some_and(|sha|sha!=&stage.meta["backendSha256"]))
+        {
+            return Err("prepared package changed".into());
+        }
+        Ok(stage)
+    })();
+    if let Err(error) = &selected {
+        let fields = current.as_object_mut().ok_or("invalid upgrade status")?;
+        fields.remove("log");
+        fields.insert("status".into(), json!("failed"));
+        fields.insert("phase".into(), json!("verifying"));
+        fields.insert("error".into(), json!(error.to_string()));
+        write(&root.join(JOB), &current)?;
+    }
+    selected
+}
+
+#[test]
+fn missing_ready_pointer_records_failure_without_copying_log() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join(".tmp")).unwrap();
+    let old = json!({"status":"ready","id":"prior","log":"transient"});
+    assert!(select_for_apply(root.path(), old).is_err());
+    let state: Value = read_json(&root.path().join(JOB), 4096).unwrap();
+    assert_eq!(state["status"], "failed");
+    assert_eq!(state["phase"], "verifying");
+    assert_eq!(state["id"], "prior");
+    assert!(!state["error"].as_str().unwrap().is_empty());
+    assert!(state.get("log").is_none());
+}
+
 pub(super) fn admit(root: &Path, data: &Path) -> Result<Value> {
     let tmp = root.join(".tmp");
     let _locks = lock::acquire_both(&tmp)?;
@@ -171,15 +213,7 @@ pub(super) fn admit(root: &Path, data: &Path) -> Result<Value> {
     if root == data || !data.is_absolute() || !root.is_absolute() || !base()?.is_absolute() {
         return Err("separate installation and data roots required".into());
     }
-    let stage = Stage::select(root)?;
-    if current["status"] == "ready"
-        && (["sourceCommit", "version", "stageDirectory"]
-            .iter()
-            .any(|k| current[*k] != stage.meta[*k])
-            || current["backendSha256"] != stage.build["files"][BACKEND])
-    {
-        return Err("prepared package changed".into());
-    }
+    let stage = select_for_apply(root, current)?;
     let mut job = stage.meta;
     job.as_object_mut().unwrap().extend(json!({
         "id":uuid().ok_or("missing job token")?, "action":"apply","status":"running","phase":"verifying",

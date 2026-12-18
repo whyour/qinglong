@@ -184,8 +184,8 @@ fn stage(job: &mut Job, dir: &Path, branch: &str, name: &str) -> Result<Value> {
     fs::remove_dir(incoming)?;
     job.phase("verifying")?;
     let build: Value = read_json(&assets.join("build-info.json"), 4 << 20)?;
-    if expected.is_some_and(|s| s != build["sourceCommit"]) {
-        return Err("update index and bundle commit differ".into());
+    if let Some(expected) = expected {
+        expected.verify(&build)?;
     }
     let mut ready = json!({"root":job.root,"source":source,"static":assets,"bundle":true,"dependenciesChanged":true,
         "sourceCommit":build["sourceCommit"]});
@@ -270,7 +270,8 @@ fn stage(job: &mut Job, dir: &Path, branch: &str, name: &str) -> Result<Value> {
     write(&dir.join("ready.json"), &ready)?;
     Ok(
         json!({"phase":"ready","status":"ready","stageDirectory":name,"version":selected.meta["version"],
-        "sourceCommit":build["sourceCommit"],"backendSha256":build["files"][BACKEND]}),
+        "sourceCommit":build["sourceCommit"],"backendSha256":build["files"][BACKEND],
+        "nativeSha256":build["files"][NATIVE]}),
     )
 }
 

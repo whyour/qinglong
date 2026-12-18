@@ -5,6 +5,7 @@ Requires rustc/cargo with matching std components, Zig cc/ar, QEMU user mode
 and Debian cross sysroots. s390x-musl needs rust-src and Cargo -Zbuild-std.
 No kernel binfmt registration or host package installation.
 """
+import argparse
 import hashlib
 import json
 import os
@@ -30,13 +31,18 @@ commit = os.environ['QL_RUST_SOURCE_COMMIT']
 assert len(commit) == 40 and all(c in '0123456789abcdef' for c in commit)
 root.mkdir(exist_ok=True, parents=True)
 source = Path(__file__).resolve().parent
-prefix = Path(os.environ['QL_SYSROOTS']).resolve()
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('targets', nargs='*')
+parser.add_argument('--export', type=Path, help='Only build one Release executable. Its probes must then run in the target image.')
+args = parser.parse_args()
+prefix = None if args.export else Path(os.environ['QL_SYSROOTS']).resolve()
 zig = shutil.which('zig')
-assert zig
 profile = os.environ.get('QL_MATRIX_PROFILE', 'debug')
 if profile not in ('debug', 'release'):
     raise ValueError('invalid matrix build profile')
-selected = set(sys.argv[1:])
+selected = set(args.targets)
+if args.export and (len(selected) != 1 or profile != 'release'):
+    parser.error('--export needs one target and a release build')
 results = []
 
 
@@ -55,6 +61,11 @@ def run_target(cpu, zcpu, arch, emulator, sysroot, libc):
     cargo = 'CARGO_TARGET_' + triple.upper()
     # Match the Debian 12 sysroot. An older Zig default omits mallinfo2.
     c_abi = 'gnu.2.36' if libc == 'glibc' else abi
+    # The amd64 Debian package uses the native x64 Linux runner. Other
+    # targets need Zig, even on arm64 (Ubuntu has a newer glibc than Debian).
+    native = args.export and target == 'x86_64-unknown-linux-gnu' and os.uname().machine == 'x86_64'
+    if not native and not zig:
+        raise RuntimeError('Zig is required to cross compile')
     cc = [zig, 'cc', '-target', f'{zcpu}-linux-{c_abi}']
     if cpu == 'arm':
         cc.append('-mcpu=arm1176jzf_s')
@@ -62,7 +73,8 @@ def run_target(cpu, zcpu, arch, emulator, sysroot, libc):
         cc.append('-mcpu=cortex_a7')
     if cpu == 'i686':
         cc.append('-mcpu=pentium4')
-    for tool, command in [('cc', cc), ('ar', [zig, 'ar'])]:
+    tools = [] if native else [('cc', cc), ('ar', [zig, 'ar'])]
+    for tool, command in tools:
         wrapper = folder / tool
         # cc-rs infers Clang and appends a Rust triple. Zig needs the
         # target selected above, without the "unknown" vendor component.
@@ -74,7 +86,7 @@ def run_target(cpu, zcpu, arch, emulator, sysroot, libc):
     if cpu in ('arm', 'armv7'):
         env['QL_ARM_REAL_CC'] = shlex.quote(env['CC_' + triple])
         env['CC_' + triple] = str(source / 'sqlite-arm-cc.py')
-    flags = []
+    flags = ['-C', 'strip=symbols'] if args.export else []
     if cpu in ('i686', 'arm', 'armv7'):
         flags += ['--cfg', 'libc_unstable_musl_v1_2']
     command = ['cargo']
@@ -91,13 +103,17 @@ def run_target(cpu, zcpu, arch, emulator, sysroot, libc):
     elif emulator:
         env[cargo + '_LINKER'] = str(folder / 'cc')
     env[cargo + '_RUSTFLAGS'] = ' '.join(flags)
-    command += ['build', '--locked', '--target', target]
+    command += ['build', '--locked']
+    if native:
+        env['RUSTFLAGS'] = ' '.join(flags)
+    else:
+        command += ['--target', target]
     if profile == 'release':
         command.append('--release')
     runner = []
     if cpu == 'i686' and os.environ.get('QL_I686_NATIVE') == '1':
         emulator = ''
-    if emulator:
+    if emulator and not args.export:
         runner = ['qemu-' + emulator + '-static']
         if libc == 'glibc':
             runner += ['-L', str(prefix / (sysroot + '-linux-gnu'))]
@@ -109,11 +125,17 @@ def run_target(cpu, zcpu, arch, emulator, sysroot, libc):
         try:
             started = time.monotonic()
             subprocess.run(command, cwd=source, env=env, stdout=log, stderr=log, check=True, timeout=1800)
-            exe = Path(env['CARGO_TARGET_DIR']) / target / profile / 'qinglong-runtime-shadow'
+            exe = Path(env['CARGO_TARGET_DIR']) / ('' if native else target) / profile / 'qinglong-runtime-shadow'
             info = subprocess.check_output(['file', '-b', exe], text=True).strip()
             record.update(linked=True, size=exe.stat().st_size, elf=info,
                           sha256=hashlib.sha256(exe.read_bytes()).hexdigest(),
                           buildSeconds=round(time.monotonic() - started, 2), runner=runner)
+            if args.export:
+                args.export.mkdir(parents=True, exist_ok=False)
+                shutil.copy2(exe, args.export / exe.name)
+                (folder / 'result.json').write_text(json.dumps(record, indent=2) + '\n')
+                print(target, 'exported for target-image verification', flush=True)
+                return
             for action in ['--upgrade-probe', '--cron-slots']:
                 output = subprocess.run([*runner, str(exe), action], env=env, cwd=folder,
                                         input='{"schedule":"0 * * * * *","after":2208988800000,"count":2}\n',
@@ -136,5 +158,5 @@ def run_target(cpu, zcpu, arch, emulator, sysroot, libc):
 for row in targets:
     for kind in (['musl', 'glibc'] if row[0] in ('x86_64', 'aarch64', 'powerpc64le', 's390x') else ['musl']):
         run_target(*row, kind)
-if selected - {r['target'] for r in results} or not all(r['ran'] for r in results):
+if selected - {r['target'] for r in results} or not all(r['linked' if args.export else 'ran'] and 'error' not in r for r in results):
     sys.exit(1)

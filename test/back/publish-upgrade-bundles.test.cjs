@@ -50,6 +50,15 @@ function fixture(t) {
           filename,
           size: bytes.length,
           sha256: sha256(bytes),
+          rustUpgrade: {
+            format: 1,
+            sourceCommit: commit,
+            target,
+            backendSha256: sha256(bytes),
+            node: 'v24.24.0',
+            napi: 10,
+            nodeSha256: sha256(Buffer.from('node')),
+          },
         }),
       );
     }
@@ -591,5 +600,37 @@ test('a newer development commit during upload preserves the published channel a
   assert.ok(f.state.releases.get('upgrade-develop').has(oldAsset));
   assert.ok(
     !f.state.calls.some((a) => a[0] === 'release' && a[1] === 'delete'),
+  );
+});
+
+test('only verified native bundles can advance an official channel', (t) => {
+  const f = fixture(t);
+  const target = platforms[0];
+  const pathName = path.join(
+    f.directory,
+    `qinglong-${f.options.commit}-${target}.tar.gz.json`,
+  );
+  const original = JSON.parse(fs.readFileSync(pathName));
+  for (const stamp of [
+    undefined,
+    null,
+    { ...original.rustUpgrade, sourceCommit: 'b'.repeat(40) },
+    { ...original.rustUpgrade, target: platforms[1] },
+    { ...original.rustUpgrade, backendSha256: 'wrong' },
+    { ...original.rustUpgrade, nodeSha256: '' },
+    { ...original.rustUpgrade, napi: 1 },
+  ]) {
+    fs.writeFileSync(
+      pathName,
+      JSON.stringify({ ...original, rustUpgrade: stamp }),
+    );
+    assert.throws(() => f.publish(), /Unverified native platform/);
+    assert.equal(f.state.calls.length, 0);
+  }
+  fs.writeFileSync(pathName, JSON.stringify(original));
+  assert.equal(f.publish(), true);
+  assert.deepEqual(
+    f.index().packages[target].rustUpgrade,
+    original.rustUpgrade,
   );
 });

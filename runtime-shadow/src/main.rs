@@ -2,6 +2,7 @@ mod bootstrap;
 mod credentials;
 mod frontend;
 mod http;
+mod http_probe;
 mod panel;
 mod password;
 mod readers;
@@ -225,21 +226,23 @@ impl Database {
     where
         F: FnOnce(&mut Connection) -> rusqlite::Result<Value> + Send + 'static,
     {
-        static WAITING: Semaphore = Semaphore::const_new(32);
+        // Absorb a burst of authenticated list requests without opening more
+        // connections. Keep the queue bounded even under an indefinite lock.
+        static WAITING: Semaphore = Semaphore::const_new(256);
+        let standalone = bootstrap::enabled();
+        let deadline = std::time::Instant::now() + readers::LOCK_TIMEOUT;
         let slot = read_slot(
             self.slots.clone(),
-            bootstrap::enabled().then_some(&WAITING),
-            // One burst of readers may be waiting for an SQLite commit.
-            // Do not expire their successors halfway through that budget.
-            READ_BUSY_TIMEOUT,
+            standalone.then_some(&WAITING),
+            deadline.saturating_duration_since(std::time::Instant::now()),
         )
         .await
         .map_err(|reason| reason.status(std::any::type_name::<F>()))?;
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
-            if bootstrap::enabled() {
-                readers::query(&path, query).map(PanelJson)
+            if standalone {
+                readers::within_budget(deadline, || readers::query(&path, query)).map(PanelJson)
             } else {
                 open(&path).and_then(|mut db| query(&mut db)).map(PanelJson)
             }
@@ -247,6 +250,14 @@ impl Database {
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .map_err(|err| {
+            if standalone
+                && matches!(
+                    err.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                )
+            {
+                return ReadRefusal::Timeout.status(std::any::type_name::<F>());
+            }
             eprintln!("shadow database read failed: {err}");
             StatusCode::INTERNAL_SERVER_ERROR
         })
@@ -310,6 +321,9 @@ fn tune_small_panel(cores: usize) {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--healthcheck")) {
+        return http_probe::run();
+    }
     #[cfg(target_os = "linux")]
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--supervise")) {
         return panel::native::supervisor::run().map_err(|e| e.to_string().into());

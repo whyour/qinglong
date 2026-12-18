@@ -64,47 +64,63 @@ pub(super) async fn authorize(db: &Database, request: &mut Request) -> Access {
                     .as_array()
                     .is_some_and(|s| s.iter().any(|v| v == name))
             };
-            let allowed = match request.uri().path() {
-                path if path.starts_with("/open/scripts/") || path == "/open/scripts" => {
-                    has("scripts")
-                        || (has("scripts:read")
-                            && super::scripts::read_only(request.method(), path))
-                }
-                path if super::data::namespace(path).is_some() => {
-                    let key = super::data::namespace(path).unwrap();
-                    if key == "system" {
-                        has(key) && app["name"] == "system"
-                    } else if key == "logs" {
-                        has(key)
-                            || (has("logs:read")
+            let operation = super::operations::app_scope(request.uri().path());
+            let allowed = if let Some(key) = operation {
+                has(key)
+                    || (matches!(
+                        *request.method(),
+                        axum::http::Method::GET | axum::http::Method::HEAD
+                    ) && has(&format!("{key}:read")))
+            } else {
+                match request.uri().path() {
+                    "/open/system" => {
+                        has("system")
+                            && matches!(
+                                *request.method(),
+                                axum::http::Method::GET | axum::http::Method::HEAD
+                            )
+                    }
+                    path if path.starts_with("/open/scripts/") || path == "/open/scripts" => {
+                        has("scripts")
+                            || (has("scripts:read")
                                 && super::scripts::read_only(request.method(), path))
-                    } else {
-                        has(key)
+                    }
+                    path if super::data::namespace(path).is_some() => {
+                        let key = super::data::namespace(path).unwrap();
+                        if key == "system" {
+                            has(key) && app["name"] == "system"
+                        } else if key == "logs" {
+                            has(key)
+                                || (has("logs:read")
+                                    && super::scripts::read_only(request.method(), path))
+                        } else {
+                            has(key)
+                                || (matches!(
+                                    *request.method(),
+                                    axum::http::Method::GET | axum::http::Method::HEAD
+                                ) && has(&format!("{key}:read")))
+                        }
+                    }
+                    "/open/crons/import" => has("crons"),
+                    "/open/crons/run" | "/open/crons/stop" => {
+                        has("crons") && request.method() == axum::http::Method::PUT
+                    }
+                    path if path.starts_with("/open/crons/") && path.ends_with("/stop") => {
+                        has("crons") && request.method() == axum::http::Method::POST
+                    }
+                    path if path == "/open/crons" || path.starts_with("/open/crons/") => {
+                        has("crons")
                             || (matches!(
                                 *request.method(),
                                 axum::http::Method::GET | axum::http::Method::HEAD
-                            ) && has(&format!("{key}:read")))
+                            ) && has("crons:read"))
                     }
+                    "/open/system/notify" => {
+                        request.method() == axum::http::Method::PUT && has("system")
+                    }
+                    "/open/system/notify-log" => has("system") && app["name"] == "system",
+                    _ => false,
                 }
-                "/open/crons/import" => has("crons"),
-                "/open/crons/run" | "/open/crons/stop" => {
-                    has("crons") && request.method() == axum::http::Method::PUT
-                }
-                path if path.starts_with("/open/crons/") && path.ends_with("/stop") => {
-                    has("crons") && request.method() == axum::http::Method::POST
-                }
-                path if path == "/open/crons" || path.starts_with("/open/crons/") => {
-                    has("crons")
-                        || (matches!(
-                            *request.method(),
-                            axum::http::Method::GET | axum::http::Method::HEAD
-                        ) && has("crons:read"))
-                }
-                "/open/system/notify" => {
-                    request.method() == axum::http::Method::PUT && has("system")
-                }
-                "/open/system/notify-log" => has("system") && app["name"] == "system",
-                _ => false,
             };
             if !allowed {
                 return Access::Denied(denied("credentials_bad_scheme"));
@@ -115,7 +131,7 @@ pub(super) async fn authorize(db: &Database, request: &mut Request) -> Access {
             {
                 return Access::Denied(denied("invalid_token"));
             }
-            if let Some(scope) = super::data::write_scope(request) {
+            if let Some(scope) = super::data::write_scope(request).or(operation) {
                 request
                     .extensions_mut()
                     .insert(super::data::Writer::App { token, scope });

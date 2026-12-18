@@ -58,6 +58,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS cron_trigger_instance ON CronTriggers(instance
 CREATE INDEX IF NOT EXISTS cron_trigger_pending_exit ON CronTriggers(id) WHERE exit_pending=1;
 CREATE INDEX IF NOT EXISTS cron_trigger_queued_task ON CronTriggers(cron_id) WHERE state='queued';
 CREATE INDEX IF NOT EXISTS cron_trigger_recent ON CronTriggers(cron_id, observed_at DESC);
+-- Unary + preserves SQLite values while restricting this order to the
+-- matching stored-status expression, leaving live status and custom sorts alone.
+CREATE INDEX IF NOT EXISTS cron_list_stored_status ON Crontabs(+isPinned DESC,isDisabled ASC,status ASC,createdAt DESC,id ASC);
 CREATE INDEX IF NOT EXISTS cron_trigger_running_task ON CronTriggers(cron_id) WHERE state='running';
 CREATE INDEX IF NOT EXISTS cron_trigger_slot ON CronTriggers(scheduled_at) WHERE scheduled_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS `crontab_stats_date` ON `CrontabStats` (`date`);

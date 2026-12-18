@@ -550,17 +550,72 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { platform: linux/amd64, libc: musl, name: x64-musl }
-          - { platform: linux/arm/v6, libc: musl, name: armv6-musl }
-          - { platform: linux/arm/v7, libc: musl, name: armv7-musl }
-          - { platform: linux/arm64, libc: musl, name: arm64-musl }
-          - { platform: linux/ppc64le, libc: musl, name: ppc64-musl }
-          - { platform: linux/s390x, libc: musl, name: s390x-musl }
-          - { platform: linux/386, libc: musl, name: ia32-musl }
-          - { platform: linux/amd64, libc: glibc, name: x64-glibc }
-          - { platform: linux/arm64, libc: glibc, name: arm64-glibc }
-          - { platform: linux/ppc64le, libc: glibc, name: ppc64-glibc }
-          - { platform: linux/s390x, libc: glibc, name: s390x-glibc }
+          - {
+              platform: linux/amd64,
+              libc: musl,
+              name: x64-musl,
+              rust: x86_64-unknown-linux-musl,
+            }
+          - {
+              platform: linux/arm/v6,
+              libc: musl,
+              name: armv6-musl,
+              rust: arm-unknown-linux-musleabihf,
+            }
+          - {
+              platform: linux/arm/v7,
+              libc: musl,
+              name: armv7-musl,
+              rust: armv7-unknown-linux-musleabihf,
+            }
+          - {
+              platform: linux/arm64,
+              libc: musl,
+              name: arm64-musl,
+              rust: aarch64-unknown-linux-musl,
+            }
+          - {
+              platform: linux/ppc64le,
+              libc: musl,
+              name: ppc64-musl,
+              rust: powerpc64le-unknown-linux-musl,
+            }
+          - {
+              platform: linux/s390x,
+              libc: musl,
+              name: s390x-musl,
+              rust: s390x-unknown-linux-musl,
+            }
+          - {
+              platform: linux/386,
+              libc: musl,
+              name: ia32-musl,
+              rust: i686-unknown-linux-musl,
+            }
+          - {
+              platform: linux/amd64,
+              libc: glibc,
+              name: x64-glibc,
+              rust: x86_64-unknown-linux-gnu,
+            }
+          - {
+              platform: linux/arm64,
+              libc: glibc,
+              name: arm64-glibc,
+              rust: aarch64-unknown-linux-gnu,
+            }
+          - {
+              platform: linux/ppc64le,
+              libc: glibc,
+              name: ppc64-glibc,
+              rust: powerpc64le-unknown-linux-gnu,
+            }
+          - {
+              platform: linux/s390x,
+              libc: glibc,
+              name: s390x-glibc,
+              rust: s390x-unknown-linux-gnu,
+            }
     steps:
       - uses: actions/checkout@v6
       - uses: docker/setup-qemu-action@v4
@@ -568,6 +623,29 @@ jobs:
         with:
           cache-image: false
       - uses: docker/setup-buildx-action@v4
+      - name: Build locked native panel for the release target
+        env:
+          QL_RUST_SOURCE_COMMIT: ${{ github.sha }}
+          RUSTUP_TOOLCHAIN: '1.90.0'
+          RUST_TARGET: ${{ matrix.rust }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          if [ "$RUST_TARGET" = s390x-unknown-linux-musl ]; then
+            rustup component add rust-src
+            export RUSTC_BOOTSTRAP=1
+          else
+            rustup target add "$RUST_TARGET"
+          fi
+          if [ "$RUST_TARGET" != x86_64-unknown-linux-gnu ]; then
+            python3 -m pip install --only-binary=:all: --no-deps --target "$RUNNER_TEMP/zig" ziglang==0.14.1
+            export PATH="$RUNNER_TEMP/zig/ziglang:$PATH"
+          fi
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/rust-target" QL_MATRIX_WORK="$RUNNER_TEMP/matrix" QL_MATRIX_PROFILE=release
+          python3 runtime-shadow/check-linux-targets.py --export "$RUNNER_TEMP/native" "$RUST_TARGET" || {
+            tail -100 "$QL_MATRIX_WORK/$RUST_TARGET/build.log" || true
+            exit 1
+          }
       - name: Build and probe the immutable platform package
         env:
           ALPINE_DIGEST: ${{ needs.build-alpine.outputs.image-digest }}
@@ -580,7 +658,10 @@ jobs:
           if [ "$BUNDLE_LIBC" = glibc ]; then digest="$DEBIAN_DIGEST"; fi
           test -n "$digest"
           image="ghcr.io/${GITHUB_REPOSITORY}@${digest}"
-          docker buildx build --platform "$BUNDLE_PLATFORM" --build-arg "BASE_IMAGE=$image" --file docker/Dockerfile.upgrade-bundle --output type=local,dest=output/upgrade .
+          docker buildx build --platform "$BUNDLE_PLATFORM" \
+            --build-arg "BASE_IMAGE=$image" --build-arg "SOURCE_COMMIT=$GITHUB_SHA" \
+            --build-context "rustbin=$RUNNER_TEMP/native" \
+            --file docker/Dockerfile.upgrade-native --output type=local,dest=output/upgrade .
       - uses: actions/upload-artifact@v6
         with:
           name: upgrade-${{ matrix.name }}-${{ github.sha }}

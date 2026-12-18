@@ -126,3 +126,38 @@ test('bundle targets exactly match the source image platforms and publisher requ
   assert.ok(platforms.includes('linux-armv6-musl'));
   assert.ok(!platforms.includes('linux-armv6-glibc'));
 });
+
+test('each official platform exports a matching native executable and probes it in the image by digest', () => {
+  const job = workflow.jobs['build-upgrade-bundles'];
+  const cpu = {
+    x64: 'x86_64',
+    armv6: 'arm',
+    armv7: 'armv7',
+    arm64: 'aarch64',
+    ia32: 'i686',
+    s390x: 's390x',
+    ppc64: 'powerpc64le',
+  };
+  for (const { rust, name, libc } of job.strategy.matrix.include) {
+    const arch = name.split('-')[0];
+    const abi =
+      libc === 'glibc'
+        ? 'gnu'
+        : arch.startsWith('armv')
+        ? 'musleabihf'
+        : 'musl';
+    assert.equal(rust, `${cpu[arch]}-unknown-linux-${abi}`);
+  }
+  const build = job.steps.find((s) => s.env?.RUST_TARGET);
+  assert.equal(build.env.QL_RUST_SOURCE_COMMIT, '${{ github.sha }}');
+  assert.equal(build.env.RUST_TARGET, '${{ matrix.rust }}');
+  assert.match(
+    build.run,
+    /check-linux-targets\.py --export "\$RUNNER_TEMP\/native" "\$RUST_TARGET"/,
+  );
+  const pack = job.steps.find((s) => s.env?.ALPINE_DIGEST);
+  assert.match(pack.run, /@\${digest}/);
+  assert.match(pack.run, /--build-context "rustbin=\$RUNNER_TEMP\/native"/);
+  assert.match(pack.run, /SOURCE_COMMIT=\$GITHUB_SHA/);
+  assert.match(pack.run, /Dockerfile\.upgrade-native/);
+});

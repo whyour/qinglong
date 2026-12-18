@@ -23,6 +23,8 @@ mod scheduler;
 pub(crate) use scheduler::native;
 #[path = "scripts.rs"]
 pub(crate) mod scripts;
+#[path = "task_reads.rs"]
+mod task_reads;
 use super::{ApiResult, Database, PanelJson, open, record, views};
 use axum::{
     Extension, Router,
@@ -41,6 +43,7 @@ use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
+pub(super) use task_reads::list_backlog;
 
 #[derive(Clone)]
 struct Sessions {
@@ -387,6 +390,17 @@ async fn authenticate(
         || !live(auth, token, device, instant)
     {
         return denied("invalid_token");
+    }
+    if crate::bootstrap::enabled()
+        && request.method() == axum::http::Method::GET
+        && request.uri().path() == "/api/crons"
+        && request
+            .uri()
+            .query()
+            .is_none_or(|query| query.len() <= 4096)
+    {
+        let token = token.to_owned();
+        return task_reads::list(sessions, token, device, jwt.claims, request, next).await;
     }
     if data::write_scope(&request).is_some() {
         let session = account::Verified {

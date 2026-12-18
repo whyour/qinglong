@@ -43,7 +43,23 @@ function releaseIndex(directory, commit, repository, options = {}) {
       record.sha256 !== sha256(bytes)
     )
       throw new Error(`Unverified platform bundle: ${target}`);
+    const stamp = record.rustUpgrade;
+    if (options.requireNative || stamp !== undefined) {
+      if (
+        !stamp ||
+        stamp.format !== 1 ||
+        stamp.target !== target ||
+        stamp.sourceCommit !== commit ||
+        !/^v\d+\.\d+\.\d+$/.test(stamp.node) ||
+        !Number.isSafeInteger(stamp.napi) ||
+        stamp.napi < 6 ||
+        !/^[a-f0-9]{64}$/.test(stamp.nodeSha256) ||
+        !/^[a-f0-9]{64}$/.test(stamp.backendSha256)
+      )
+        throw new Error(`Unverified native platform bundle: ${target}`);
+    }
     packages[target] = {
+      ...(stamp && { rustUpgrade: stamp }),
       size: record.size,
       sha256: record.sha256,
       url: `https://github.com/${repository}/releases/download/${encodeURIComponent(
@@ -119,6 +135,7 @@ function publishBundles({
       version,
       releaseTag: tag,
       assetBuildId: buildId,
+      requireNative: true,
     }),
     version,
     buildId,

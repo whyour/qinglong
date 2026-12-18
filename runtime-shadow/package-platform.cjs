@@ -59,6 +59,7 @@ async function packageNativeBundle() {
   );
   const record = await buildBundle(root, '/out');
   assert.equal(record.target, probe.target);
+  assert.equal(record.rustUpgrade.backendSha256, files[name]);
   assert.equal(record.sourceCommit, manifest.sourceCommit);
   assert.ok(record.size > 0 && record.size <= 512 * 1024 ** 2);
   console.log('Verified native SHA-256', files[name]);

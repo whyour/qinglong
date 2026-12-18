@@ -211,7 +211,8 @@ pub(super) fn stage_source(job: &mut Job, dir: &Path, branch: &str, name: &str) 
     }
     Ok(
         json!({"phase":"ready","status":"ready","stageDirectory":name,"version":selected.meta["version"],
-        "sourceCommit":build["sourceCommit"],"backendSha256":build["files"][BACKEND]}),
+        "sourceCommit":build["sourceCommit"],"backendSha256":build["files"][BACKEND],
+        "nativeSha256":build["files"][NATIVE]}),
     )
 }
 

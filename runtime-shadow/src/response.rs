@@ -51,10 +51,15 @@ fn write_value(value: &Value, out: &mut Vec<u8>) {
     }
 }
 
+pub(super) fn encode(value: &Value) -> Vec<u8> {
+    let mut body = Vec::new();
+    write_value(value, &mut body);
+    body
+}
+
 impl IntoResponse for PanelJson {
     fn into_response(self) -> Response {
-        let mut body = Vec::new();
-        write_value(&self.0, &mut body);
+        let body = encode(&self.0);
         ([(header::CONTENT_TYPE, "application/json")], body).into_response()
     }
 }

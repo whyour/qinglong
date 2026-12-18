@@ -150,7 +150,19 @@ with tarfile.open(out,'x:gz',dereference=False) as tar:
 const UNPACK: &str = r#"import sys,tarfile,pathlib,os,shutil,resource
 root=pathlib.Path(sys.argv[1])
 allowed=set(sys.argv[2:])
-resource.setrlimit(resource.RLIMIT_AS,(192*1024**2,192*1024**2))
+# On emulators the interpreter can already map more than 192 MiB.
+# Account for those mappings without giving the unpacker unbounded growth.
+mib=1024**2
+limit=192*mib
+try:
+ pages=int(pathlib.Path('/proc/self/statm').read_text().split()[0])
+ mapped=pages*os.sysconf('SC_PAGE_SIZE')
+ limit=max(limit,min(mapped+128*mib,384*mib))
+except (OSError,ValueError,IndexError):
+ pass
+for bound in resource.getrlimit(resource.RLIMIT_AS):
+ if bound!=resource.RLIM_INFINITY:limit=min(limit,bound)
+resource.setrlimit(resource.RLIMIT_AS,(limit,limit))
 remaining=2*1024**3
 seen=set()
 with tarfile.open(root/'data.tgz','r|gz') as tar:

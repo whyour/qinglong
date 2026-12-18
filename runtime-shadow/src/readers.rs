@@ -7,6 +7,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Mutex,
+    time::{Duration, Instant},
 };
 
 type Identity = (u64, u64, u32, u32, u32);
@@ -25,11 +26,32 @@ struct Reader {
 
 static IDLE: Mutex<VecDeque<Reader>> = Mutex::new(VecDeque::new());
 
+// Only pooled panel reads use this budget. Leave shadow reads and writers
+// on their original timeouts.
+pub(super) const LOCK_TIMEOUT: Duration = Duration::from_secs(8);
+
+thread_local! {
+    static DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+// SQLite invokes the busy handler synchronously on this blocking worker.
+// Charge queueing and every busy callback to the same read. A pooled worker
+// must never carry the previous request's deadline into an unrelated query.
+pub(super) fn within_budget<T>(deadline: Instant, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<Instant>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DEADLINE.set(self.0);
+        }
+    }
+    let _reset = Reset(DEADLINE.replace(Some(deadline)));
+    f()
+}
+
 // SQLite's default busy timeout can sleep for another 100 ms after a
 // short exclusive commit has ended. Retry only lock acquisition, never the
 // user's query, and count time lost to CPU throttling against the same budget.
 fn retry_read(attempt: i32) -> bool {
-    use std::time::{Duration, Instant};
     thread_local! {
         static START: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
     }
@@ -37,11 +59,25 @@ fn retry_read(attempt: i32) -> bool {
         if attempt == 0 {
             start.set(Instant::now());
         }
-        let left = crate::READ_BUSY_TIMEOUT.saturating_sub(start.get().elapsed());
+        let elapsed = start.get().elapsed();
+        let remaining = LOCK_TIMEOUT.saturating_sub(elapsed);
+        let left = DEADLINE.get().map_or(remaining, |end| {
+            remaining.min(end.saturating_duration_since(Instant::now()))
+        });
         if left.is_zero() {
             return false;
         }
-        let delay = Duration::from_millis(1 << attempt.clamp(0, 3));
+        // When a short exclusive transaction stalls a whole burst, a single
+        // 32 ms sleep also delays every follower. Only busy database readers
+        // poll more often. No background timer, and no extra lock budget.
+        let cap = if elapsed < Duration::from_secs(2) && crate::panel::list_backlog() {
+            2
+        } else if elapsed < Duration::from_millis(250) {
+            3
+        } else {
+            5
+        };
+        let delay = Duration::from_millis(1 << attempt.clamp(0, cap));
         std::thread::sleep(delay.min(left));
         true
     })
@@ -102,6 +138,39 @@ pub(super) fn query<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_wait_does_not_restart_the_queue_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("database.sqlite");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch("CREATE TABLE sessions(value);INSERT INTO sessions VALUES(1)")
+            .unwrap();
+        assert_eq!(query(&path, current).unwrap(), 1);
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let start = Instant::now();
+        let err =
+            within_budget(start + Duration::from_millis(50), || query(&path, current)).unwrap_err();
+        assert_eq!(
+            err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(DEADLINE.get(), None);
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(query(&path, current).unwrap(), 1);
+    }
+
+    #[test]
+    fn nested_deadline_restored_even_when_read_panics() {
+        let outer = Instant::now() + LOCK_TIMEOUT;
+        within_budget(outer, || {
+            let _ = std::panic::catch_unwind(|| within_budget(Instant::now(), || panic!()));
+            assert_eq!(DEADLINE.get(), Some(outer));
+        });
+        assert_eq!(DEADLINE.get(), None);
+    }
 
     fn current(db: &mut Connection) -> rusqlite::Result<i64> {
         db.query_row("SELECT value FROM sessions", [], |r| r.get(0))

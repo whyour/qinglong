@@ -1,6 +1,7 @@
 //! Mirror the develop display projection without writing scheduler state.
 use super::super::{calendar::Calendar, now, zone};
 use super::{Database, Extension, Reply, Response, Uri, validation};
+use crate::panel::task_reads::{Searches, Window};
 use crate::{TASK_COLUMNS, panel::data::encode_uri, record};
 use axum::{
     extract::{Path, State},
@@ -12,6 +13,10 @@ use std::collections::BTreeMap;
 
 const STATUS:&str="CASE WHEN EXISTS(SELECT 1 FROM CronTriggers WHERE cron_id=Crontabs.id AND state='running') THEN 0
  WHEN status=1 AND EXISTS(SELECT 1 FROM CronTriggers WHERE cron_id=Crontabs.id AND state='queued') THEN 3 ELSE status END";
+// Unary + is a no-op in SQLite. Match the expression index only on this
+// path so live-status and custom sorts retain their previous tie order.
+const STORED_ORDER: &str =
+    "FROM Crontabs ORDER BY +isPinned DESC,isDisabled ASC,status ASC,createdAt DESC,id ASC";
 fn columns() -> String {
     TASK_COLUMNS.replace(",status,", &format!(",{STATUS} AS status,"))
 }
@@ -131,7 +136,15 @@ impl Query {
             }
         };
         let a = self.bind(pattern(s));
-        let b = self.bind(pattern(&encode_uri(s)));
+        let encoded = encode_uri(s);
+        if encoded == s {
+            return if negative {
+                format!("({column} NOT LIKE {a})")
+            } else {
+                format!("({column} LIKE {a})")
+            };
+        }
+        let b = self.bind(pattern(&encoded));
         if negative {
             format!("({column} NOT LIKE {a} AND {column} NOT LIKE {b})")
         } else {
@@ -180,6 +193,101 @@ impl Query {
         self.order.insert(0, format!("{col} {dir}"));
         Some(())
     }
+    fn search(&mut self, s: &str) -> String {
+        let mut it = s.split(':');
+        let name = it.next().unwrap_or_default();
+        let mut terms = vec![];
+        if matches!(name, "name" | "command" | "schedule" | "label") {
+            terms.push(self.contains(
+                if name == "label" { "labels" } else { name },
+                it.next().unwrap_or("undefined"),
+                false,
+            ))
+        } else {
+            for col in ["name", "command", "schedule", "labels"] {
+                terms.push(self.contains(col, s, false))
+            }
+        }
+        format!("({})", terms.join(" OR "))
+    }
+    fn search_pages(db: &mut Connection, terms: Vec<String>, size: i64) -> rusqlite::Result<Value> {
+        let tx = db.transaction()?;
+        let mut counter = Self::default();
+        let predicates = terms
+            .iter()
+            .map(|term| counter.search(term))
+            .collect::<Vec<_>>();
+        // The usual search burst contains mostly misses and unique hits.
+        // Count and remember a matching id in a single pass. Never retain a
+        // vector of matches. On large tables keep the SQL aggregate path
+        // instead of stepping every row across the SQLite boundary.
+        let small = tx
+            .prepare_cached("SELECT count(*) FROM Crontabs")?
+            .query_row([], |r| r.get::<_, i64>(0))?
+            <= 1024;
+        let mut counts = vec![0i64; terms.len()];
+        let mut ids = vec![0i64; terms.len()];
+        if small {
+            let mask = predicates
+                .iter()
+                .enumerate()
+                .map(|(i, expr)| format!("CASE WHEN {expr} THEN {} ELSE 0 END", 1usize << i))
+                .collect::<Vec<_>>()
+                .join(" | ");
+            let mut stmt = tx.prepare_cached(&format!("SELECT id,{mask} FROM Crontabs"))?;
+            let mut cursor = stmt.query(params_from_iter(&counter.args))?;
+            while let Some(row) = cursor.next()? {
+                let mut hits = row.get::<_, u32>(1)?;
+                while hits != 0 {
+                    let i = hits.trailing_zeros() as usize;
+                    counts[i] += 1;
+                    if counts[i] == 1 {
+                        ids[i] = row.get(0)?;
+                    }
+                    hits &= hits - 1;
+                }
+            }
+        } else {
+            let fields = predicates
+                .iter()
+                .map(|expr| format!("count(*) FILTER (WHERE {expr})"))
+                .collect::<Vec<_>>();
+            let sql = format!("SELECT {} FROM Crontabs", fields.join(","));
+            tx.prepare_cached(&sql)?
+                .query_row(params_from_iter(&counter.args), |row| {
+                    for (i, count) in counts.iter_mut().enumerate() {
+                        *count = row.get(i)?;
+                    }
+                    Ok(())
+                })?;
+        }
+        let mut pages = Vec::with_capacity(terms.len());
+        let by_id = format!("SELECT {} FROM Crontabs WHERE id=?1", columns());
+        for ((term, count), id) in terms.into_iter().zip(counts).zip(ids) {
+            if count == 0 {
+                pages.push(Selection::empty(0));
+                continue;
+            }
+            if small && count == 1 {
+                // No sorting or second LIKE scan is needed for a unique hit.
+                let row = tx.prepare_cached(&by_id)?.query_row([id], record)?;
+                pages.push(Selection {
+                    rows: SelectedRows::Projected(vec![row]),
+                    total: Some(1),
+                });
+                continue;
+            }
+            let args = BTreeMap::from([("searchValue".to_owned(), term)]);
+            let q = Self::build(&args).ok_or(rusqlite::Error::InvalidQuery)?;
+            pages.push(q.select(&tx, 1, size, 1, Some(count))?);
+        }
+        tx.commit()?;
+        pages
+            .into_iter()
+            .map(Selection::finish)
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map(Value::Array)
+    }
     fn build(args: &BTreeMap<String, String>) -> Option<Self> {
         let decode = |key: &str| {
             args.get(key)
@@ -207,21 +315,8 @@ impl Query {
             ))
         }
         if let Some(s) = args.get("searchValue").filter(|s| !s.is_empty()) {
-            let mut it = s.split(':');
-            let name = it.next()?;
-            let mut terms = vec![];
-            if matches!(name, "name" | "command" | "schedule" | "label") {
-                terms.push(q.contains(
-                    if name == "label" { "labels" } else { name },
-                    it.next().unwrap_or("undefined"),
-                    false,
-                ))
-            } else {
-                for col in ["name", "command", "schedule", "labels"] {
-                    terms.push(q.contains(col, s, false))
-                }
-            }
-            q.conditions.push(format!("({})", terms.join(" OR ")))
+            let condition = q.search(s);
+            q.conditions.push(condition);
         }
         if let Some(filters) = decode("filters").as_object() {
             for (name, v) in filters {
@@ -244,8 +339,29 @@ impl Query {
         ));
         Some(q)
     }
-    fn read(mut self, db: &mut Connection, page: i64, size: i64) -> rusqlite::Result<Value> {
+    fn read(self, db: &mut Connection, page: i64, size: i64) -> rusqlite::Result<Value> {
+        self.read_window(db, page, size, 1)
+    }
+    fn read_window(
+        self,
+        db: &mut Connection,
+        page: i64,
+        size: i64,
+        width: i64,
+    ) -> rusqlite::Result<Value> {
         let tx = db.transaction()?;
+        let page = self.select(&tx, page, size, width, None)?;
+        tx.commit()?;
+        page.finish()
+    }
+    fn select(
+        mut self,
+        tx: &Connection,
+        page: i64,
+        size: i64,
+        width: i64,
+        known_count: Option<i64>,
+    ) -> rusqlite::Result<Selection> {
         let mut source = "FROM Crontabs".to_owned();
         if !self.conditions.is_empty() {
             source.push_str(&format!(" WHERE {}", self.conditions.join(" AND ")))
@@ -256,7 +372,9 @@ impl Query {
         let mut sql = format!("SELECT {projection} {source} ORDER BY {order}");
         let mut total = None;
         if page > 0 && size > 0 {
-            let count: i64 = if self.conditions.is_empty() {
+            let count: i64 = if let Some(n) = known_count {
+                n
+            } else if self.conditions.is_empty() {
                 tx.prepare_cached("SELECT count(*) FROM Crontabs")?
                     .query_row([], |r| r.get(0))?
             } else {
@@ -269,14 +387,30 @@ impl Query {
             total = Some(count);
             let offset = (page - 1).saturating_mul(size);
             if offset >= count {
-                tx.commit()?;
-                return Ok(json!({"code":200,"data":{"data":[],"total":count}}));
+                return Ok(Selection::empty(count));
             }
-            let limit = format!("LIMIT {} OFFSET {}", self.bind(size), self.bind(offset));
+            let limit = format!(
+                "LIMIT {} OFFSET {}",
+                self.bind(size.saturating_mul(width)),
+                self.bind(offset)
+            );
             // Keep commands and hooks out of the offset sorter. For small results
             // the extra page lookup costs more than sorting the projected rows.
             // Custom sorts keep their original plan, including ties on indexed fields.
-            if self.order.len() == 1 && count > size.saturating_mul(4) {
+            // Both existence probes and the page are read under the same
+            // transaction. Never sort on a stored status when a trigger can
+            // override it. Probe each partial trigger index independently.
+            if common
+                && count >= 1024
+                && !tx
+                    .prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM CronTriggers WHERE state='running') OR
+                 EXISTS(SELECT 1 FROM CronTriggers WHERE state='queued')",
+                    )?
+                    .query_row([], |r| r.get::<_, bool>(0))?
+            {
+                sql = format!("SELECT {TASK_COLUMNS} {STORED_ORDER} {limit}");
+            } else if self.order.len() == 1 && count > size.saturating_mul(4) {
                 sql = format!(
                     "SELECT {projection} FROM Crontabs WHERE id IN \
                      (SELECT id {source} ORDER BY {order},id ASC {limit}) \
@@ -293,7 +427,7 @@ impl Query {
         };
         // Only cache fixed shapes. Filter values, view definitions and response
         // data must not accumulate across requests on pooled readers.
-        let mut rows = if common && total.is_some() && size <= 100 {
+        let rows = if (common || known_count.is_some()) && total.is_some() && size <= 100 {
             // Count and data must come from one snapshot. Release its shared
             // lock before JSON, date and calendar work on the usual small pages.
             let names: Vec<_> = TASK_COLUMNS.split(',').collect();
@@ -314,19 +448,42 @@ impl Query {
                 }
                 cells
             };
-            tx.commit()?;
-            cells
-                .chunks_exact(names.len())
-                .map(|row| crate::project(&names, |i| Ok((&row[i]).into())))
-                .collect::<rusqlite::Result<Vec<_>>>()?
+            SelectedRows::Raw(cells)
+        } else if common {
+            SelectedRows::Projected(collect(&mut *tx.prepare_cached(&sql)?)?)
         } else {
-            let rows = if common {
-                collect(&mut *tx.prepare_cached(&sql)?)?
-            } else {
-                collect(&mut tx.prepare(&sql)?)?
-            };
-            tx.commit()?;
-            rows
+            SelectedRows::Projected(collect(&mut tx.prepare(&sql)?)?)
+        };
+        Ok(Selection { rows, total })
+    }
+}
+
+enum SelectedRows {
+    Raw(Vec<Sql>),
+    Projected(Vec<Value>),
+}
+struct Selection {
+    rows: SelectedRows,
+    total: Option<i64>,
+}
+impl Selection {
+    fn empty(count: i64) -> Self {
+        Self {
+            rows: SelectedRows::Projected(Vec::new()),
+            total: Some(count),
+        }
+    }
+    fn finish(self) -> rusqlite::Result<Value> {
+        let total = self.total;
+        let mut rows = match self.rows {
+            SelectedRows::Projected(rows) => rows,
+            SelectedRows::Raw(cells) => {
+                let names: Vec<_> = TASK_COLUMNS.split(',').collect();
+                cells
+                    .chunks_exact(names.len())
+                    .map(|row| crate::project(&names, |i| Ok((&row[i]).into())))
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            }
         };
         let mut cache = BTreeMap::new();
         let at = now();
@@ -339,7 +496,12 @@ impl Query {
         Ok(body)
     }
 }
-pub(super) async fn list(State(db): State<Database>, uri: Uri) -> Response {
+pub(super) async fn list(
+    State(db): State<Database>,
+    uri: Uri,
+    window: Option<Extension<Window>>,
+    search: Option<Extension<Searches>>,
+) -> Response {
     let args = params(&uri);
     let Some(q) = Query::build(&args) else {
         return Reply::error(400, "Invalid task filter or sort").response();
@@ -350,6 +512,25 @@ pub(super) async fn list(State(db): State<Database>, uri: Uri) -> Response {
             .unwrap_or_default()
     };
     let (page, size) = (integer("page"), integer("size"));
+    if let Some(Extension(group)) = search {
+        let terms = group.seal();
+        return match db
+            .read(move |db| Query::search_pages(db, terms, size))
+            .await
+        {
+            Ok(crate::PanelJson(values)) => Searches::response(values),
+            Err(status) => status.into_response(),
+        };
+    }
+    if let Some(Extension(w)) = window {
+        return match db
+            .read(move |db| q.read_window(db, w.first, size, w.width))
+            .await
+        {
+            Ok(crate::PanelJson(doc)) => w.response(doc),
+            Err(status) => status.into_response(),
+        };
+    }
     db.read(move |db| q.read(db, page, size))
         .await
         .into_response()
@@ -358,6 +539,104 @@ pub(super) async fn list(State(db): State<Database>, uri: Uri) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_search_and_large_pages_match_independent_reads() -> rusqlite::Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch(include_str!("panel_schema.sql"))?;
+        for limit in [135, 1050] {
+            db.execute_batch(&format!("DELETE FROM Crontabs;
+              WITH RECURSIVE ids(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM ids WHERE id<{limit})
+              INSERT INTO Crontabs(id,name,command,status,saved,isPinned,isDisabled,createdAt,updatedAt)
+              SELECT id,'job'||id,'echo '||id,1,0,id%11=0,id%9=0,'2026-01-01','2026-01-01' FROM ids;
+              UPDATE Crontabs SET name='中文 空格' WHERE id=2;
+              UPDATE Crontabs SET name='%E4%B8%AD%E6%96%87' WHERE id=3;"))?;
+            for terms in [
+                [
+                    "name:job135",
+                    "name:job1",
+                    "%",
+                    "空格",
+                    "中文",
+                    "missing",
+                    "command:echo 9",
+                    "job_",
+                ],
+                [
+                    "job133",
+                    "job133",
+                    "name:job12",
+                    "schedule:1",
+                    "label:X",
+                    "a'b",
+                    "name:job99",
+                    "命令",
+                ],
+            ] {
+                let batch = Query::search_pages(&mut db, terms.map(str::to_owned).to_vec(), 10)?;
+                for (i, term) in terms.iter().enumerate() {
+                    let q = Query::build(&BTreeMap::from([(
+                        "searchValue".to_owned(),
+                        term.to_string(),
+                    )]))
+                    .unwrap();
+                    assert_eq!(batch[i], q.read(&mut db, 1, 10)?, "term {term}");
+                }
+            }
+            for size in [51, 100, 200, 500] {
+                for first in [1, 3, 119] {
+                    let q = || Query::build(&BTreeMap::new()).unwrap();
+                    let pair = q().read_window(&mut db, first, size, 2)?;
+                    let mut expected = vec![];
+                    for page in [first, first + 1] {
+                        let doc = q().read(&mut db, page, size)?;
+                        expected.extend_from_slice(doc["data"]["data"].as_array().unwrap());
+                        assert_eq!(doc["data"]["total"], pair["data"]["total"]);
+                    }
+                    assert_eq!(pair["data"]["data"], Value::Array(expected));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn large_default_pages_preserve_live_order() -> rusqlite::Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch(include_str!("panel_schema.sql"))?;
+        db.execute_batch(
+            "WITH RECURSIVE ids(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM ids WHERE id<2049)
+             INSERT INTO Crontabs(id,name,command,status,saved,isPinned,isDisabled,createdAt,updatedAt)
+             SELECT id,'row'||id,'true',1,0,id%11=0,id%9=0,'2026-01-01','2026-01-01' FROM ids;",
+        )?;
+        let plan = db
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN SELECT {TASK_COLUMNS} {STORED_ORDER} LIMIT 1000 OFFSET 1000"
+            ))?
+            .query_map([], |r| r.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert!(plan.iter().any(|s| s.contains("cron_list_stored_status")));
+        assert!(!plan.iter().any(|s| s.contains("TEMP B-TREE")));
+        for change in [
+            "",
+            "INSERT INTO CronTriggers(id,cron_id,state,source,observed_at) VALUES ('q',1,'queued','manual',0)",
+            "INSERT INTO CronTriggers(id,cron_id,state,source,observed_at) VALUES ('r',2,'running','manual',0)",
+            "DELETE FROM CronTriggers WHERE id='q'",
+            "DELETE FROM CronTriggers",
+            "DROP INDEX cron_list_stored_status",
+        ] {
+            db.execute_batch(change)?;
+            let query = || Query::build(&BTreeMap::new()).unwrap();
+            let all = query().read(&mut db, 0, 0)?;
+            let rows = all["data"]["data"].as_array().unwrap();
+            for (i, expected) in rows.chunks(1000).enumerate() {
+                let part = query().read_window(&mut db, 2 * i as i64 + 1, 500, 2)?;
+                assert_eq!(part["data"]["total"], rows.len());
+                assert_eq!(part["data"]["data"].as_array().unwrap(), expected);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn paged_tasks_match_full_projection_across_trigger_changes() -> rusqlite::Result<()> {

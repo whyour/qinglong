@@ -39,6 +39,15 @@ pub(crate) fn matches(path: &str) -> bool {
             Some("system" | "dashboard" | "dependencies" | "subscriptions" | "update")
         )
 }
+pub(in crate::panel) fn app_scope(path: &str) -> Option<&'static str> {
+    match path.strip_prefix("/open/")?.split('/').next()? {
+        "dependencies" => Some("dependencies"),
+        "subscriptions" => Some("subscriptions"),
+        "dashboard" => Some("dashboard"),
+        _ => None,
+    }
+}
+
 pub(crate) fn routes(store: Database) -> Router<Database> {
     let mut r = Router::new()
         .route("/api/system", get(handle))
@@ -47,24 +56,7 @@ pub(crate) fn routes(store: Database) -> Router<Database> {
         .route("/api/system/client-ip/config", get(handle).put(handle))
         .route("/api/system/client-ip/diagnose", get(handle))
         .route("/api/system/update-status", get(handle))
-        .route("/api/system/log", get(handle).delete(handle))
-        .route("/api/dashboard/record", post(handle))
-        .route(
-            "/api/dependencies",
-            get(handle).post(handle).put(handle).delete(handle),
-        )
-        .route("/api/dependencies/{id}", get(handle))
-        .route("/api/dependencies/refresh", post(handle))
-        .route("/api/dependencies/refresh/active", get(handle))
-        .route("/api/dependencies/refresh/{id}", get(handle))
-        .route("/api/dependencies/force", delete(handle))
-        .route(
-            "/api/subscriptions",
-            get(handle).post(handle).put(handle).delete(handle),
-        )
-        .route("/api/subscriptions/{id}", get(handle))
-        .route("/api/subscriptions/{id}/log", get(handle))
-        .route("/api/subscriptions/{id}/logs", get(handle));
+        .route("/api/system/log", get(handle).delete(handle));
     for path in [
         "system/config/log-remove-frequency",
         "system/config/cron-concurrency",
@@ -88,13 +80,6 @@ pub(crate) fn routes(store: Database) -> Router<Database> {
         "update/reload",
         "update/system",
         "update/data",
-        "dependencies/reinstall",
-        "dependencies/cancel",
-        "subscriptions/run",
-        "subscriptions/stop",
-        "subscriptions/disable",
-        "subscriptions/enable",
-        "subscriptions/status",
     ] {
         let route = match path {
             "system/command-run" | "system/auth/reset" => {
@@ -110,19 +95,58 @@ pub(crate) fn routes(store: Database) -> Router<Database> {
         };
         r = r.route(&format!("/api/{path}"), route);
     }
-    for key in [
-        "overview",
-        "schedule-anomalies",
-        "successes",
-        "failures",
-        "trend",
-        "top-time",
-        "top-count",
-        "runtime",
-        "labels",
-        "system",
-    ] {
-        r = r.route(&format!("/api/dashboard/{key}"), get(handle));
+    // Keep the same methods on both surfaces. System maintenance stays on
+    // the panel router and is never exposed by the application scopes below.
+    for prefix in ["/api", "/open"] {
+        r = r
+            .route(&format!("{prefix}/dashboard/record"), post(handle))
+            .route(
+                &format!("{prefix}/dependencies"),
+                get(handle).post(handle).put(handle).delete(handle),
+            )
+            .route(&format!("{prefix}/dependencies/{{id}}"), get(handle))
+            .route(&format!("{prefix}/dependencies/refresh"), post(handle))
+            .route(
+                &format!("{prefix}/dependencies/refresh/active"),
+                get(handle),
+            )
+            .route(
+                &format!("{prefix}/dependencies/refresh/{{id}}"),
+                get(handle),
+            )
+            .route(&format!("{prefix}/dependencies/force"), delete(handle))
+            .route(
+                &format!("{prefix}/subscriptions"),
+                get(handle).post(handle).put(handle).delete(handle),
+            )
+            .route(&format!("{prefix}/subscriptions/{{id}}"), get(handle))
+            .route(&format!("{prefix}/subscriptions/{{id}}/log"), get(handle))
+            .route(&format!("{prefix}/subscriptions/{{id}}/logs"), get(handle));
+        for path in [
+            "dependencies/reinstall",
+            "dependencies/cancel",
+            "subscriptions/run",
+            "subscriptions/stop",
+            "subscriptions/disable",
+            "subscriptions/enable",
+            "subscriptions/status",
+        ] {
+            r = r.route(&format!("{prefix}/{path}"), put(handle));
+        }
+        for key in [
+            "overview",
+            "schedule-anomalies",
+            "successes",
+            "failures",
+            "trend",
+            "top-time",
+            "top-count",
+            "runtime",
+            "labels",
+            "system",
+        ] {
+            r = r.route(&format!("{prefix}/dashboard/{key}"), get(handle));
+        }
     }
     r
 }
@@ -153,7 +177,16 @@ async fn handle(State(db): State<Database>, request: Request) -> Response {
     }
     let (parts, body) = request.into_parts();
     let method = parts.method.to_string();
-    let stats = method == "POST" && parts.uri.path() == "/api/dashboard/record";
+    let stats = method == "POST"
+        && matches!(
+            parts.uri.path(),
+            "/api/dashboard/record" | "/open/dashboard/record"
+        );
+    let app = parts
+        .extensions
+        .get::<crate::panel::data::Writer>()
+        .cloned();
+    let scope = app_scope(parts.uri.path());
     let finished = parts
         .headers
         .get("x-ql-finished-at")
@@ -240,12 +273,18 @@ async fn handle(State(db): State<Database>, request: Request) -> Response {
         } else {
             None
         };
-        let mut db = open_writer(&db.path)?;
+        let path = db.path.clone();
+        let mut db = open_writer(&path)?;
         let tx = begin(&mut db)?;
-        let Some(session) = &c.session else {
-            return Ok(json!({"code":401}));
+        // BEGIN IMMEDIATE also holds the attached Keyv database. A credential
+        // revoked while waiting for the writer must not authorize this mutation.
+        let authorized = match (&c.session, &app) {
+            (Some(session), None) => active_account(&tx, session)?.is_some(),
+            (None, Some(identity @ crate::panel::data::Writer::App { scope: granted, .. }))
+                if scope == Some(*granted) => identity.active(&path)?,
+            _ => false,
         };
-        if active_account(&tx, session)?.is_none() {
+        if !authorized {
             return Ok(json!({"code":401}));
         }
         let Some(cleanup) = subscriptions::Cleanup::plan(&tx, &c)? else {

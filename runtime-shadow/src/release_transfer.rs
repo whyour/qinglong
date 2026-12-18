@@ -119,12 +119,60 @@ fn snapshot(
     Ok(data_encoding::HEXLOWER.encode(hash.finish().as_ref()))
 }
 
+pub(super) struct Expected {
+    commit: String,
+    native: Option<Value>,
+}
+
+impl Expected {
+    pub(super) fn verify(&self, build: &Value) -> Result<()> {
+        if self.commit != build["sourceCommit"] {
+            return Err("update index and bundle commit differ".into());
+        }
+        if let Some(stamp) = &self.native
+            && (stamp["backendSha256"] != build["files"][NATIVE]
+                || stamp["node"] != build["rustUpgrade"]["node"]
+                || stamp["nodeSha256"] != build["rustUpgrade"]["nodeSha256"]
+                || stamp["napi"] != build["rustUpgrade"]["napi"]
+                || build["rustUpgrade"]["format"] != 1)
+        {
+            return Err("update index and native build differ".into());
+        }
+        Ok(())
+    }
+}
+
+fn expected(index: &Value, target: &str) -> Result<Expected> {
+    let entry = &index["packages"][target];
+    // Older channels omit the optional attestation. Their downloaded archives
+    // still undergo all native payload, ABI and executable checks.
+    let native = entry.get("rustUpgrade").cloned();
+    if let Some(stamp) = &native
+        && (stamp["target"] != target
+            || stamp["sourceCommit"] != index["sourceCommit"]
+            || stamp["format"] != 1
+            || !hex(&stamp["backendSha256"], 64)
+            || !hex(&stamp["nodeSha256"], 64)
+            || !stamp["node"].is_string()
+            || !stamp["napi"].is_u64())
+    {
+        return Err("invalid native package index".into());
+    }
+    Ok(Expected {
+        commit: index["sourceCommit"]
+            .as_str()
+            .ok_or("missing source commit")?
+            .to_owned(),
+        native,
+    })
+}
+
 pub(super) fn download(
     dir: &Path,
     branch: &str,
     target: &str,
     job: &mut Job,
-) -> Result<Option<String>> {
+) -> Result<Option<Expected>> {
     let file = dir.join("bundle.tar.gz");
     if let Some(local) = env::var_os("QL_UPGRADE_FILE").filter(|p| !p.is_empty()) {
         let path = Path::new(&local);
@@ -158,6 +206,7 @@ pub(super) fn download(
     {
         return Err(format!("No verified update bundle for {target}").into());
     }
+    let expected = expected(&index, target)?;
     job.progress(0, size)?;
     let checksum = fetch(
         entry["url"].as_str().ok_or("missing package URL")?,
@@ -168,12 +217,32 @@ pub(super) fn download(
     if checksum != entry["sha256"] {
         return Err("bundle checksum mismatch".into());
     }
-    Ok(Some(index["sourceCommit"].as_str().unwrap().to_owned()))
+    Ok(Some(expected))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bind_index_to_target_and_installed_build() {
+        let platform = "linux-x64-glibc";
+        let commit = "a".repeat(40);
+        let stamp = json!({"format":1,"target":platform,"sourceCommit":commit,
+          "node":"v24.22.3","napi":10,"nodeSha256":"b".repeat(64),"backendSha256":"c".repeat(64)});
+        let mut index =
+            json!({"sourceCommit":commit,"packages":{(platform):{"rustUpgrade":stamp}}});
+        let mut build =
+            json!({"sourceCommit":commit,"rustUpgrade":stamp,"files":{(NATIVE):"c".repeat(64)}});
+        let want = expected(&index, platform).unwrap();
+        want.verify(&build).unwrap();
+        build["files"][NATIVE] = json!("d".repeat(64));
+        assert!(want.verify(&build).is_err());
+        index["packages"][platform]["rustUpgrade"]["target"] = json!("linux-x64-musl");
+        assert!(expected(&index, platform).is_err());
+        index["packages"][platform] = json!({});
+        expected(&index, platform).unwrap().verify(&build).unwrap();
+    }
+
     #[test]
     fn only_secure_downloads_or_loopback() {
         for url in [
