@@ -775,7 +775,13 @@ export async function suite(env) {
       'about / version, release date and all four external target URLs',
       async () => {
         await tab('关于');
-        await txt(pane(), 'v2.25.0-rc.8');
+        const { version } = JSON.parse(
+          await fs.readFile(
+            new URL('../../../package.json', import.meta.url),
+            'utf8',
+          ),
+        );
+        await txt(pane(), `v${version}`);
         const logo = await pane()
           .getByRole('img', { name: '青龙' })
           .evaluate(async (img) => {

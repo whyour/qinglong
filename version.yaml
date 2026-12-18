@@ -1,8 +1,8 @@
-version: 2.25.0-rc.8
-changeLogLink: https://github.com/whyour/qinglong/blob/develop/docs/releases/2.25.0-rc.8.md
-publishTime: '2026-12-07 02:00:00'
+version: 2.25.0
+changeLogLink: https://github.com/whyour/qinglong/blob/master/docs/releases/2.25.0.md
+publishTime: '2026-12-19 03:41:27'
 changeLog: |
-  1. 修复自定义 QL_DATA_DIR 位于安装目录外时 TypeScript 任务报 TS5109 的问题。
-  2. Shell 与 CLI 优先尊重脚本自己的 tsconfig 和显式 TS_NODE 配置，无配置时回退到青龙配置。
-  3. 补充真实解释器回归及 npm 安装、升级后的外置数据目录执行验证。
-  4. 统一 npm、镜像和升级包版本元数据，保留此前候选版本修复。
+  1. 面板升级至 Ant Design 6，优化深色主题、移动端设置和关于页布局。
+  2. 脚本与配置编辑器支持切换自动换行，改善切换布局时的编辑体验。
+  3. 修复部分定时任务打开日志时页面空白、带引号路径及外置数据目录下的 TypeScript 执行问题。
+  4. 定时任务共享全局并发额度，增加执行回执。通知新增 Opush，支持 Server 酱 Max SendKey 路由。
