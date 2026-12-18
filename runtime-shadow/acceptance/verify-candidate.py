@@ -103,6 +103,27 @@ sources = [Path("/etc/apk/repositories"), Path("/etc/apt/sources.list"),
            Path("/etc/apt/sources.list.d/debian.sources")]
 assert any(p.is_file() and "127.0.0.1:18765" in p.read_text() for p in sources)
 """)
+        # These are script-only calls. Neither a panel token nor an open-app token
+        # is available to this process, and the container has no network.
+        docker("exec", "-i", cid, "node", "-", input=r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const client = require("/ql/shell/preload/client.js");
+(async () => {
+  for (const ext of ["js","py"]) {
+    assert.ok(fs.statSync("/ql/data/config/task_before." + ext).isFile());
+    assert.ok(fs.statSync("/ql/shell/preload/__ql_notify__." + ext).size);
+  }
+  const envs = [{name:"CI_SCRIPT_TEST",value:"ok"}];
+  assert.equal((await client.createEnv({envs})).code, 200);
+  const result = await client.getEnvs({searchValue:"CI_SCRIPT_TEST"});
+  assert.equal(result.data[0].value, "ok");
+  assert.equal((await client.deleteEnvs({ids:[result.data[0].id]})).code, 200);
+  assert.equal((await client.getCrons()).code, 200);
+  assert.equal((await client.recordNotifyLog({title:"check",success:true})).code,200);
+  client.close();
+})().catch(error=>{console.error(error);process.exitCode=1;});
+""")
     # The Docker daemon needs PID to select processes belonging to the container.
     lines = docker("top", cid, "-eo", "pid,comm").splitlines()
     assert len(lines) >= 2 and lines[0].split()[0] == "PID"

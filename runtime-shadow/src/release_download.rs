@@ -59,6 +59,19 @@ fn package_key() -> Result<String> {
     Ok(format!("linux-{arch}-{libc}"))
 }
 
+pub(crate) fn official_available() -> Option<bool> {
+    if ["QL_UPGRADE_INDEX_URL", "QL_UPGRADE_FILE"].iter()
+        .any(|name| env::var_os(name).is_some_and(|v| !v.is_empty()))
+    {
+        return None;
+    }
+    let branch = match env::var("QL_BRANCH").as_deref() {
+        Ok("develop" | "debian-dev") => "develop",
+        _ => "master",
+    };
+    transfer::official_available(branch, &package_key().ok()?).ok()
+}
+
 fn probe_command(action: &str) -> Process {
     let mut cmd = Process::new("node");
     if env!("QL_RUST_TARGET").starts_with("arm-") {

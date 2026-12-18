@@ -167,6 +167,49 @@ fn expected(index: &Value, target: &str) -> Result<Expected> {
     })
 }
 
+fn channel(branch: &str) -> String {
+    format!("https://github.com/whyour/qinglong/releases/download/upgrade-{branch}/latest.json")
+}
+
+fn candidate(index: &Value, target: &str, official: bool) -> Result<Expected> {
+    let entry = &index["packages"][target];
+    if index["format"] != 2
+        || !hex(&index["sourceCommit"], 40)
+        || !(1..=MAX).contains(&entry["size"].as_u64().unwrap_or(0))
+        || !hex(&entry["sha256"], 64)
+    {
+        return Err(format!("No verified update bundle for {target}").into());
+    }
+    let binding = expected(index, target)?;
+    if official && binding.native.is_none() {
+        return Err(format!("Official channel has no native Rust package for {target} (missing rustUpgrade)").into());
+    }
+    Ok(binding)
+}
+
+pub(super) fn official_available(branch: &str, target: &str) -> Result<bool> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("index.json");
+    fetch(&channel(branch), &path, INDEX, None)?;
+    let index = read_json(&path, INDEX)?;
+    Ok(candidate(&index, target, true).is_ok())
+}
+
+#[test]
+fn official_index_rejects_node_only_before_transfer() {
+    let target = "linux-x64-musl";
+    let mut index = json!({"format":2, "sourceCommit":"a".repeat(40),
+        "packages":{(target):{"size":99,"sha256":"b".repeat(64)}}});
+    assert!(candidate(&index, target, true).is_err());
+    assert!(candidate(&index, target, false).is_ok());
+    index["packages"][target]["rustUpgrade"] = json!({"format":1,"sourceCommit":"a".repeat(40),
+        "target":target, "backendSha256":"c".repeat(64), "nodeSha256":"d".repeat(64),
+        "node":"v24.24.0","napi":10});
+    assert!(candidate(&index, target, true).is_ok());
+    index["packages"][target]["rustUpgrade"]["target"] = json!("linux-arm64-musl");
+    assert!(candidate(&index, target, true).is_err());
+}
+
 pub(super) fn download(
     dir: &Path,
     branch: &str,
@@ -189,24 +232,13 @@ pub(super) fn download(
     let url = env::var("QL_UPGRADE_INDEX_URL")
         .ok()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            format!(
-                "https://github.com/whyour/qinglong/releases/download/upgrade-{branch}/latest.json"
-            )
-        });
+        .unwrap_or_else(|| channel(branch));
     let path = dir.join("index.json");
     fetch(&url, &path, INDEX, None)?;
     let index: Value = read_json(&path, INDEX)?;
     let entry = &index["packages"][target];
     let size = entry["size"].as_u64().unwrap_or(0);
-    if index["format"] != 2
-        || !hex(&index["sourceCommit"], 40)
-        || !(1..=MAX).contains(&size)
-        || !hex(&entry["sha256"], 64)
-    {
-        return Err(format!("No verified update bundle for {target}").into());
-    }
-    let expected = expected(&index, target)?;
+    let expected = candidate(&index, target, url == channel(branch))?;
     job.progress(0, size)?;
     let checksum = fetch(
         entry["url"].as_str().ok_or("missing package URL")?,

@@ -62,6 +62,7 @@ pub(super) fn write_scope(req: &Request) -> Option<&'static str> {
 #[derive(Clone)]
 pub(super) enum Writer {
     Panel(super::account::Verified),
+    Script(super::script_api::Access),
     App { token: String, scope: &'static str },
 }
 
@@ -72,6 +73,7 @@ impl Writer {
         use rusqlite::OptionalExtension;
         let path = db.with_file_name("keyv.sqlite");
         let key = match self {
+            Self::Script(access) => return Ok(access.live()),
             Self::Panel(_) => "keyv:authInfo",
             Self::App { .. } => "keyv:apps",
         };
@@ -100,6 +102,7 @@ impl Writer {
         }
         let value = &envelope["value"];
         Ok(match self {
+            Self::Script(_) => unreachable!("local task authority was checked above"),
             Self::Panel(session) => {
                 now.floor() < session.expires
                     && super::live(value, &session.token, session.device, now)

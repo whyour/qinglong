@@ -88,7 +88,7 @@ fn venv() -> Option<PathBuf> {
 }
 
 fn linux(program: &str) -> Command {
-    if env::var("QL_CONTAINER").as_deref() == Ok("true") {
+    if unsafe { libc::geteuid() } != 0 && env::var("QL_CONTAINER").as_deref() == Ok("true") {
         let mut c = Command::new("sudo");
         c.arg(program);
         c
@@ -223,7 +223,9 @@ pub(super) fn change(
         }
         2 => {
             let mut c = linux("apt-get");
-            c.args([if remove { "remove" } else { "install" }, "-y", name]);
+            c.env("DEBIAN_FRONTEND", "noninteractive")
+                .args(["-o", "Acquire::Retries=2", "-o", "DPkg::Lock::Timeout=10"])
+                .args([if remove { "remove" } else { "install" }, "-y", name]);
             c
         }
         _ => return None,

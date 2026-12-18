@@ -268,7 +268,10 @@ async fn linux(mirror: &str) -> Result<Command> {
     };
     cmd.arg("update");
     if !alpine {
-        cmd.arg("--error-on=any");
+        // Use the signed, compressed package lists without fetching translations.
+        // In particular do not turn a partial refresh into a successful mirror switch.
+        cmd.args(["--error-on=any", "-o", "Acquire::Languages=none",
+            "-o", "Acquire::Retries=2", "-o", "Acquire::CompressionTypes::Order::=xz"]);
     }
     Ok(cmd)
 }

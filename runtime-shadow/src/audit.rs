@@ -104,16 +104,40 @@ pub(super) fn delivery(
     channel: &str,
     success: bool,
 ) -> Result<()> {
+    persist_delivery(db, title, content, channel, success, None)
+}
+
+pub(super) fn script_delivery(db: &mut Connection, entry: &Value) -> Result<()> {
+    let text = |key: &str| entry[key].as_str().unwrap_or("");
+    persist_delivery(db, text("title"), text("content"), text("notifyType"),
+        entry["success"] == true, Some(entry))
+}
+
+fn persist_delivery(
+    db: &mut Connection,
+    title: &str,
+    content: &str,
+    channel: &str,
+    success: bool,
+    script: Option<&Value>,
+) -> Result<()> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
     let tx = db.transaction()?;
-    insert(
-        &tx,
-        "notifyLog",
-        json!({"timestamp":now,"title":bounded(title,512),"content":bounded(content,8192),"status":u8::from(!success),"notifyType":bounded(channel,64),"source":"system","scriptName":""}),
-    )?;
+    let mut info = json!({"timestamp":now,"title":bounded(title,512),"content":bounded(content,8192),
+        "status":u8::from(!success),"notifyType":bounded(channel,64),"source":"system","scriptName":""});
+    if let Some(entry) = script {
+        info["source"] = json!("script");
+        info["scriptName"] = json!(bounded(entry["scriptName"].as_str().unwrap_or(""), 512));
+        if let Some(id) = entry["taskId"].as_str()
+            && (1..=32).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_digit())
+        {
+            info["taskId"] = json!(id);
+        }
+    }
+    insert(&tx, "notifyLog", info)?;
     tx.execute(
         "DELETE FROM Auths WHERE type='notifyLog' AND id IN
         (SELECT id FROM Auths WHERE type='notifyLog' ORDER BY id DESC LIMIT -1 OFFSET 200)",

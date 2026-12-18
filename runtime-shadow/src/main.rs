@@ -459,9 +459,17 @@ async fn run_panel() -> Result<(), Box<dyn Error>> {
     };
     if let Some(port) = http_port {
         let native = env::var("QL_RUST_SCHEDULER").as_deref() == Ok("native");
-        let mut app = http::router(database)?;
+        let mut app = http::router(database.clone())?;
         let (control, inbox) = panel::native::channel();
         if native {
+            if bootstrap::enabled() {
+                let script_api = panel::script_api::start(database, control.clone())?;
+                maintenance.spawn(async move {
+                    if let Err(error) = script_api.await {
+                        eprintln!("script API stopped: {error}");
+                    }
+                });
+            }
             app = app.layer(axum::Extension(control.clone()));
         }
         let bind: std::net::IpAddr = if bootstrap::enabled() {

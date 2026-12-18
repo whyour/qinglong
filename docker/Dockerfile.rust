@@ -14,11 +14,12 @@ RUN set -eu; \
       cd /; rm -rf /tmp/cron-cli /var/lib/apt/lists/*; \
     fi; command -v crontab
 RUN --network=none set -eu; \
-    for data in ip2region/data/ip2region.db ip2region/data/ipv6wry.db nodemailer/dist/well-known/services.json; do \
+    for data in ip2region/data/ip2region.db ip2region/data/ipv6wry.db; do \
       mkdir -p "/tmp/panel-assets/$(dirname "$data")"; \
       cp -L "/ql/node_modules/$data" "/tmp/panel-assets/$data"; \
       test -s "/tmp/panel-assets/$data"; \
     done; \
+    cp -RL /ql/node_modules/undici /ql/node_modules/nodemailer /tmp/panel-assets/; \
     cp /ql/.env.example /tmp/candidate-env; mv /ql/static/dist /tmp/panel-ui; \
     find /ql -mindepth 1 -maxdepth 1 ! -name python-base ! -name data -exec rm -rf {} +; \
     mv /tmp/candidate-env /ql/.env; mkdir -p /ql/static; mv /tmp/panel-ui /ql/static/dist; \
@@ -54,6 +55,8 @@ ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PNPM_HOME
 RUN --network=none set -eu; chmod +x shell/*.sh; \
     test -x /usr/local/bin/task; test -x /usr/local/bin/ql; \
     test ! -e /ql/static/build; ! command -v pm2; \
+    node -e "require('./sample/notify.js'); require('nodemailer')"; \
+    python3 -c 'import requests'; \
     test -x "$QL_RUST_BIN"; test -s /ql/static/dist/index.html
 VOLUME ["/ql/data"]
 EXPOSE 5700

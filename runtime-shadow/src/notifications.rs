@@ -92,7 +92,8 @@ pub(super) fn background(
 }
 
 enum Job {
-    Send { title: String, content: String },
+    Send { title: String, content: String, override_config: Option<Value> },
+    ScriptLog(Value),
     Save { config: Value, session: Verified },
 }
 
@@ -105,7 +106,36 @@ pub(crate) async fn send(
         Ok(fields) => fields,
         Err(response) => return response,
     };
-    dispatch(db, en, Job::Send { title, content }).await
+    dispatch(db, en, Job::Send { title, content, override_config: None }).await
+}
+
+// Only mounted on the task socket. A caller-supplied channel applies to one
+// delivery and must never replace the user's saved notification settings.
+pub(crate) async fn script_send(
+    State(db): State<Database>,
+    Extension(en): Extension<bool>,
+    axum::Json(mut request): axum::Json<Value>,
+) -> Response {
+    let override_config = match request.as_object_mut().and_then(|obj| obj.remove("notificationInfo")) {
+        Some(info) if info.is_object() => Some(info),
+        None | Some(Value::Null) => None,
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let [title, content] = match input::required_fields(&request, ["title", "content"], None) {
+        Ok(fields) => fields,
+        Err(response) => return response,
+    };
+    dispatch(db, en, Job::Send { title, content, override_config }).await
+}
+
+pub(crate) async fn script_log(
+    State(db): State<Database>,
+    axum::Json(entry): axum::Json<Value>,
+) -> Response {
+    if !entry["success"].is_boolean() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    dispatch(db, false, Job::ScriptLog(entry)).await
 }
 
 pub(crate) async fn configure(
@@ -147,8 +177,15 @@ async fn dispatch(db: Database, en: bool, job: Job) -> Response {
 fn execute(path: &std::path::Path, en: bool, job: Job) -> rusqlite::Result<Option<Value>> {
     let mut conn = open_writer(path)?;
     match job {
-        Job::Send { title, content } => {
-            let current = saved(&conn)?;
+        Job::ScriptLog(entry) => {
+            audit::script_delivery(&mut conn, &entry)?;
+            Ok(Some(json!({"code":200})))
+        }
+        Job::Send { title, content, override_config } => {
+            let current = match override_config {
+                Some(config) => Some(config),
+                None => saved(&conn)?,
+            };
             let config = current.as_ref().unwrap_or(&Value::Null);
             let ok = providers::deliver(config, &title, &content, en).unwrap_or(false);
             record(&mut conn, &title, &content, config, ok);

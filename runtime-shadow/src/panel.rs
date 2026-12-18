@@ -21,6 +21,8 @@ pub(crate) mod receipts;
 #[path = "scheduler.rs"]
 mod scheduler;
 pub(crate) use scheduler::native;
+#[path = "script_api.rs"]
+pub(crate) mod script_api;
 #[path = "scripts.rs"]
 pub(crate) mod scripts;
 #[path = "task_reads.rs"]

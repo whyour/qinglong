@@ -85,12 +85,22 @@ async fn check(admin: &Admin) -> Option<Value> {
     if !output.status.success() {
         return None;
     }
-    compare(
+    let mut latest = compare(
         &current,
         std::str::from_utf8(&output.stdout)
             .ok()?
             .strip_suffix("\n200")?,
-    )
+    )?;
+    // Only advertise a newer public version if its native target exists.
+    // A manual download always verifies the index again in the worker.
+    if latest["hasNewVersion"] == true
+        && let Some(available) = tokio::task::spawn_blocking(release::download::official_available)
+            .await.ok().flatten()
+    {
+        latest["nativeAvailable"] = json!(available);
+        latest["hasNewVersion"] = json!(available);
+    }
+    Some(latest)
 }
 
 pub(super) fn status(tmp: &Path) -> Result<Value> {
