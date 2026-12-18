@@ -8,7 +8,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 static SETTINGS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn tool(name: &str) -> Command {
-    if std::env::var("QL_CONTAINER").as_deref() == Ok("true") {
+    // Alpine runs the panel as root without sudo. Keep the delegated path for non-root panels.
+    if unsafe { libc::geteuid() } != 0 && std::env::var("QL_CONTAINER").as_deref() == Ok("true") {
         let mut sudo = Command::new("sudo");
         sudo.arg(name);
         sudo

@@ -68,6 +68,41 @@ try:
     docker("exec", cid, "sh", "-ec",
            "test -x /usr/local/bin/task && test -s /ql/static/dist/index.html && "
            "test ! -d /ql/static/build && ! command -v pm2")
+    # Exercise both privileged writes in the disposable, offline container.
+    if name in ("x64-musl", "x64-glibc"):
+        docker("exec", "-i", cid, "python3", "-", input=r"""
+import http.client
+import json
+from pathlib import Path
+import secrets
+
+headers = {"X-Platform": "desktop", "Content-Type": "application/json"}
+credentials = {"username": "isolated", "password": secrets.token_hex(20)}
+for method, route, body in [
+    ("PUT", "user/init", credentials),
+    ("POST", "user/login", credentials),
+    ("PUT", "system/config/timezone", {"timezone": "Etc/UTC"}),
+    ("PUT", "system/config/linux-mirror", {"linuxMirror": "http://127.0.0.1:18765"}),
+]:
+    conn = http.client.HTTPConnection("127.0.0.1", 5700, timeout=20)
+    conn.request(method, "/api/" + route, json.dumps(body), headers)
+    res = conn.getresponse()
+    payload = res.read()
+    conn.close()
+    assert res.status == 200, (route, res.status)
+    if route.endswith("linux-mirror"):
+        assert int(res.getheader("ql-task-pid")) > 1
+    else:
+        result = json.loads(payload)
+        assert result["code"] == 200, route
+        if route == "user/login":
+            headers["Authorization"] = "Bearer " + result["data"]["token"]
+assert Path("/etc/timezone").read_text().strip() == "Etc/UTC"
+assert Path("/etc/localtime").samefile("/usr/share/zoneinfo/Etc/UTC")
+sources = [Path("/etc/apk/repositories"), Path("/etc/apt/sources.list"),
+           Path("/etc/apt/sources.list.d/debian.sources")]
+assert any(p.is_file() and "127.0.0.1:18765" in p.read_text() for p in sources)
+""")
     # The Docker daemon needs PID to select processes belonging to the container.
     lines = docker("top", cid, "-eo", "pid,comm").splitlines()
     assert len(lines) >= 2 and lines[0].split()[0] == "PID"
