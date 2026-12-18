@@ -90,7 +90,9 @@ def check_runtime(index, count):
         if len(rows) >= count:
             break
     assert rows == [(0,)] * count, rows
-    assert marker.read_text().splitlines() == ["live"] * count
+    # Redirection includes the runner's start/finish log lines. Count only
+    # the command's complete marker line, independently of the exit receipts.
+    assert marker.read_text().splitlines().count("live") == count
     return build
 
 
