@@ -68,7 +68,10 @@ try:
     docker("exec", cid, "sh", "-ec",
            "test -x /usr/local/bin/task && test -s /ql/static/dist/index.html && "
            "test ! -d /ql/static/build && ! command -v pm2")
-    commands = {s.strip().lower() for s in docker("top", cid, "-eo", "comm").splitlines()}
+    # The Docker daemon needs PID to select processes belonging to the container.
+    lines = docker("top", cid, "-eo", "pid,comm").splitlines()
+    assert len(lines) >= 2 and lines[0].split()[0] == "PID"
+    commands = {line.split(None, 1)[1].strip().lower() for line in lines[1:]}
     assert not any(cmd.startswith(("node", "pm2")) for cmd in commands)
 finally:
     docker("rm", "-fv", cid)
