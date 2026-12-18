@@ -123,7 +123,10 @@ jobs:
         env:
           BUILDX_NO_DEFAULT_ATTESTATIONS: '1'
         run: |
-          export NATIVE_DIR="$RUNNER_TEMP/native"
+          export NATIVE_DIR=./.tmp/candidate-native
+          mkdir -p "$NATIVE_DIR"
+          install -m755 "$RUNNER_TEMP/native/qinglong-runtime-shadow" "$NATIVE_DIR/"
+          cmp "$NATIVE_DIR/qinglong-runtime-shadow" "$RUNNER_TEMP/native/qinglong-runtime-shadow"
           docker buildx bake -f docker/rust-candidate.hcl
           docker load -i candidate.tar
           python3 runtime-shadow/acceptance/verify-candidate.py candidate
