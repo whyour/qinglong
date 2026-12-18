@@ -1,0 +1,139 @@
+name: Rust candidate images
+
+on:
+  push:
+    branches: [codex/rust-panel-http]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-candidate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  regression:
+    uses: ./.github/workflows/validate.yml
+
+  rust:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    env:
+      RUSTUP_TOOLCHAIN: '1.90.0'
+      QL_RUST_SOURCE_COMMIT: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - run: cargo test --manifest-path runtime-shadow/Cargo.toml --locked --release
+
+  static:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      matrix: ${{ steps.targets.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+        with:
+          version: '8.3.1'
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: '.nvmrc'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Read the production upgrade matrix without invoking publication
+        id: targets
+        run: |
+          node <<'NODE' >> "$GITHUB_OUTPUT"
+          const fs = require('node:fs');
+          const config = require('js-yaml').load(fs.readFileSync('.github/workflows/build-docker-image.yml', 'utf8'));
+          const matrix = config.jobs['build-upgrade-bundles'].strategy.matrix;
+          const targets = matrix.include;
+          const platforms = require('./scripts/publish-upgrade-bundles.cjs').platforms;
+          require('node:assert/strict').deepEqual(targets.map(t => 'linux-' + t.name).sort(), [...platforms].sort());
+          targets.sort((a,b) => Number(b.platform==='linux/amd64')-Number(a.platform==='linux/amd64'));
+          console.log('matrix=' + JSON.stringify(matrix));
+          NODE
+      - run: pnpm build:front && pnpm build:back && pnpm build:info
+      - uses: actions/upload-artifact@v6
+        with:
+          name: rust-static-${{ github.sha }}
+          path: static/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  images:
+    needs: static
+    runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-22.04' }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.static.outputs.matrix) }}
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      TARGET_NAME: ${{ matrix.name }}
+      LIBC: ${{ matrix.libc }}
+      SOURCE_BRANCH: ${{ github.ref_name }}
+      SOURCE_COMMIT: ${{ github.sha }}
+      SOURCE_REPO: ${{ github.server_url }}/${{ github.repository }}.git
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: rust-static-${{ github.sha }}
+          path: static/
+      - uses: docker/setup-qemu-action@v4
+        if: matrix.platform != 'linux/arm64' && matrix.platform != 'linux/amd64'
+        with:
+          cache-image: false
+      - uses: docker/setup-buildx-action@v4
+      - name: Compile the pinned Rust binary
+        env:
+          RUST_TARGET: ${{ matrix.rust }}
+          RUSTUP_TOOLCHAIN: '1.90.0'
+          QL_RUST_SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          if [ "$RUST_TARGET" = s390x-unknown-linux-musl ]; then
+            rustup component add rust-src
+            export RUSTC_BOOTSTRAP=1
+          else
+            rustup target add "$RUST_TARGET"
+          fi
+          if [ "$RUST_TARGET" != x86_64-unknown-linux-gnu ]; then
+            python3 -m pip install --only-binary=:all: --no-deps --target "$RUNNER_TEMP/zig" ziglang==0.14.1
+            export PATH="$RUNNER_TEMP/zig/ziglang:$PATH"
+          fi
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/rust-target" QL_MATRIX_WORK="$RUNNER_TEMP/matrix" QL_MATRIX_PROFILE=release
+          python3 runtime-shadow/check-linux-targets.py --export "$RUNNER_TEMP/native" "$RUST_TARGET" || {
+            tail -100 "$QL_MATRIX_WORK/$RUST_TARGET/build.log" || true
+            exit 1
+          }
+          mkdir candidate
+          cp "$QL_MATRIX_WORK/$RUST_TARGET/result.json" candidate/build.json
+      - name: Build the standalone image and matching upgrade archive without publishing
+        env:
+          BUILDX_NO_DEFAULT_ATTESTATIONS: '1'
+        run: |
+          export NATIVE_DIR="$RUNNER_TEMP/native"
+          docker buildx bake -f docker/rust-candidate.hcl
+          docker load -i candidate.tar
+          python3 runtime-shadow/acceptance/verify-candidate.py candidate
+          gzip -1 <candidate.tar > candidate/image.tar.gz
+          cd candidate
+          sha256sum image.tar.gz image.json build.json upgrade/* > SHA256SUMS
+      - uses: actions/upload-artifact@v6
+        with:
+          name: rust-${{ matrix.name }}-${{ github.sha }}
+          path: candidate/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
