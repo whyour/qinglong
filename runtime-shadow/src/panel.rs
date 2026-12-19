@@ -379,7 +379,9 @@ async fn authenticate(
         return denied("invalid_token");
     }
     let device = platform(request.headers());
+    let auth_wait = crate::timing::start(crate::timing::Auth);
     let result = sessions.snapshot().await;
+    drop(auth_wait);
     let Ok(PanelJson(record)) = result else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };

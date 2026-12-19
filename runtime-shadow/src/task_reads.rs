@@ -370,9 +370,14 @@ where
     drop(pending);
     let mut entry = Registration(Some(key), owner);
     let end = crate::readers::read_deadline();
+    // Only the group owner is charged for the turn and the shared query.
+    let trace = crate::timing::current();
+    let queued = crate::timing::start(crate::timing::ListTurn);
     tokio::spawn(async move {
         let job = async {
             turn.await.ok()?;
+            drop(queued);
+            let read = crate::timing::scope(trace, read);
             crate::readers::LIST_DEADLINE.scope(end, read).await
         };
         let result = tokio::select! {
@@ -469,9 +474,11 @@ pub(super) async fn list(
     ) else {
         return busy();
     };
+    let wait = crate::timing::start(crate::timing::ListWait);
     if receiver.changed().await.is_err() {
         return busy();
     }
+    drop(wait);
     let Some((Page(status, headers, pages), authorization)) = receiver.borrow_and_update().clone()
     else {
         return busy();

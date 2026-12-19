@@ -139,6 +139,7 @@ pub(super) fn publish(tx: Transaction<'_>, verify: impl FnOnce() -> Result<()>) 
     let root = super::home().join("shell/preload");
     let contents = render(&tx)?;
     install(&root, contents, verify, || {
+        let _commit = crate::timing::start(crate::timing::Commit);
         tx.commit()?;
         Ok(())
     })

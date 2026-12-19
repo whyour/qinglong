@@ -7,6 +7,7 @@ mod panel;
 mod password;
 mod readers;
 mod response;
+mod timing;
 use axum::{
     Router,
     extract::{Query, State},
@@ -221,25 +222,22 @@ async fn standalone_read_pressure_stays_bounded() {
     }
 }
 
-// Other keyv readers can use a free database slot normally. If both list
-// permits are occupied they must join the same FIFO. Bypassing it races
-// the very same locked file and can exhaust the SQLite timeout first.
+// A cold or uncontended cache shares the original four DB slots. Check
+// pressure *after* admission so even a burst already queued when SQLite
+// first reports BUSY observes it. Never pin a DB slot while waiting for
+// the narrower FIFO. Both waits use the same queue and absolute deadline.
 async fn cache_slot(
     slots: &Arc<Semaphore>,
     waiting: &Semaphore,
-    list: bool,
     deadline: std::time::Instant,
-) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, ReadRefusal> {
-    if !list && slots.available_permits() > 0 {
-        return Ok(None);
-    }
+) -> Result<tokio::sync::OwnedSemaphorePermit, ReadRefusal> {
+    let _wait = timing::start(timing::Narrow);
     read_slot(
         slots.clone(),
         Some(waiting),
         deadline.saturating_duration_since(std::time::Instant::now()),
     )
     .await
-    .map(Some)
 }
 
 #[cfg(test)]
@@ -248,21 +246,20 @@ async fn contended_cache_shares_the_wait_limit_and_does_not_bypass_older_reads()
     let slots = Arc::new(Semaphore::new(2));
     let waiting = Semaphore::new(2);
     let end = std::time::Instant::now() + Duration::from_secs(1);
-    let acquire = |list| cache_slot(&slots, &waiting, list, end);
-    assert!(acquire(false).await.unwrap().is_none());
-    let first = acquire(true).await.unwrap().unwrap();
-    let second = acquire(true).await.unwrap().unwrap();
-    let mut older = Box::pin(acquire(true));
-    let mut profile = Box::pin(acquire(false));
+    let acquire = || cache_slot(&slots, &waiting, end);
+    let first = acquire().await.unwrap();
+    let second = acquire().await.unwrap();
+    let mut older = Box::pin(acquire());
+    let mut profile = Box::pin(acquire());
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     assert!(older.as_mut().poll(&mut cx).is_pending());
     assert!(profile.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(acquire(false).await.unwrap_err(), ReadRefusal::QueueFull);
+    assert_eq!(acquire().await.unwrap_err(), ReadRefusal::QueueFull);
     drop(first);
     assert!(profile.as_mut().poll(&mut cx).is_pending());
-    let held = older.await.unwrap().unwrap();
+    let held = older.await.unwrap();
     drop(second);
-    drop(profile.await.unwrap().unwrap());
+    drop(profile.await.unwrap());
     drop(held);
     assert_eq!(waiting.available_permits(), 2);
     assert_eq!(slots.available_permits(), 2);
@@ -280,34 +277,48 @@ impl Database {
         let deadline = readers::read_deadline();
         let keyv = standalone && self.path.file_name().is_some_and(|name| name == "keyv.sqlite");
         let list_cache = keyv && readers::LIST_DEADLINE.try_with(|_| ()).is_ok();
-        // List authentication must not pin all four blocking readers when
-        // keyv is locked. Both acquisitions share WAITING and the absolute
-        // deadline. Take the narrower permit first, without holding a DB slot.
         static LIST_CACHE: std::sync::LazyLock<Arc<Semaphore>> =
             std::sync::LazyLock::new(|| Arc::new(Semaphore::new(2)));
-        let cache_slot = if keyv {
-            cache_slot(&LIST_CACHE, &WAITING, list_cache, deadline)
+        let acquire = || async {
+            let _wait = timing::start(if keyv { timing::CacheSlot } else { timing::DbSlot });
+            read_slot(
+                self.slots.clone(),
+                standalone.then_some(&WAITING),
+                deadline.saturating_duration_since(std::time::Instant::now()),
+            )
+            .await
+            .map_err(|reason| reason.status(std::any::type_name::<F>()))
+        };
+        let mut slot = acquire().await?;
+        let pressure = if keyv { readers::CACHE_PRESSURE.observed() } else { None };
+        let cache_slot = if pressure.is_some() {
+            drop(slot);
+            let permit = cache_slot(&LIST_CACHE, &WAITING, deadline)
                 .await
-                .map_err(|reason| reason.status(std::any::type_name::<F>()))?
+                .map_err(|reason| reason.status(std::any::type_name::<F>()))?;
+            slot = acquire().await?;
+            Some(permit)
         } else {
             None
         };
-        let slot = read_slot(
-            self.slots.clone(),
-            standalone.then_some(&WAITING),
-            deadline.saturating_duration_since(std::time::Instant::now()),
-        )
-        .await
-        .map_err(|reason| reason.status(std::any::type_name::<F>()))?;
         let path = self.path.clone();
+        let queued = timing::start(timing::ReaderStart);
+        let trace = timing::current();
         tokio::task::spawn_blocking(move || {
+            drop(queued);
             let _slot = slot;
             let _cache_slot = cache_slot;
             if standalone {
-                readers::within_budget(deadline, || {
-                    readers::query_with_cache_deadline(&path, list_cache.then_some(deadline), query)
+                timing::blocking(trace, || {
+                    let _query = timing::start(if keyv { timing::CacheQuery } else { timing::DbQuery });
+                    let result = readers::within_budget(deadline, || {
+                        readers::query_with_cache_deadline(&path, list_cache.then_some(deadline), query)
+                    });
+                    if let (Some(generation), Ok(_)) = (pressure, &result) {
+                        readers::CACHE_PRESSURE.recovered(generation);
+                    }
+                    result.map(PanelJson)
                 })
-                .map(PanelJson)
             } else {
                 open(&path).and_then(|mut db| query(&mut db)).map(PanelJson)
             }

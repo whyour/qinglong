@@ -236,10 +236,18 @@ pub(super) async fn write(
 }
 
 async fn dispatch(db: Database, action: Action, en: bool, writer: Writer) -> Reply {
+    let wait = crate::timing::start(crate::timing::WriterSlot);
     let permit = WRITER.acquire().await.map_err(|_| failure())?;
+    drop(wait);
+    let trace = crate::timing::current();
+    let queued = crate::timing::start(crate::timing::WriterStart);
     let outcome = tokio::task::spawn_blocking(move || {
+        drop(queued);
         let _permit = permit;
-        run(&db.path, action, writer)
+        crate::timing::blocking(trace, || {
+            let _writer = crate::timing::start(crate::timing::Writer);
+            run(&db.path, action, writer)
+        })
     })
     .await
     .map_err(|_| failure())?;
@@ -459,6 +467,7 @@ impl std::fmt::Display for Revoked {
 impl std::error::Error for Revoked {}
 
 fn run(path: &Path, action: Action, writer: Writer) -> Result<Option<Value>> {
+    let setup = crate::timing::start(crate::timing::Open);
     let mut db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -466,10 +475,14 @@ fn run(path: &Path, action: Action, writer: Writer) -> Result<Option<Value>> {
     // A single serialized writer can otherwise sleep for an extra 100 ms
     // behind a burst of list readers. Preserve the original 15 s ceiling.
     db.busy_handler(Some(|attempt| {
+        let _busy = crate::timing::start(crate::timing::WriterBusy);
         crate::readers::wait_for_lock(attempt, Duration::from_secs(15), true)
     }))?;
     db.execute_batch("PRAGMA synchronous=EXTRA;")?;
+    drop(setup);
+    let begin = crate::timing::start(crate::timing::Begin);
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    drop(begin);
     let publish = !matches!(
         action,
         Action::Labels(..) | Action::Batch(_, Batch::Pin | Batch::Unpin)
@@ -514,6 +527,7 @@ fn run(path: &Path, action: Action, writer: Writer) -> Result<Option<Value>> {
         preload::publish(tx, verify)?;
     } else {
         verify()?;
+        let _commit = crate::timing::start(crate::timing::Commit);
         tx.commit()?;
     }
     Ok(result)

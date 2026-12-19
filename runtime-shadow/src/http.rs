@@ -270,7 +270,11 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
         if head && !matches!(route, "/api/crons/import" | "/open/crons/import") {
             *request.method_mut() = Method::GET;
         }
-        let handle = async {
+        let trace = (crate::timing::enabled()
+            && (list || route == "/api/envs" || route.starts_with("/api/envs/")))
+            .then(|| Arc::new(crate::timing::Timings::default()));
+        let handle = crate::timing::scope(trace.clone(), async {
+            let _total = crate::timing::start(crate::timing::Total);
             if localized {
                 let en = english(&state).await;
                 if list {
@@ -279,7 +283,7 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
                 request.extensions_mut().insert(en);
             }
             next.run(request).await
-        };
+        });
         let mut res = if list {
             let end = crate::readers::read_deadline();
             let read = crate::readers::LIST_DEADLINE.scope(end, handle);
@@ -291,6 +295,11 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
         } else {
             handle.await
         };
+        if let Some(trace) = trace
+            && res.status().is_success()
+        {
+            trace.attach(res.headers_mut());
+        }
         if let Some(reason) = res.headers_mut().remove("x-ql-auth-error") {
             let en = match locale {
                 Some(en) => en,

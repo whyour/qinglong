@@ -42,6 +42,48 @@ pub(super) fn read_deadline() -> Instant {
         .unwrap_or_else(|_| Instant::now() + LOCK_TIMEOUT)
 }
 
+// A lock observation only changes admission, never the result of a read.
+// Odd generations mean a list read actually hit SQLITE_BUSY in keyv.
+// A successful probe clears its own generation only. A stale completion
+// cannot clear a later conflict, even if the database unlocked in between.
+#[derive(Default)]
+pub(super) struct CachePressure(std::sync::atomic::AtomicUsize);
+
+pub(super) static CACHE_PRESSURE: CachePressure =
+    CachePressure(std::sync::atomic::AtomicUsize::new(0));
+
+impl CachePressure {
+    fn busy(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _ = self.0.fetch_update(Relaxed, Relaxed, |v| Some(v.wrapping_add(2) | 1));
+    }
+
+    pub(super) fn observed(&self) -> Option<usize> {
+        let generation = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        (generation & 1 != 0).then_some(generation)
+    }
+
+    pub(super) fn recovered(&self, generation: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _ = self.0.compare_exchange(generation, generation & !1, Relaxed, Relaxed);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_stale_success_cannot_reopen_a_new_lock_generation() {
+    let pressure = CachePressure::default();
+    assert_eq!(pressure.observed(), None);
+    pressure.busy();
+    let first = pressure.observed().unwrap();
+    pressure.busy();
+    pressure.recovered(first);
+    let second = pressure.observed().unwrap();
+    assert_ne!(first, second);
+    pressure.recovered(second);
+    assert_eq!(pressure.observed(), None);
+}
+
 // A pooled handle must never keep a short timeout for its next lease. A failed
 // read is discarded by query(), so only a successful read needs restoration.
 pub(super) fn list_cache_read<T>(
@@ -51,6 +93,9 @@ pub(super) fn list_cache_read<T>(
 ) -> rusqlite::Result<T> {
     let end = deadline.min(Instant::now() + super::READ_BUSY_TIMEOUT);
     db.busy_handler(Some(|attempt| {
+        if attempt == 0 {
+            CACHE_PRESSURE.busy();
+        }
         wait_for_lock(attempt, super::READ_BUSY_TIMEOUT, true)
     }))?;
     let value = within_budget(end, || read(db))?;
