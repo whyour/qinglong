@@ -265,10 +265,20 @@ impl Sessions {
     async fn snapshot(&self) -> ApiResult {
         self.db
             .read(|conn| {
-                let raw: Option<String> = conn
-                    .prepare_cached("SELECT value FROM keyv WHERE key=?1")?
-                    .query_row(["keyv:authInfo"], |row| row.get(0))
-                    .optional()?;
+                let raw: Option<String> = if crate::factor(b'H') {
+                    conn
+                        .prepare_cached("SELECT value FROM keyv WHERE key=?1")?
+                        .query_row(["keyv:authInfo"], |row| row.get(0))
+                        .optional()?
+                } else {
+                    conn
+                        .query_row(
+                            "SELECT value FROM keyv WHERE key=?1",
+                            ["keyv:authInfo"],
+                            |row| row.get(0),
+                        )
+                        .optional()?
+                };
                 raw.map_or(Ok(Value::Null), |raw| {
                     serde_json::from_str(&raw).map_err(|err| {
                         rusqlite::Error::FromSqlConversionFailure(
@@ -377,7 +387,9 @@ async fn authenticate(
     }
     let device = platform(request.headers());
     let auth_wait = crate::timing::start(crate::timing::Auth);
-    let result = if matches!(request.uri().path(), "/api/health" | "/open/health") {
+    let result = if crate::factor(b'H')
+        && matches!(request.uri().path(), "/api/health" | "/open/health")
+    {
         crate::PROBE_AUTH.scope((), sessions.snapshot()).await
     } else {
         sessions.snapshot().await

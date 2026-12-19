@@ -265,6 +265,20 @@ async fn contended_cache_shares_the_wait_limit_and_does_not_bypass_older_reads()
     assert_eq!(slots.available_permits(), 2);
 }
 
+// Diagnostic build only. All cells use the same binary and the same limits.
+// The default is the unmodified candidate. No option skips authentication.
+fn factor(flag: u8) -> bool {
+    static FLAGS: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+        let flags = std::env::var("QL_ACCEPTANCE_FACTORS")
+            .ok()
+            .filter(|s| matches!(s.as_str(), "0" | "H" | "S" | "L" | "HS" | "HL" | "SL" | "HSL" | "HSLX"))
+            .unwrap_or_else(|| "HSL".into());
+        eprintln!("acceptance factors={flags}");
+        flags.into_bytes()
+    });
+    FLAGS.contains(&flag)
+}
+
 // A signed health probe must check the current keyv record. Under a real
 // keyv lock it may wait for the contending list readers, but it should not
 // then have to wait behind ordinary auth readers holding both narrow slots.
@@ -352,7 +366,7 @@ impl Database {
             std::sync::LazyLock::new(ListActivity::default);
         static PROBE: std::sync::LazyLock<Arc<Semaphore>> =
             std::sync::LazyLock::new(|| Arc::new(Semaphore::new(1)));
-        let activity = (list_cache && pressure.is_some()).then(|| ACTIVE_LISTS.enter());
+        let activity = (list_cache && pressure.is_some() && factor(b'H')).then(|| ACTIVE_LISTS.enter());
         let cache_slot = if pressure.is_some() {
             drop(slot);
             let permit = if PROBE_AUTH.try_with(|_| ()).is_ok() {
@@ -397,7 +411,7 @@ impl Database {
                     });
                     if let (Some(generation), Ok(_)) = (pressure, &result) {
                         readers::CACHE_PRESSURE.recovered(generation);
-                        if readers::CACHE_PRESSURE.observed().is_none() {
+                        if factor(b'H') && readers::CACHE_PRESSURE.observed().is_none() {
                             ACTIVE_LISTS.changed.notify_waiters();
                         }
                     }

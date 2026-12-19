@@ -211,6 +211,84 @@ impl Query {
         format!("({})", terms.join(" OR "))
     }
     fn search_pages(db: &mut Connection, terms: Vec<String>, size: i64) -> rusqlite::Result<Value> {
+        if !crate::factor(b'S') {
+            let tx = db.transaction()?;
+            let mut counter = Self::default();
+            let predicates = terms
+                .iter()
+                .map(|term| counter.search(term))
+                .collect::<Vec<_>>();
+            // The usual search burst contains mostly misses and unique hits.
+            // Count and remember a matching id in a single pass. Never retain a
+            // vector of matches. On large tables keep the SQL aggregate path
+            // instead of stepping every row across the SQLite boundary.
+            let small = tx
+                .prepare_cached("SELECT count(*) FROM Crontabs")?
+                .query_row([], |r| r.get::<_, i64>(0))?
+                <= 1024;
+            let mut counts = vec![0i64; terms.len()];
+            let mut ids = vec![0i64; terms.len()];
+            if small {
+                let mask = predicates
+                    .iter()
+                    .enumerate()
+                    .map(|(i, expr)| format!("CASE WHEN {expr} THEN {} ELSE 0 END", 1usize << i))
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                let mut stmt = tx.prepare_cached(&format!("SELECT id,{mask} FROM Crontabs"))?;
+                let mut cursor = stmt.query(params_from_iter(&counter.args))?;
+                while let Some(row) = cursor.next()? {
+                    let mut hits = row.get::<_, u32>(1)?;
+                    while hits != 0 {
+                        let i = hits.trailing_zeros() as usize;
+                        counts[i] += 1;
+                        if counts[i] == 1 {
+                            ids[i] = row.get(0)?;
+                        }
+                        hits &= hits - 1;
+                    }
+                }
+            } else {
+                let fields = predicates
+                    .iter()
+                    .map(|expr| format!("count(*) FILTER (WHERE {expr})"))
+                    .collect::<Vec<_>>();
+                let sql = format!("SELECT {} FROM Crontabs", fields.join(","));
+                tx.prepare_cached(&sql)?
+                    .query_row(params_from_iter(&counter.args), |row| {
+                        for (i, count) in counts.iter_mut().enumerate() {
+                            *count = row.get(i)?;
+                        }
+                        Ok(())
+                    })?;
+            }
+            let mut pages = Vec::with_capacity(terms.len());
+            let by_id = format!("SELECT {} FROM Crontabs WHERE id=?1", columns());
+            for ((term, count), id) in terms.into_iter().zip(counts).zip(ids) {
+                if count == 0 {
+                    pages.push(Selection::empty(0));
+                    continue;
+                }
+                if small && count == 1 {
+                    // No sorting or second LIKE scan is needed for a unique hit.
+                    let row = tx.prepare_cached(&by_id)?.query_row([id], record)?;
+                    pages.push(Selection {
+                        rows: SelectedRows::Projected(vec![row]),
+                        total: Some(1),
+                    });
+                    continue;
+                }
+                let args = BTreeMap::from([("searchValue".to_owned(), term)]);
+                let q = Self::build(&args).ok_or(rusqlite::Error::InvalidQuery)?;
+                pages.push(q.select(&tx, 1, size, 1, Some(count))?);
+            }
+            tx.commit()?;
+            return pages
+                .into_iter()
+                .map(Selection::finish)
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map(Value::Array);
+        }
         let tx = db.transaction()?;
         let mut counter = Self::default();
         let predicates = terms
