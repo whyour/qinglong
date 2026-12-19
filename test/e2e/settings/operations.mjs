@@ -1,3 +1,4 @@
+import { load } from 'js-yaml';
 import { checkAvatarCrop } from './avatar.mjs';
 import path from 'node:path';
 import os from 'node:os';
@@ -622,25 +623,44 @@ export async function suite(env) {
     );
     await set('other / local update manifest dialog and cancel', async () => {
       await tab('其他设置');
+      const { changeLog } = load(
+        await fs.readFile(
+          new URL('../../../version.yaml', import.meta.url),
+          'utf8',
+        ),
+      );
+      assert.ok(changeLog.trim());
       let called = 0;
-      await ctx.route('**/api/system/update-check*', (r) => {
+      const pattern = '**/api/system/update-check*';
+      const respond = (route) => {
         called++;
-        return r.fulfill({
+        return route.fulfill({
           json: {
             code: 200,
             data: {
               hasNewVersion: true,
               lastVersion: '2.99.0',
-              changeLog: 'local fixture',
+              lastLog: changeLog,
             },
           },
         });
-      });
-      await activate(button('检查更新'));
-      await txt(dialog(), '2.99.0');
-      await activate(button('以后再说', dialog()));
-      assert.equal(called, 1);
-      await ctx.unroute('**/api/system/update-check*');
+      };
+      await ctx.route(pattern, respond);
+      try {
+        await activate(button('检查更新'));
+        await txt(dialog(), '2.99.0');
+        const notes = dialog().locator('pre');
+        assert.equal((await notes.innerText()).trim(), changeLog.trim());
+        assert.ok(
+          await notes.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+          'The release notes should wrap within the dialog',
+        );
+        await activate(button('以后再说', dialog()));
+        await notes.waitFor({ state: 'hidden' });
+        assert.equal(called, 1);
+      } finally {
+        await ctx.unroute(pattern, respond);
+      }
     });
     await set(
       'other / English and Chinese language switch across reload',
