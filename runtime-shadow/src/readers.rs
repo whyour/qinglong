@@ -49,12 +49,11 @@ pub(super) fn list_cache_read<T>(
     deadline: Instant,
     read: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
 ) -> rusqlite::Result<T> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining >= super::READ_BUSY_TIMEOUT {
-        return read(db);
-    }
-    db.busy_timeout(remaining)?;
-    let value = read(db)?;
+    let end = deadline.min(Instant::now() + super::READ_BUSY_TIMEOUT);
+    db.busy_handler(Some(|attempt| {
+        wait_for_lock(attempt, super::READ_BUSY_TIMEOUT, true)
+    }))?;
+    let value = within_budget(end, || read(db))?;
     db.busy_timeout(super::READ_BUSY_TIMEOUT)?;
     Ok(value)
 }
@@ -81,6 +80,12 @@ pub(super) fn within_budget<T>(deadline: Instant, f: impl FnOnce() -> T) -> T {
 // short exclusive commit has ended. Retry only lock acquisition, never the
 // user's query, and count time lost to CPU throttling against the same budget.
 fn retry_read(attempt: i32) -> bool {
+    wait_for_lock(attempt, LOCK_TIMEOUT, crate::panel::list_backlog())
+}
+
+// A busy callback retries only SQLite's lock acquisition. It cannot replay
+// statements, transactions or publication of the environment files.
+pub(super) fn wait_for_lock(attempt: i32, limit: Duration, contended: bool) -> bool {
     thread_local! {
         static START: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
     }
@@ -89,7 +94,7 @@ fn retry_read(attempt: i32) -> bool {
             start.set(Instant::now());
         }
         let elapsed = start.get().elapsed();
-        let remaining = LOCK_TIMEOUT.saturating_sub(elapsed);
+        let remaining = limit.saturating_sub(elapsed);
         let left = DEADLINE.get().map_or(remaining, |end| {
             remaining.min(end.saturating_duration_since(Instant::now()))
         });
@@ -97,9 +102,9 @@ fn retry_read(attempt: i32) -> bool {
             return false;
         }
         // When a short exclusive transaction stalls a whole burst, a single
-        // 32 ms sleep also delays every follower. Only busy database readers
+        // 32 ms sleep also delays every follower. Only contended operations
         // poll more often. No background timer, and no extra lock budget.
-        let cap = if elapsed < Duration::from_secs(2) && crate::panel::list_backlog() {
+        let cap = if elapsed < Duration::from_secs(2) && contended {
             2
         } else if elapsed < Duration::from_millis(250) {
             3
@@ -239,6 +244,28 @@ mod tests {
             assert_eq!(timeout(&mut db).unwrap(), super::super::READ_BUSY_TIMEOUT.as_millis() as u64);
         }).await;
         assert!(read_deadline() > end);
+    }
+
+    #[test]
+    fn cache_wait_respects_remaining_time_and_restores_outer_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keyv.sqlite");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch("CREATE TABLE sessions(value);INSERT INTO sessions VALUES(1)")
+            .unwrap();
+        let outer = Instant::now() + LOCK_TIMEOUT;
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        within_budget(outer, || {
+            let end = Instant::now() + Duration::from_millis(35);
+            let error = query(&path, |db| list_cache_read(db, end, current)).unwrap_err();
+            assert_eq!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy));
+            assert!(Instant::now() < end + Duration::from_secs(1));
+            assert_eq!(DEADLINE.get(), Some(outer));
+        });
+        writer.execute_batch("UPDATE sessions SET value=2;COMMIT").unwrap();
+        assert_eq!(query(&path, current).unwrap(), 2);
+        assert_eq!(DEADLINE.get(), None);
     }
 
     #[test]

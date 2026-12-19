@@ -150,6 +150,7 @@ impl Searches {
 }
 
 struct Flight {
+    owner: Arc<()>,
     sender: watch::Sender<Result>,
     searches: Option<Searches>,
     // None means the group owns a reader. Waiting groups live only in PENDING.
@@ -190,28 +191,71 @@ fn same_lane(left: &Key, right: &Key) -> bool {
 
 type Pending = HashMap<Key, Flight>;
 
+// At capacity a previously absent lane may reclaim one unstarted group.
+// Never interrupt a reader, or take a lane's only group. The largest lane
+// donates its newest waiter, preserving FIFO for older work. Limit this
+// scan to a full queue and a new lane, not every search in a burst.
+fn reclaim(pending: &mut Pending) -> Option<()> {
+    struct Lane<'a> {
+        sample: &'a Key,
+        groups: usize,
+        tail: Option<(&'a Key, u64)>,
+    }
+    let mut lanes: Vec<Lane<'_>> = Vec::new();
+    for (k, f) in pending.iter() {
+        let lane = match lanes.iter_mut().find(|lane| same_lane(lane.sample, k)) {
+            Some(lane) => lane,
+            None => {
+                lanes.push(Lane {
+                    sample: k,
+                    groups: 0,
+                    tail: None,
+                });
+                lanes.last_mut().unwrap()
+            }
+        };
+        lane.groups += 1;
+        if f.turn.is_some() && lane.tail.is_none_or(|(_, stamp)| f.arrival > stamp) {
+            lane.tail = Some((k, f.arrival));
+        }
+    }
+    let (_, _, victim) = lanes
+        .into_iter()
+        .filter_map(|lane| {
+            let (key, stamp) = lane.tail?;
+            (lane.groups > 1).then_some((lane.groups, stamp, key))
+        })
+        .max_by_key(|&(count, stamp, _)| (count, stamp))?;
+    let victim = victim.clone();
+    // Dropping the turn closes its receiver. All subscribers get the
+    // existing busy response and the discarded query never reaches SQLite.
+    pending.remove(&victim)?;
+    Some(())
+}
+
 fn reserve(
     pending: &mut Pending,
     key: &Key,
     sender: watch::Sender<Result>,
     searches: Option<Searches>,
 ) -> Option<oneshot::Receiver<()>> {
-    if pending.len() >= GROUPS {
-        return None;
-    }
-    // A single burst must leave room for unrelated work. Identical queries
-    // have already joined their group and do not consume a reservation.
-    let mut peers = pending.iter().filter(|(k, _)| same_lane(k, key));
-    let peer = peers.next();
-    if pending.len() >= GROUPS - READERS && peer.is_some() && peers.count() >= GROUPS / 2 - 1 {
-        return None;
-    }
     let stamp = next_stamp(pending);
-    let last_turn = peer.map_or(stamp, |(_, item)| item.last_turn);
+    let peer = pending
+        .iter()
+        .find(|(k, _)| same_lane(k, key))
+        .map(|(_, item)| item.last_turn);
+    if pending.len() >= GROUPS {
+        if peer.is_some() {
+            return None;
+        }
+        reclaim(pending)?;
+    }
+    let last_turn = peer.unwrap_or(stamp);
     let (tx, rx) = oneshot::channel();
     pending.insert(
         key.clone(),
         Flight {
+            owner: Arc::new(()),
             sender,
             searches,
             turn: Some(tx),
@@ -257,15 +301,24 @@ fn dispatch(pending: &mut Pending) {
     let _ = pending.get_mut(&key).unwrap().turn.take().unwrap().send(());
 }
 
-struct Registration(Option<Key>);
+// A cancelled group may finish after its key (including a search slot)
+// has already been reused. Only its own registration can release a turn.
+struct Registration(Option<Key>, Arc<()>);
+
+fn release(pending: &mut Pending, key: Key, owner: &Arc<()>) {
+    if let std::collections::hash_map::Entry::Occupied(entry) = pending.entry(key)
+        && Arc::ptr_eq(&entry.get().owner, owner)
+        && entry.remove().turn.is_none()
+    {
+        dispatch(pending);
+    }
+}
 
 impl Registration {
     fn seal(&mut self) {
         if let Some(key) = self.0.take() {
             let mut pending = PENDING.lock().unwrap();
-            if pending.remove(&key).is_some_and(|f| f.turn.is_none()) {
-                dispatch(&mut pending);
-            }
+            release(&mut pending, key, &self.1);
         }
     }
 }
@@ -313,8 +366,9 @@ where
     };
     let (sender, receiver) = watch::channel(None);
     let turn = reserve(&mut pending, &key, sender.clone(), searches)?;
+    let owner = pending[&key].owner.clone();
     drop(pending);
-    let mut entry = Registration(Some(key));
+    let mut entry = Registration(Some(key), owner);
     let end = crate::readers::read_deadline();
     tokio::spawn(async move {
         let job = async {
@@ -491,25 +545,56 @@ mod tests {
             item
         };
         let add = |set: &mut Pending, key: Key| reserve(set, &key, watch::channel(None).0, None);
-        let mut hot: Vec<_> = (0..GROUPS - READERS)
+        let mut hot: Vec<_> = (0..GROUPS)
             .map(|i| add(&mut set, lane(500, i)).unwrap())
             .collect();
         assert!(add(&mut set, lane(500, GROUPS)).is_none());
-        let mut small = add(&mut set, lane(20, 0)).unwrap();
-        let mut page = add(&mut set, key("ordinary")).unwrap();
-        assert!(add(&mut set, lane(10, 0)).is_none());
+        let recycled = lane(500, GROUPS - 1);
+        let old = set[&recycled].owner.clone();
+        let mut other: Vec<_> = [20, 10, 50, 100]
+            .map(|size| add(&mut set, lane(size, 0)).unwrap())
+            .into_iter()
+            .collect();
         assert_eq!(set.len(), GROUPS);
+        for turn in &mut hot[GROUPS - 4..] {
+            assert_eq!(turn.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+        }
         for i in 0..3 {
             hot[i].try_recv().unwrap();
             set.remove(&lane(500, i));
             dispatch(&mut set);
         }
-        small.try_recv().unwrap();
-        page.try_recv().unwrap();
-        assert!(hot[3].try_recv().is_err());
-        set.remove(&lane(20, 0));
+        for (i, size) in [20, 10].into_iter().enumerate() {
+            other[i].try_recv().unwrap();
+            assert!(hot[3].try_recv().is_err());
+            set.remove(&lane(size, 0));
+            dispatch(&mut set);
+        }
+        other[2].try_recv().unwrap();
+        other[3].try_recv().unwrap();
+        set.remove(&lane(50, 0));
         dispatch(&mut set);
         hot[3].try_recv().unwrap();
+        let _new = add(&mut set, recycled.clone()).unwrap();
+        release(&mut set, recycled.clone(), &old);
+        assert!(set.contains_key(&recycled));
+        assert_eq!(set.values().filter(|f| f.turn.is_none()).count(), READERS);
+    }
+
+    #[test]
+    fn one_group_per_lane_cannot_be_displaced() {
+        let mut set = Pending::new();
+        let mut turns = Vec::new();
+        for i in 0..GROUPS {
+            let mut k = key("test");
+            k.session[0] = i as u8;
+            turns.push(reserve(&mut set, &k, watch::channel(None).0, None).unwrap());
+        }
+        let mut extra = key("test");
+        extra.session[0] = GROUPS as u8;
+        assert!(reserve(&mut set, &extra, watch::channel(None).0, None).is_none());
+        assert_eq!(set.len(), GROUPS);
+        assert_eq!(set.values().filter(|f| f.turn.is_none()).count(), READERS);
     }
 
     #[test]

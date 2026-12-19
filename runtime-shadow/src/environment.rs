@@ -463,7 +463,11 @@ fn run(path: &Path, action: Action, writer: Writer) -> Result<Option<Value>> {
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    db.busy_timeout(Duration::from_secs(15))?;
+    // A single serialized writer can otherwise sleep for an extra 100 ms
+    // behind a burst of list readers. Preserve the original 15 s ceiling.
+    db.busy_handler(Some(|attempt| {
+        crate::readers::wait_for_lock(attempt, Duration::from_secs(15), true)
+    }))?;
     db.execute_batch("PRAGMA synchronous=EXTRA;")?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let publish = !matches!(

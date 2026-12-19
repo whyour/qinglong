@@ -234,6 +234,24 @@ impl Database {
         let list_cache = standalone
             && readers::LIST_DEADLINE.try_with(|_| ()).is_ok()
             && self.path.file_name().is_some_and(|name| name == "keyv.sqlite");
+        // List authentication must not pin all four blocking readers when
+        // keyv is locked. Both acquisitions share WAITING and the absolute
+        // deadline. Take the narrower permit first, without holding a DB slot.
+        static LIST_CACHE: std::sync::LazyLock<Arc<Semaphore>> =
+            std::sync::LazyLock::new(|| Arc::new(Semaphore::new(2)));
+        let cache_slot = if list_cache {
+            Some(
+                read_slot(
+                    LIST_CACHE.clone(),
+                    Some(&WAITING),
+                    deadline.saturating_duration_since(std::time::Instant::now()),
+                )
+                .await
+                .map_err(|reason| reason.status(std::any::type_name::<F>()))?,
+            )
+        } else {
+            None
+        };
         let slot = read_slot(
             self.slots.clone(),
             standalone.then_some(&WAITING),
@@ -244,6 +262,7 @@ impl Database {
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
+            let _cache_slot = cache_slot;
             if standalone {
                 readers::within_budget(deadline, || {
                     readers::query(&path, |db| {
