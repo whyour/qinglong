@@ -91,11 +91,8 @@ async fn english(state: &HttpState) -> bool {
         .preferences
         .read(|conn| {
             let raw: Option<String> = conn
-                .query_row(
-                    "SELECT value FROM keyv WHERE key=?1",
-                    ["keyv:lang"],
-                    |row| row.get(0),
-                )
+                .prepare_cached("SELECT value FROM keyv WHERE key=?1")?
+                .query_row(["keyv:lang"], |row| row.get(0))
                 .optional()?;
             Ok(raw
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -243,8 +240,13 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
         // Only the side-effect-free panel list is cancellable at this boundary.
         let list = retrieval && route == "/api/crons" && crate::bootstrap::enabled();
         let mut locale = None;
+        // Environment reads consume no locale extension. Error translation
+        // below still resolves the current language if an error is returned.
+        let env_read = retrieval
+            && crate::bootstrap::enabled()
+            && (route == "/api/envs" || route.starts_with("/api/envs/"));
         let localized = scripts
-            || data
+            || (data && !env_read)
             || crons
             || matches!(
                 route,

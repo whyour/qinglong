@@ -84,6 +84,38 @@ fn a_stale_success_cannot_reopen_a_new_lock_generation() {
     assert_eq!(pressure.observed(), None);
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn probe_wait_is_bounded_and_released_by_the_last_reader() {
+    use crate::{ListActivity, ReadRefusal, Semaphore};
+    let pressure = CachePressure::default();
+    let active = ListActivity::default();
+    let waiting = Semaphore::new(1);
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let one = active.enter();
+    let two = active.enter();
+    active.wait_for_progress(&pressure, &waiting, deadline).await.unwrap();
+    pressure.busy();
+    let wait = || active.wait_for_progress(&pressure, &waiting, deadline);
+    let mut pending = Box::pin(wait());
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(pending.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(wait().await.unwrap_err(), ReadRefusal::QueueFull);
+    drop(pending);
+    assert_eq!(waiting.available_permits(), 1);
+    assert_eq!(
+        active.wait_for_progress(&pressure, &waiting, std::time::Instant::now()).await,
+        Err(ReadRefusal::Timeout)
+    );
+    let mut pending = Box::pin(wait());
+    assert!(pending.as_mut().poll(&mut cx).is_pending());
+    drop(one);
+    assert!(pending.as_mut().poll(&mut cx).is_pending());
+    drop(two);
+    pending.await.unwrap();
+    assert_eq!(waiting.available_permits(), 1);
+}
+
 // A pooled handle must never keep a short timeout for its next lease. A failed
 // read is discarded by query(), so only a successful read needs restoration.
 pub(super) fn list_cache_read<T>(

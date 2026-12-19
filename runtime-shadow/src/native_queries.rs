@@ -217,46 +217,58 @@ impl Query {
             .iter()
             .map(|term| counter.search(term))
             .collect::<Vec<_>>();
-        // The usual search burst contains mostly misses and unique hits.
-        // Count and remember a matching id in a single pass. Never retain a
-        // vector of matches. On large tables keep the SQL aggregate path
-        // instead of stepping every row across the SQLite boundary.
-        let small = tx
-            .prepare_cached("SELECT count(*) FROM Crontabs")?
-            .query_row([], |r| r.get::<_, i64>(0))?
-            <= 1024;
+        // Look up a sparse set of hits directly. The same numbered parameters
+        // serve the filter and the bit mask, so matching semantics (including
+        // NULL, LIKE and URI encoding) are identical to the ungrouped search.
+        // Do not pull a large or unselective result across the SQLite boundary.
+        const PREFIX: usize = 32;
+        let mask = predicates
+            .iter()
+            .enumerate()
+            .map(|(i, expr)| format!("CASE WHEN {expr} THEN {} ELSE 0 END", 1usize << i))
+            .collect::<Vec<_>>()
+            .join(" | ");
         let mut counts = vec![0i64; terms.len()];
-        let mut ids = vec![0i64; terms.len()];
-        if small {
-            let mask = predicates
-                .iter()
-                .enumerate()
-                .map(|(i, expr)| format!("CASE WHEN {expr} THEN {} ELSE 0 END", 1usize << i))
-                .collect::<Vec<_>>()
-                .join(" | ");
-            let mut stmt = tx.prepare_cached(&format!("SELECT id,{mask} FROM Crontabs"))?;
+        let mut ids = vec![None; terms.len()];
+        let mut resume = None;
+        {
+            let sql = format!(
+                "SELECT id,{mask} FROM Crontabs WHERE {} ORDER BY id LIMIT {PREFIX}",
+                predicates.join(" OR ")
+            );
+            let mut stmt = tx.prepare_cached(&sql)?;
             let mut cursor = stmt.query(params_from_iter(&counter.args))?;
-            while let Some(row) = cursor.next()? {
+            for seen in 1..=PREFIX {
+                let Some(row) = cursor.next()? else { break };
+                let id: i64 = row.get(0)?;
                 let mut hits = row.get::<_, u32>(1)?;
                 while hits != 0 {
                     let i = hits.trailing_zeros() as usize;
                     counts[i] += 1;
-                    if counts[i] == 1 {
-                        ids[i] = row.get(0)?;
-                    }
+                    ids[i] = Some(id);
                     hits &= hits - 1;
                 }
+                if seen == PREFIX {
+                    resume = Some(id);
+                }
             }
-        } else {
+        }
+        // Count only the unseen suffix in the same read transaction. A sole
+        // hit in that suffix has no remembered id and uses the normal SELECT.
+        if let Some(last) = resume {
             let fields = predicates
                 .iter()
                 .map(|expr| format!("count(*) FILTER (WHERE {expr})"))
                 .collect::<Vec<_>>();
-            let sql = format!("SELECT {} FROM Crontabs", fields.join(","));
+            let after = counter.bind(last);
+            let sql = format!(
+                "SELECT {} FROM Crontabs WHERE id > {after}",
+                fields.join(",")
+            );
             tx.prepare_cached(&sql)?
                 .query_row(params_from_iter(&counter.args), |row| {
                     for (i, count) in counts.iter_mut().enumerate() {
-                        *count = row.get(i)?;
+                        *count += row.get::<_, i64>(i)?;
                     }
                     Ok(())
                 })?;
@@ -268,7 +280,9 @@ impl Query {
                 pages.push(Selection::empty(0));
                 continue;
             }
-            if small && count == 1 {
+            if count == 1
+                && let Some(id) = id
+            {
                 // No sorting or second LIKE scan is needed for a unique hit.
                 let row = tx.prepare_cached(&by_id)?.query_row([id], record)?;
                 pages.push(Selection {
@@ -552,6 +566,26 @@ mod tests {
               UPDATE Crontabs SET name='中文 空格' WHERE id=2;
               UPDATE Crontabs SET name='%E4%B8%AD%E6%96%87' WHERE id=3;"))?;
             for terms in [
+                [
+                    "name:job135",
+                    "name:job4",
+                    "name:job135",
+                    "name:job133",
+                    "name:job109",
+                    "command:echo 101",
+                    "job124",
+                    "missing",
+                ],
+                [
+                    "%",
+                    "name:job135",
+                    "name:job31",
+                    "name:job32",
+                    "name:job33",
+                    "name:job34",
+                    "name:job130",
+                    "name:job999",
+                ],
                 [
                     "name:job135",
                     "name:job1",

@@ -265,6 +265,63 @@ async fn contended_cache_shares_the_wait_limit_and_does_not_bypass_older_reads()
     assert_eq!(slots.available_permits(), 2);
 }
 
+// A signed health probe must check the current keyv record. Under a real
+// keyv lock it may wait for the contending list readers, but it should not
+// then have to wait behind ordinary auth readers holding both narrow slots.
+tokio::task_local! {
+    pub(super) static PROBE_AUTH: ();
+}
+
+#[derive(Default)]
+struct ListActivity {
+    active: std::sync::atomic::AtomicUsize,
+    changed: tokio::sync::Notify,
+}
+
+struct ListGuard<'a>(&'a ListActivity);
+
+impl ListActivity {
+    fn enter(&self) -> ListGuard<'_> {
+        self.active.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        ListGuard(self)
+    }
+
+    async fn wait_for_progress(
+        &self,
+        pressure: &readers::CachePressure,
+        waiting: &Semaphore,
+        deadline: std::time::Instant,
+    ) -> Result<(), ReadRefusal> {
+        // Charge the existing global wait budget. Never hold a DB permit or
+        // a blocking thread while the list is waiting on the same file lock.
+        let _ticket = waiting.try_acquire().map_err(|err| match err {
+            tokio::sync::TryAcquireError::Closed => ReadRefusal::Closed,
+            tokio::sync::TryAcquireError::NoPermits => ReadRefusal::QueueFull,
+        })?;
+        loop {
+            // Register before checking the condition so a drain or a successful
+            // read between the check and await cannot be missed.
+            let changed = self.changed.notified();
+            if self.active.load(std::sync::atomic::Ordering::Acquire) == 0
+                || pressure.observed().is_none()
+            {
+                return Ok(());
+            }
+            tokio::time::timeout_at(deadline.into(), changed)
+                .await
+                .map_err(|_| ReadRefusal::Timeout)?;
+        }
+    }
+}
+
+impl Drop for ListGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+            self.0.changed.notify_waiters();
+        }
+    }
+}
+
 impl Database {
     async fn read<F>(&self, query: F) -> ApiResult
     where
@@ -291,11 +348,34 @@ impl Database {
         };
         let mut slot = acquire().await?;
         let pressure = if keyv { readers::CACHE_PRESSURE.observed() } else { None };
+        static ACTIVE_LISTS: std::sync::LazyLock<ListActivity> =
+            std::sync::LazyLock::new(ListActivity::default);
+        static PROBE: std::sync::LazyLock<Arc<Semaphore>> =
+            std::sync::LazyLock::new(|| Arc::new(Semaphore::new(1)));
+        let activity = (list_cache && pressure.is_some()).then(|| ACTIVE_LISTS.enter());
         let cache_slot = if pressure.is_some() {
             drop(slot);
-            let permit = cache_slot(&LIST_CACHE, &WAITING, deadline)
+            let permit = if PROBE_AUTH.try_with(|_| ()).is_ok() {
+                // At most one authenticated probe can leave the narrow lane.
+                // It still uses one of the same four shared DB slots and the
+                // original deadline. Anonymous probes never reach this path.
+                let permit = read_slot(
+                    PROBE.clone(),
+                    Some(&WAITING),
+                    deadline.saturating_duration_since(std::time::Instant::now()),
+                )
                 .await
-                .map_err(|reason| reason.status(std::any::type_name::<F>()))?;
+                .map_err(|reason| reason.status("probe admission"))?;
+                ACTIVE_LISTS
+                    .wait_for_progress(&readers::CACHE_PRESSURE, &WAITING, deadline)
+                    .await
+                    .map_err(|reason| reason.status("probe wait"))?;
+                permit
+            } else {
+                cache_slot(&LIST_CACHE, &WAITING, deadline)
+                    .await
+                    .map_err(|reason| reason.status(std::any::type_name::<F>()))?
+            };
             slot = acquire().await?;
             Some(permit)
         } else {
@@ -308,6 +388,7 @@ impl Database {
             drop(queued);
             let _slot = slot;
             let _cache_slot = cache_slot;
+            let _activity = activity;
             if standalone {
                 timing::blocking(trace, || {
                     let _query = timing::start(if keyv { timing::CacheQuery } else { timing::DbQuery });
@@ -316,6 +397,9 @@ impl Database {
                     });
                     if let (Some(generation), Ok(_)) = (pressure, &result) {
                         readers::CACHE_PRESSURE.recovered(generation);
+                        if readers::CACHE_PRESSURE.observed().is_none() {
+                            ACTIVE_LISTS.changed.notify_waiters();
+                        }
                     }
                     result.map(PanelJson)
                 })
