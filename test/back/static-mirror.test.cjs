@@ -223,7 +223,7 @@ test('static backfill uses existing snapshots and skips all source, build and im
   // Downstream jobs require the skipped build; none bypass dependency failures.
   for (const name of [
     'static_gitlab',
-    'verify-gitee-mirrors',
+    'verify-static-gitee',
     'build-alpine',
     'build-debian',
   ]) {

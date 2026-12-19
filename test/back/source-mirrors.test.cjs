@@ -7,9 +7,9 @@ const test = require('node:test');
 const yaml = require('js-yaml');
 
 const workflow = yaml.load(
-  fs.readFileSync('.github/workflows/sync-gitlab-source.yml', 'utf8'),
+  fs.readFileSync('.github/workflows/sync-source-mirrors.yml', 'utf8'),
 );
-const step = workflow.jobs.sync.steps[0];
+const step = workflow.jobs.gitlab.steps[0];
 
 test('source mirroring includes CLI-only pushes and runs independently of publication', () => {
   assert.deepEqual(workflow.on.push, {
@@ -21,9 +21,9 @@ test('source mirroring includes CLI-only pushes and runs independently of public
     false,
   );
   assert.equal(step.env.MIRROR_SSH_KEY, '${{ secrets.GITLAB_SSH_PK }}');
-  assert.match(workflow.jobs.sync.if, /!github\.event\.deleted/);
-  assert.deepEqual(Object.keys(workflow.jobs), ['sync']);
-  assert.equal(workflow.jobs.sync.steps.length, 1);
+  assert.match(workflow.jobs.gitlab.if, /!github\.event\.deleted/);
+  assert.deepEqual(Object.keys(workflow.jobs), ['gitlab', 'gitee', 'audit']);
+  assert.equal(workflow.jobs.gitlab.steps.length, 1);
   assert.doesNotMatch(
     step.run,
     /--force|--mirror|--all\b|npm |docker |pub\.sh/,
@@ -44,6 +44,7 @@ test('source sync pushes only requested refs and fails on drift or rejection', (
     GIT_ALLOW_PROTOCOL: 'file',
     MIRROR_SSH_KEY: 'fixture',
     GITHUB_EVENT_NAME: 'workflow_dispatch',
+    SOURCE_BRANCH: 'develop',
     VERSION_TAG: '',
   };
   const git = (...args) =>
@@ -93,6 +94,7 @@ test('source sync pushes only requested refs and fails on drift or rejection', (
   const before = refs(target);
   for (const vars of [
     { MIRROR_SSH_KEY: '' },
+    { SOURCE_BRANCH: 'invalid' },
     { VERSION_TAG: 'v1:refs/heads/other' },
     { VERSION_TAG: 'v404' },
   ]) {
@@ -101,12 +103,69 @@ test('source sync pushes only requested refs and fails on drift or rejection', (
   }
   const manual = sync({ VERSION_TAG: 'v1.0.0' });
   assert.equal(manual.status, 0, manual.stderr);
+  assert.equal(refs(target), before, 'default manual sync leaves master alone');
+  const master = sync({ SOURCE_BRANCH: 'master' });
+  assert.equal(master.status, 0, master.stderr);
   assert.equal(refs(target), refs(source));
 
+  const gitee = workflow.jobs.gitee.steps.at(-1);
+  const checkGitee = (vars = {}) =>
+    spawnSync('bash', ['-c', gitee.run], {
+      env: {
+        ...env,
+        ...vars,
+        QL_MIRROR_WAIT_SECONDS: '2',
+        QL_MIRROR_QUERY_TIMEOUT: '1',
+        QL_MIRROR_POLL_INTERVAL: '1',
+      },
+      encoding: 'utf8',
+    });
+  git(
+    'config',
+    '--global',
+    '--add',
+    'url.' + target + '.insteadOf',
+    'https://gitee.com/whyour/qinglong.git',
+  );
+  for (const vars of [
+    { VERSION_TAG: 'v1.0.0' },
+    {
+      GITHUB_EVENT_NAME: 'push',
+      GITHUB_REF_NAME: 'master',
+      GITHUB_REF_TYPE: 'branch',
+    },
+    {
+      GITHUB_EVENT_NAME: 'push',
+      GITHUB_REF_NAME: 'v1.0.0',
+      GITHUB_REF_TYPE: 'tag',
+    },
+  ]) {
+    const result = checkGitee(vars);
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    if (vars.VERSION_TAG) {
+      assert.match(result.stdout, /refs\/heads\/develop/);
+      assert.match(result.stdout, /refs\/tags\/v1\.0\.0/);
+    }
+  }
+  assert.notEqual(checkGitee({ VERSION_TAG: 'v1:refs/heads/other' }).status, 0);
+  const audit = () =>
+    spawnSync('bash', ['-c', workflow.jobs.audit.steps[0].run], {
+      env: { ...env, MIRROR_HOST: 'gitee.com' },
+      cwd: dir,
+      encoding: 'utf8',
+    });
+  assert.equal(audit().status, 0);
   const synced = refs(target);
   git('-C', source, 'commit', '--allow-empty', '-m', 'next');
   git('-C', source, 'tag', 'v2.0.0');
   git('-C', source, 'tag', '-f', 'v1.0.0');
+  const drift = audit();
+  assert.equal(drift.status, 1);
+  assert.match(drift.stdout, /refs\/tags\/v1\.0\.0/);
+  assert.match(drift.stdout, /refs\/tags\/v2\.0\.0/);
+  assert.match(drift.stdout, /refs\/heads\/develop/);
+  assert.equal(checkGitee().status, 1);
+  assert.equal(refs(target), synced);
   assert.notEqual(sync({ VERSION_TAG: 'v1.0.0' }).status, 0);
   assert.equal(
     refs(target),
@@ -126,4 +185,50 @@ test('source sync pushes only requested refs and fails on drift or rejection', (
     git('-C', target, 'rev-parse', 'develop'),
     git('-C', source, 'rev-parse', 'develop'),
   );
+});
+
+test('Gitee source verification is independent and daily audits are read-only', () => {
+  const { gitlab, gitee, audit } = workflow.jobs;
+  assert.equal(workflow.on.workflow_dispatch.inputs.branch.default, 'develop');
+  assert.equal(workflow.on.workflow_dispatch.inputs.audit_only.default, false);
+  assert.deepEqual(workflow.on.schedule, [{ cron: '23 19 * * *' }]);
+  for (const job of [gitlab, gitee]) {
+    assert.equal(job.needs, undefined);
+    assert.match(
+      job.if,
+      /github.event_name != 'schedule' && !inputs.audit_only && !github.event.deleted/,
+    );
+    assert.equal(job['continue-on-error'], undefined);
+  }
+  assert.deepEqual(gitee.permissions, { contents: 'write' });
+  assert.equal(gitee.steps[0].with['persist-credentials'], false);
+  const verify = gitee.steps.at(-1);
+  assert.equal(verify.env.GH_TOKEN, '${{ github.token }}');
+  assert.equal(verify.env.QL_MIRROR_NOTIFY_ON_START, 'false');
+  assert.equal(verify.env.QL_MIRROR_NOTIFY_REPO, 'whyour/qinglong');
+  assert.doesNotMatch(
+    JSON.stringify(gitee),
+    /secrets\.|git push|git@gitee|qinglong-static/,
+  );
+  assert.deepEqual(workflow.permissions, { contents: 'read' });
+  assert.equal(audit.permissions, undefined);
+  assert.match(
+    audit.if,
+    /github.event_name == 'schedule' \|\| inputs.audit_only/,
+  );
+  assert.deepEqual(audit.strategy.matrix.host, ['gitlab.com', 'gitee.com']);
+  assert.equal(audit.strategy['fail-fast'], false);
+  assert.doesNotMatch(
+    JSON.stringify(audit),
+    /secrets\.|git push|GH_TOKEN|notify|checkout/,
+  );
+  const docker = yaml.load(
+    fs.readFileSync('.github/workflows/build-docker-image.yml', 'utf8'),
+  );
+  for (const file of [
+    '.github/workflows/sync-source-mirrors.yml',
+    'test/back/source-mirrors.test.cjs',
+  ]) {
+    assert.ok(docker.on.push.paths.includes('!' + file));
+  }
 });

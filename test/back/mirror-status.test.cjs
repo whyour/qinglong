@@ -220,40 +220,27 @@ test('invalid mirror parameters fail before polling', (t) => {
   }
 });
 
-test('Gitee workflows verify both mirrors and do not gate image publication', () => {
+test('Gitee verifies static snapshots without gating image publication', () => {
   const workflow = require('js-yaml').load(
     fs.readFileSync('.github/workflows/build-docker-image.yml', 'utf8'),
   );
   assert.equal(workflow.jobs.code_gitee, undefined);
   assert.equal(workflow.jobs.static_gitee, undefined);
-  const job = workflow.jobs['verify-gitee-mirrors'];
+  const job = workflow.jobs['verify-static-gitee'];
   assert.equal(job.needs, 'build-static');
   assert.equal(job['timeout-minutes'], 14);
-  assert.deepEqual(job.permissions, { contents: 'write' });
-  assert.deepEqual(job.strategy.matrix.repository, [
-    'qinglong',
-    'qinglong-static',
-  ]);
-  const verify = job.steps.find((step) => step.run);
-  assert.equal(verify.env.MIRROR_REF, '${{ github.ref_name }}');
-  assert.equal(verify.env.MIRROR_REF_TYPE, '${{ github.ref_type }}');
-  assert.equal(
-    verify.env.QL_MIRROR_INCLUDE_VERSION_BRANCH,
-    "${{ matrix.repository == 'qinglong-static' }}",
-  );
-  assert.match(verify.run, /bash scripts\/wait-for-mirror.sh/);
-  assert.equal(verify.if, "${{ matrix.repository == 'qinglong' }}");
-  assert.equal(verify.env.GH_TOKEN, '${{ github.token }}');
-  assert.equal(verify.env.QL_MIRROR_NOTIFY_ON_START, 'false');
-  assert.equal(verify.env.QL_MIRROR_NOTIFY_REPO, 'whyour/qinglong');
+  assert.deepEqual(job.permissions, { contents: 'read' });
+  assert.equal(job.strategy, undefined);
   assert.doesNotMatch(
-    JSON.stringify(verify),
-    /secrets\.|git push|sync-static|ssh-keyscan/,
+    JSON.stringify(workflow),
+    /whyour\/qinglong\.git|QL_MIRROR_NOTIFY_ON_START/,
   );
   const notify = job.steps.find((step) =>
     /Notify and wait/.test(step.name || ''),
   );
-  assert.equal(notify.if, "${{ matrix.repository == 'qinglong-static' }}");
+  assert.equal(notify.if, undefined);
+  assert.equal(notify.env.MIRROR_REF, '${{ github.ref_name }}');
+  assert.equal(notify.env.MIRROR_REF_TYPE, '${{ github.ref_type }}');
   assert.equal(notify.env.GH_TOKEN, '${{ secrets.API_TOKEN }}');
   assert.match(notify.run, /bash scripts\/wait-for-mirror.sh/);
   assert.equal(notify.env.QL_MIRROR_NOTIFY_REPO, 'whyour/qinglong-static');
