@@ -6,6 +6,7 @@ use tokio::time::timeout;
 fn fixture(path: &std::path::Path) -> Hub {
     Hub {
         sessions: Sessions {
+            pending: Default::default(),
             db: Database {
                 path: path.into(),
                 slots: Arc::new(Semaphore::new(1)),

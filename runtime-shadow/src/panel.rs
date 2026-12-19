@@ -49,6 +49,7 @@ pub(super) use task_reads::list_backlog;
 
 #[derive(Clone)]
 struct Sessions {
+    pending: Arc<PendingAuth>,
     db: Database,
     key: Arc<DecodingKey>,
     validation: Arc<Validation>,
@@ -70,6 +71,7 @@ pub(super) fn router(db: Database, native: bool) -> Result<Router, Box<dyn Error
     };
     open(&store.path)?.prepare("SELECT value FROM keyv WHERE key=?1")?;
     let sessions = Sessions {
+        pending: Default::default(),
         db: store.clone(),
         key: Arc::new(DecodingKey::from_secret(secret.as_bytes())),
         validation: Arc::new(validation),
@@ -261,35 +263,116 @@ fn now() -> f64 {
         .as_secs_f64()
 }
 
+// Only an overlapping task-list GET can join, and only before the
+// SQLite statement starts. This holds no completed auth record.
+type Snapshot = Option<Arc<Value>>;
+#[derive(Default)]
+struct PendingAuth {
+    open: std::sync::Mutex<Option<tokio::sync::watch::Receiver<Snapshot>>>,
+}
+
+struct SealAuth(Arc<PendingAuth>);
+
+impl Drop for SealAuth {
+    fn drop(&mut self) {
+        self.0.open.lock().unwrap().take();
+    }
+}
+
+enum AuthRead {
+    First(SealAuth, tokio::sync::watch::Sender<Snapshot>),
+    Joined(tokio::sync::watch::Receiver<Snapshot>),
+}
+
+impl PendingAuth {
+    fn join(self: &Arc<Self>) -> AuthRead {
+        let mut open = self.open.lock().unwrap();
+        if let Some(rx) = open.as_ref() {
+            return AuthRead::Joined(rx.clone());
+        }
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        *open = Some(rx);
+        AuthRead::First(SealAuth(self.clone()), tx)
+    }
+}
+
+fn read_session(conn: &mut rusqlite::Connection) -> rusqlite::Result<Value> {
+    let raw: Option<String> = conn
+        .prepare_cached("SELECT value FROM keyv WHERE key=?1")?
+        .query_row(["keyv:authInfo"], |row| row.get(0))
+        .optional()?;
+    raw.map_or(Ok(Value::Null), |raw| {
+        serde_json::from_str(&raw).map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Text,
+                Box::new(err),
+            )
+        })
+    })
+}
+
 impl Sessions {
     async fn snapshot(&self) -> ApiResult {
-        self.db
-            .read(|conn| {
-                let raw: Option<String> = if crate::factor(b'H') {
-                    conn
-                        .prepare_cached("SELECT value FROM keyv WHERE key=?1")?
-                        .query_row(["keyv:authInfo"], |row| row.get(0))
-                        .optional()?
-                } else {
-                    conn
-                        .query_row(
-                            "SELECT value FROM keyv WHERE key=?1",
-                            ["keyv:authInfo"],
-                            |row| row.get(0),
-                        )
-                        .optional()?
-                };
-                raw.map_or(Ok(Value::Null), |raw| {
-                    serde_json::from_str(&raw).map_err(|err| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            0,
-                            rusqlite::types::Type::Text,
-                            Box::new(err),
-                        )
-                    })
-                })
-            })
-            .await
+        self.db.read(read_session).await
+    }
+
+    async fn queued_list_snapshot(&self) -> Result<Arc<Value>, StatusCode> {
+        const BUSY: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+        match self.pending.join() {
+            AuthRead::Joined(mut rx) => {
+                let _ticket = crate::WAITING.try_acquire().map_err(|_| BUSY)?;
+                let end = crate::readers::read_deadline();
+                tokio::time::timeout_at(end.into(), rx.changed())
+                    .await
+                    .map_err(|_| BUSY)?
+                    .map_err(|_| BUSY)?;
+                rx.borrow_and_update().clone().ok_or(BUSY)
+            }
+            AuthRead::First(seal, tx) => {
+                let PanelJson(record) = self.db.read(move |conn| {
+                    // Dropping the closure on cancellation also closes admission.
+                    drop(seal);
+                    read_session(conn)
+                }).await?;
+                let record = Arc::new(record);
+                let _ = tx.send(Some(record.clone()));
+                Ok(record)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod pending_auth_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn list_read_seals_before_sql_and_cannot_replay_a_snapshot() {
+        let state = Arc::new(PendingAuth::default());
+        let AuthRead::First(seal, tx) = state.join() else { panic!() };
+        let AuthRead::Joined(mut rx) = state.join() else { panic!() };
+        drop(seal);
+        let AuthRead::First(next, second) = state.join() else { panic!() };
+        let AuthRead::Joined(mut later) = state.join() else { panic!() };
+        tx.send(Some(Arc::new(json!(1)))).unwrap();
+        rx.changed().await.unwrap();
+        assert_eq!(rx.borrow().as_deref(), Some(&json!(1)));
+        assert!(!later.has_changed().unwrap());
+        drop(next);
+        drop(second);
+        assert!(later.changed().await.is_err());
+        assert!(matches!(state.join(), AuthRead::First(..)));
+    }
+
+    #[tokio::test]
+    async fn cancelled_list_owner_releases_waiters_without_authorizing_them() {
+        let state = Arc::new(PendingAuth::default());
+        let owner = state.join();
+        let AuthRead::Joined(mut rx) = state.join() else { panic!() };
+        drop(owner);
+        assert!(rx.changed().await.is_err());
+        assert!(matches!(state.join(), AuthRead::First(..)));
     }
 }
 
@@ -386,16 +469,30 @@ async fn authenticate(
         return denied("invalid_token");
     }
     let device = platform(request.headers());
+    let list = crate::bootstrap::enabled()
+        && request.method() == axum::http::Method::GET
+        && request.uri().path() == "/api/crons"
+        && request
+            .uri()
+            .query()
+            .is_none_or(|query| query.len() <= 4096);
     let auth_wait = crate::timing::start(crate::timing::Auth);
-    let result = if crate::factor(b'H')
-        && matches!(request.uri().path(), "/api/health" | "/open/health")
-    {
-        crate::PROBE_AUTH.scope((), sessions.snapshot()).await
+    // Only combine initial list reads when all slots are occupied. Leave
+    // probes, writes, other routes and post-query revocation checks independent.
+    let (shared, direct);
+    let result = if list && sessions.db.slots.available_permits() == 0 {
+        shared = sessions.queued_list_snapshot().await;
+        shared.as_deref()
     } else {
-        sessions.snapshot().await
+        direct = if matches!(request.uri().path(), "/api/health" | "/open/health") {
+            crate::PROBE_AUTH.scope((), sessions.snapshot()).await
+        } else {
+            sessions.snapshot().await
+        };
+        direct.as_ref().map(|PanelJson(value)| value)
     };
     drop(auth_wait);
-    let Ok(PanelJson(record)) = result else {
+    let Ok(record) = result else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let auth = &record["value"];
@@ -408,14 +505,7 @@ async fn authenticate(
     {
         return denied("invalid_token");
     }
-    if crate::bootstrap::enabled()
-        && request.method() == axum::http::Method::GET
-        && request.uri().path() == "/api/crons"
-        && request
-            .uri()
-            .query()
-            .is_none_or(|query| query.len() <= 4096)
-    {
+    if list {
         let token = token.to_owned();
         return task_reads::list(sessions, token, device, jwt.claims, request, next).await;
     }

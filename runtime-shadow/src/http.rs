@@ -90,20 +90,10 @@ async fn english(state: &HttpState) -> bool {
     let lang = state
         .preferences
         .read(|conn| {
-            let raw: Option<String> = if crate::factor(b'L') {
-                conn
-                    .prepare_cached("SELECT value FROM keyv WHERE key=?1")?
-                    .query_row(["keyv:lang"], |row| row.get(0))
-                    .optional()?
-            } else {
-                conn
-                    .query_row(
-                        "SELECT value FROM keyv WHERE key=?1",
-                        ["keyv:lang"],
-                        |row| row.get(0),
-                    )
-                    .optional()?
-            };
+            let raw: Option<String> = conn
+                .prepare_cached("SELECT value FROM keyv WHERE key=?1")?
+                .query_row(["keyv:lang"], |row| row.get(0))
+                .optional()?;
             Ok(raw
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 .unwrap_or(Value::Null))
@@ -253,12 +243,11 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
         // Environment reads consume no locale extension. Error translation
         // below still resolves the current language if an error is returned.
         let env_read = retrieval
-            && crate::factor(b'L')
             && crate::bootstrap::enabled()
             && (route == "/api/envs" || route.starts_with("/api/envs/"));
         let localized = scripts
             || (data && !env_read)
-            || (crons && !(list && crate::factor(b'X')))
+            || (crons && !list)
             || matches!(
                 route,
                 "/api/auth/token" | "/open/auth/token" | "/open/auth/token/"
@@ -290,13 +279,12 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
             let _total = crate::timing::start(crate::timing::Total);
             if localized {
                 let en = english(&state).await;
-                if list {
-                    locale = Some(en);
-                }
                 request.extensions_mut().insert(en);
             }
             let response = next.run(request).await;
-            if list && locale.is_none()
+            // The native list consumes no language extension. Resolve error
+            // text inside its existing deadline, never on a successful read.
+            if list
                 && (response.headers().contains_key("x-ql-auth-error")
                     || response.status() == StatusCode::INTERNAL_SERVER_ERROR)
             {
