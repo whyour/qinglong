@@ -527,9 +527,10 @@ pub(super) async fn list(
     };
     let (page, size) = (integer("page"), integer("size"));
     if let Some(Extension(group)) = search {
-        let terms = group.seal();
+        // Keep the same bounded group open until a reader actually
+        // starts. No batching timer or extra place in the admission queue.
         return match db
-            .read(move |db| Query::search_pages(db, terms, size))
+            .read(move |db| Query::search_pages(db, group.seal(), size))
             .await
         {
             Ok(crate::PanelJson(values)) => Searches::response(values),
@@ -545,6 +546,17 @@ pub(super) async fn list(
             Err(status) => status.into_response(),
         };
     }
+    // Initial readers do not have a group yet. Avoid scanning a second
+    // time for a single sparse match, using the very same snapshot plan.
+    if page == 1 && (1..=500).contains(&size) && args.len() == 3
+        && let Some(term) = args.get("searchValue").filter(|v| !v.is_empty() && v.len() <= 256)
+    {
+        let terms = vec![term.clone()];
+        return db.read(move |db| {
+            let mut pages = Query::search_pages(db, terms, size)?;
+            pages.as_array_mut().and_then(Vec::pop).ok_or(rusqlite::Error::InvalidQuery)
+        }).await.into_response();
+    }
     db.read(move |db| q.read(db, page, size))
         .await
         .into_response()
@@ -553,6 +565,23 @@ pub(super) async fn list(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_search_matches_independent_count_and_page() -> rusqlite::Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch(include_str!("panel_schema.sql"))?;
+        db.execute_batch("WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<67)
+            INSERT INTO Crontabs(id,name,command,status,saved,isPinned,isDisabled,createdAt,updatedAt)
+            SELECT i,'作业'||i,'echo '||i,1,0,i%7=0,0,'2026-01-01','2026-01-01' FROM ids;")?;
+        for term in ["name:作业67", "作业", "command:echo 2", "label:X", "%", "_", "no hits"] {
+            let q = Query::build(&BTreeMap::from([("searchValue".into(), term.into())])).unwrap();
+            for size in [1, 10, 32, 500] {
+                let pages = Query::search_pages(&mut db, vec![term.into()], size)?;
+                assert_eq!(pages[0], q.read(&mut db, 1, size)?);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn grouped_search_and_large_pages_match_independent_reads() -> rusqlite::Result<()> {

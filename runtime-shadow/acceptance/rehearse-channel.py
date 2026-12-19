@@ -30,6 +30,7 @@ arch = docker("info", "--format", "{{.Architecture}}")
 runner = {"x86_64": "amd64", "aarch64": "arm64"}.get(arch, arch)
 assert spec["Architecture"] == meta["platform"].split("/")[1]
 flags = ["--platform", meta["platform"], "--network=none", "--add-host=github.com:127.0.0.1",
+         "--add-host=qn.whyour.cn:127.0.0.1",
          "--pull=never", "--cpus=1", "--memory=1g", "--memory-swap=1g",
          "-e", "QL_CHANNEL_TEST=1", "-e", "QL_TEST_TARGET=" + target,
          "-e", "CURL_CA_BUNDLE=/tmp/channel/cert.pem", "-e", "NO_PROXY=*", "-e", "no_proxy=*"]
@@ -43,7 +44,7 @@ for branch in branches:
         folder = Path(directory)
         config = folder / "test.cnf"
         config.write_text("[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n"
-                          "[dn]\nCN=github.com\n[ext]\nsubjectAltName=DNS:github.com\n"
+                          "[dn]\nCN=github.com\n[ext]\nsubjectAltName=DNS:github.com,DNS:qn.whyour.cn\n"
                           "basicConstraints=critical,CA:TRUE\n")
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
                         "-config", str(config), "-keyout", str(folder / "key.pem"),

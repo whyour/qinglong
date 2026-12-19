@@ -163,6 +163,39 @@ fn retry_read(attempt: i32) -> bool {
 // A busy callback retries only SQLite's lock acquisition. It cannot replay
 // statements, transactions or publication of the environment files.
 pub(super) fn wait_for_lock(attempt: i32, limit: Duration, contended: bool) -> bool {
+    backoff(attempt, limit, contended, std::thread::sleep)
+}
+
+// Only the single environment writer uses this wake-up. SQLite owns the
+// actual lock. Missing a signal (including an external reader) falls back
+// to exactly the original sleep, with no change to the deadline.
+static WRITER_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WAKE: std::sync::Condvar = std::sync::Condvar::new();
+static RELEASED: Mutex<bool> = Mutex::new(false);
+
+pub(super) fn wait_for_writer_lock(attempt: i32, limit: Duration) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    backoff(attempt, limit, true, |delay| {
+        let Ok(mut signal) = RELEASED.try_lock() else {
+            return std::thread::sleep(delay);
+        };
+        *signal = false;
+        WRITER_WAITING.store(true, Relaxed);
+        let _result = WAKE.wait_timeout_while(signal, delay, |released| !*released);
+        WRITER_WAITING.store(false, Relaxed);
+    })
+}
+
+fn wake_writer() {
+    if WRITER_WAITING.load(std::sync::atomic::Ordering::Relaxed)
+        && let Ok(mut signal) = RELEASED.try_lock()
+    {
+        *signal = true;
+        WAKE.notify_one();
+    }
+}
+
+fn backoff(attempt: i32, limit: Duration, contended: bool, sleep: impl FnOnce(Duration)) -> bool {
     thread_local! {
         static START: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
     }
@@ -189,7 +222,7 @@ pub(super) fn wait_for_lock(attempt: i32, limit: Duration, contended: bool) -> b
             5
         };
         let delay = Duration::from_millis(1 << attempt.clamp(0, cap));
-        std::thread::sleep(delay.min(left));
+        sleep(delay.min(left));
         true
     })
 }
@@ -251,6 +284,9 @@ pub(super) fn query_with_cache_deadline<T>(
         Some(end) => list_cache_read(&mut reader.db, end, execute),
         None => execute(&mut reader.db),
     }?;
+    if reader.db.is_autocommit() && path.ends_with("database.sqlite") {
+        wake_writer();
+    }
     if identity(path) != Some(key) {
         return Err(rusqlite::Error::InvalidPath(path.to_owned()));
     }

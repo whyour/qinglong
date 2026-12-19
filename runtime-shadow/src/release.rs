@@ -49,7 +49,7 @@ fn write(path: &Path, value: &Value) -> Result<()> {
     fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
-fn finish(root: &Path, job: &Value, reason: Option<&str>) -> Result<Value> {
+fn terminal(job: &Value, reason: Option<&str>) -> Result<Value> {
     let mut state = job.clone();
     let status = if reason.is_some() {
         "failed"
@@ -66,6 +66,10 @@ fn finish(root: &Path, job: &Value, reason: Option<&str>) -> Result<Value> {
     if let Some(message) = reason {
         state["error"] = json!(message);
     }
+    Ok(state)
+}
+fn finish(root: &Path, job: &Value, reason: Option<&str>) -> Result<Value> {
+    let state = terminal(job, reason)?;
     write(&root.join(JOB), &state)?;
     Ok(state)
 }
@@ -210,17 +214,26 @@ fn active_root(home: &Path) -> Result<PathBuf> {
         .as_ref()
         .map_or_else(|| Ok(home.to_owned()), |j| slot(home, j))
 }
-fn interrupted(root: &Path) -> Result<()> {
+fn interrupted(root: &Path, committed: Option<&Value>) -> Result<()> {
     if let Ok(data) = fs::read(root.join(JOB))
         && let Ok(job) = serde_json::from_slice::<Value>(&data)
         && job["rust"] == true
         && matches!(job["status"].as_str(), Some("running" | "restarting"))
     {
-        finish(
-            root,
-            &job,
-            Some("Native upgrade interrupted before activation"),
-        )?;
+        // The pointer is durable before the job can report completion. Only
+        // repair the matching trial after boot has verified the running binary.
+        if let Some(done) = committed
+            && job["status"] == "restarting"
+            && done["status"] == "completed"
+            && done["rust"] == true
+            && ["id", "sourceCommit", "backendSha256"].iter().all(|k| {
+                job[*k].is_string() && job[*k] == done[*k]
+            })
+        {
+            write(&root.join(JOB), done)?;
+        } else {
+            finish(root, &job, Some("Native upgrade interrupted before activation"))?;
+        }
     }
     Ok(())
 }
@@ -229,15 +242,16 @@ pub(crate) fn boot() -> Result<()> {
     let home = base()?;
     let root = PathBuf::from(env::var("QL_DIR")?);
     if env::var_os("QL_RUST_TRIAL").is_none() {
-        if let Some(job) = active(&home)? {
-            let target = slot(&home, &job)?;
+        let committed = active(&home)?;
+        if let Some(job) = committed.as_ref() {
+            let target = slot(&home, job)?;
             if root != target {
-                return launch(&home, Some(&job), false);
+                return launch(&home, Some(job), false);
             }
-            verify_running(&root, &job)?;
+            verify_running(&root, job)?;
         }
         package::recover(&home, &root);
-        return interrupted(&root);
+        return interrupted(&root, committed.as_ref());
     }
     TRIAL.store(true, Ordering::SeqCst);
     let job: Value = serde_json::from_slice(&fs::read(root.join(JOB))?)?;
@@ -260,6 +274,16 @@ pub(crate) fn boot() -> Result<()> {
     }
     Ok(())
 }
+fn activate(home: &Path, root: &Path, job: &Value) -> Result<Value> {
+    if slot(home, job)? != root || job["status"] != "restarting" || job["rust"] != true {
+        return Err("invalid activation ticket".into());
+    }
+    let done = terminal(job, None)?;
+    write(&home.join(SLOTS).join("active.json"), &done)?;
+    write(&root.join(JOB), &done)?;
+    Ok(done)
+}
+
 pub(crate) async fn confirm(control: crate::panel::native::Control) -> Result<()> {
     if !TRIAL.load(Ordering::SeqCst) {
         return Ok(());
@@ -271,16 +295,21 @@ pub(crate) async fn confirm(control: crate::panel::native::Control) -> Result<()
     let home = base()?;
     let old = active_root(&home)?;
     let job: Value = serde_json::from_slice(&fs::read(root.join(JOB))?)?;
-    let done = finish(&root, &job, None)?;
-    write(&home.join(SLOTS).join("active.json"), &done)?;
+    let done = activate(&home, &root, &job)?;
+    // Keep new downloads out until the current slot has the durable state.
+    let _ = write(&old.join(JOB), &done);
     TRIAL.store(false, Ordering::SeqCst);
-    let _ = finish(&old, &job, None);
     Ok(())
 }
 pub(crate) fn rollback(reason: &str) -> Result<()> {
     if TRIAL.load(Ordering::SeqCst) {
         let home = base()?;
         let old = active_root(&home)?;
+        // An error after the pointer rename (including directory fsync)
+        // must never mark the selected binary failed. Cold boot reconciles it.
+        if old == PathBuf::from(env::var("QL_DIR")?) {
+            return Ok(());
+        }
         if let Ok(raw) = fs::read(old.join(JOB))
             && let Ok(job) = serde_json::from_slice::<Value>(&raw)
         {
@@ -289,4 +318,50 @@ pub(crate) fn rollback(reason: &str) -> Result<()> {
         launch(&home, active(&home)?.as_ref(), false)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod activation_tests {
+    use super::*;
+
+    #[test]
+    fn pointer_precedes_completion_and_cold_boot_repairs_only_its_job() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let home = home.path();
+        let job = json!({"rust":true,"id":"11111111-1111-1111-1111-111111111111",
+            "sourceCommit":"abc","backendSha256":"def","status":"restarting"});
+        let root = slot(home, &job)?;
+        fs::create_dir_all(root.join(".tmp"))?;
+        let state = root.join(JOB);
+        let pointer = home.join(SLOTS).join("active.json");
+        let read = || -> Result<Value> { Ok(serde_json::from_slice(&fs::read(&state)?)?) };
+        write(&state, &job)?;
+        fs::create_dir(&pointer)?;
+        assert!(activate(home, &root, &job).is_err());
+        assert_eq!(read()?, job);
+        fs::remove_dir(&pointer)?;
+        interrupted(&root, None)?;
+        assert_eq!(read()?["status"], "failed");
+
+        write(&state, &job)?;
+        let done = terminal(&job, None)?;
+        write(&pointer, &done)?;
+        interrupted(&root, active(home)?.as_ref())?;
+        assert_eq!(read()?, done);
+        interrupted(&root, active(home)?.as_ref())?;
+        assert_eq!(read()?, done);
+
+        for field in ["id","sourceCommit","backendSha256"] {
+            let mut other = job.clone();
+            other[field] = json!("different");
+            write(&state, &other)?;
+            interrupted(&root, Some(&done))?;
+            assert_eq!(read()?["status"], "failed");
+        }
+        write(&state, &job)?;
+        let result = activate(home, &root, &job)?;
+        assert_eq!(active(home)?, Some(result.clone()));
+        assert_eq!(read()?, result);
+        Ok(())
+    }
 }

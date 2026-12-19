@@ -48,9 +48,14 @@ def digest(path):
 
 class Mirror(BaseHTTPRequestHandler):
     def do_GET(self):
-        requests.append(self.path)
-        file = routes.get(self.path)
-        if not file or self.headers["Host"] != "github.com":
+        url = urlsplit(self.path)
+        version = url.path == "/version.yaml"
+        path = url.path if version else self.path
+        requests.append(path)
+        file = routes.get(path)
+        host = "qn.whyour.cn" if version else "github.com"
+        if (not file or self.headers["Host"] != host
+                or version and not (url.query.startswith("t=") and url.query[2:].isdigit())):
             self.send_error(404)
             return
         self.send_response(200)
@@ -58,6 +63,45 @@ class Mirror(BaseHTTPRequestHandler):
         self.end_headers()
         with file.open("rb") as f:
             shutil.copyfileobj(f, self.wfile, 128 * 1024)
+
+
+def check_versions():
+    # Serve both real HTTPS destinations only inside the private network namespace.
+    # The fixture never changes curl flags, trust on the host, or production URLs.
+    version = root / "version.yaml"
+    missing = root / "missing.json"
+    missing.write_text(json.dumps(dict(indexes["current"], packages={})))
+    routes["/version.yaml"] = version
+    results = []
+    link = "https://example.invalid/notes"
+    for remote, available in [("0.0.1", None), ("99.0.0", False), ("99.0.0", True)]:
+        version.write_text(f"version: {remote}\nchangeLog: |\n  first\n  第二行\nchangeLogLink: {link}\n")
+        routes[index_path] = root / "current.json" if available else missing
+        before = len(requests)
+        data = api("system/update-check", "PUT", {})
+        assert data["lastVersion"] == remote and data["lastLogLink"] == link
+        assert data["lastLog"] == "first\n第二行\n"
+        assert data["hasNewVersion"] is (available is True)
+        assert data.get("nativeAvailable") is available
+        assert requests[before:] == ["/version.yaml"] + ([] if available is None else [index_path])
+        results.append(data)
+    version.write_text("version: invalid\n")
+    assert check_status(token) == (200, 400)
+    assert api("system/update-status")["status"] == "idle"
+    return results
+
+
+def check_status(credential):
+    headers = {"X-Platform": "desktop", "Content-Type": "application/json"}
+    if credential:
+        headers["Authorization"] = "Bearer " + credential
+    client = http.client.HTTPConnection("127.0.0.1", 5700, timeout=30)
+    try:
+        client.request("PUT", "/api/system/update-check", "{}", headers)
+        response = client.getresponse()
+        return response.status, json.loads(response.read())["code"]
+    finally:
+        client.close()
 
 
 def wait_job(job, expected):
@@ -119,7 +163,9 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 assert not api("system")["isInitialized"]
 account = dict(username="release", password=secrets.token_hex(12) + "Aa1")
 api("user/init", "PUT", account)
+assert check_status(None) == (401, 401) and not requests
 token = api("user/login", "POST", account)["token"]
+checks = check_versions()
 title = secrets.token_hex(8)
 api("system/config/panel-title", "PUT", dict(panelTitle=title))
 marker = Path("/ql/data/transition.log")
@@ -155,4 +201,4 @@ assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 assert db.execute("SELECT count(*) FROM CronTriggers WHERE cron_id=?", (cron_id,)).fetchone() == (4,)
 server.shutdown()
 print(json.dumps(dict(target=target, branch=branch, isolated=True, history=history,
-                      requests=requests, executions=4, integrity="ok")))
+                      requests=requests, updateChecks=checks, executions=4, integrity="ok")))

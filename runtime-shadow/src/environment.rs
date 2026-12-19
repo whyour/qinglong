@@ -476,7 +476,7 @@ fn run(path: &Path, action: Action, writer: Writer) -> Result<Option<Value>> {
     // behind a burst of list readers. Preserve the original 15 s ceiling.
     db.busy_handler(Some(|attempt| {
         let _busy = crate::timing::start(crate::timing::WriterBusy);
-        crate::readers::wait_for_lock(attempt, Duration::from_secs(15), true)
+        crate::readers::wait_for_writer_lock(attempt, Duration::from_secs(15))
     }))?;
     db.execute_batch("PRAGMA synchronous=EXTRA;")?;
     drop(setup);
@@ -527,8 +527,7 @@ fn run(path: &Path, action: Action, writer: Writer) -> Result<Option<Value>> {
         preload::publish(tx, verify)?;
     } else {
         verify()?;
-        let _commit = crate::timing::start(crate::timing::Commit);
-        tx.commit()?;
+        crate::timing::commit(tx)?;
     }
     Ok(result)
 }
