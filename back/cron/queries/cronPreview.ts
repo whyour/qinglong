@@ -29,6 +29,24 @@ export function previewSchedule(
 }
 
 export function withNextRun<T extends Definition>(cron: T) {
+  // SQLite projections can expose JSON text. Normalize the response without changing the stored row.
+  let extra: unknown = cron.extra_schedules;
+  if (typeof extra === 'string') {
+    try {
+      extra = JSON.parse(extra);
+    } catch {
+      extra = [];
+    }
+  }
+  if (cron.extra_schedules != null) {
+    if (!Array.isArray(extra)) extra = [];
+    else if (extra.some((rule) => typeof rule?.schedule !== 'string')) {
+      extra = extra.filter((rule) => typeof rule?.schedule === 'string');
+    }
+    if (extra !== cron.extra_schedules) {
+      cron = { ...cron, extra_schedules: extra };
+    }
+  }
   let nextRunTime: number | null = null;
   if (
     cron.schedule &&
