@@ -269,7 +269,7 @@ async fn contended_cache_shares_the_wait_limit_and_does_not_bypass_older_reads()
 // keyv lock it may wait for the contending list readers, but it should not
 // then have to wait behind ordinary auth readers holding both narrow slots.
 tokio::task_local! {
-    pub(super) static PROBE_AUTH: ();
+    pub(crate) static PROBE_AUTH: ();
 }
 
 #[derive(Default)]
