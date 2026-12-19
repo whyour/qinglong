@@ -1,0 +1,70 @@
+name: Sync source to GitLab
+
+on:
+  push:
+    branches: [develop, master]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version_tag:
+        description: Sync develop and master, plus this optional version tag (e.g. v2.25.0)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gitlab-source-${{ github.event_name }}-${{ github.ref }}-${{ inputs.version_tag }}
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'whyour/qinglong' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Push and verify source refs
+        shell: bash
+        env:
+          MIRROR_SSH_KEY: ${{ secrets.GITLAB_SSH_PK }}
+          VERSION_TAG: ${{ inputs.version_tag }}
+        run: |
+          set -euo pipefail
+          : "${MIRROR_SSH_KEY:?Missing GITLAB_SSH_PK}"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            refs=(refs/heads/develop refs/heads/master)
+            if [[ -n "$VERSION_TAG" ]]; then
+              if [[ "$VERSION_TAG" != v* ]] || ! git check-ref-format "refs/tags/$VERSION_TAG"; then
+                echo "::error::Expected an existing version tag beginning with v"
+                exit 1
+              fi
+              refs+=("refs/tags/$VERSION_TAG")
+            fi
+          else
+            refs=("$GITHUB_REF")
+          fi
+
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          printf '%s\n' "$MIRROR_SSH_KEY" > "$work/key"
+          unset MIRROR_SSH_KEY
+          # https://docs.gitlab.com/user/gitlab_com/#ssh-known_hosts-entries
+          echo 'gitlab.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAfuCHKVTjquxvt6CM6tdG4SLp1Btn/nOeHHE5UOzRdf' > "$work/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $work/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$work/known_hosts"
+
+          # Fetch live refs even on a rerun. Never check out or execute mirrored code.
+          git init --quiet --bare "$work/source.git"
+          cd "$work/source.git"
+          specs=()
+          for ref in "${refs[@]}"; do
+            specs+=("$ref:$ref")
+          done
+          git fetch --no-tags https://github.com/whyour/qinglong.git "${specs[@]}"
+          mirror=git@gitlab.com:whyour/qinglong.git
+          git push --atomic "$mirror" "${specs[@]}"
+          git ls-remote --exit-code --refs . "${refs[@]}" | sort > "$work/expected"
+          git ls-remote --exit-code --refs "$mirror" "${refs[@]}" | sort > "$work/actual"
+          diff -u "$work/expected" "$work/actual"
+          cat "$work/actual"

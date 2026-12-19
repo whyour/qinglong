@@ -13,6 +13,8 @@ on:
       - 'cli/src/internal/maintenance/panelUpgrade.cjs'
       - 'cli/src/internal/maintenance/nodeRuntime.cjs'
       - '!.github/workflows/cli-package.yml'
+      - '!.github/workflows/sync-gitlab-source.yml'
+      - '!test/back/gitlab-source-sync.test.cjs'
     branches:
       - 'master'
       - 'develop'
@@ -53,24 +55,6 @@ jobs:
   validate:
     if: ${{ !inputs.static_sync_only }}
     uses: ./.github/workflows/validate.yml
-
-  code_gitlab:
-    if: ${{ !inputs.static_sync_only }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-      - name: Push to GitLab
-        run: |
-          set +e
-          mkdir -p ~/.ssh
-          printf '%s\n' "${{ secrets.GITLAB_SSH_PK }}" > ~/.ssh/id_rsa
-          chmod 600 ~/.ssh/id_rsa
-          ssh-keyscan -T 10 gitlab.com >> ~/.ssh/known_hosts 2>/dev/null
-          git remote add gitlab git@gitlab.com:whyour/qinglong.git 2>/dev/null
-          git push --force --all gitlab 2>&1 || echo "::warning::GitLab push failed"
-          git push --force --tags gitlab 2>&1 || echo "::warning::GitLab tags push failed"
 
   build-static:
     if: ${{ !inputs.static_sync_only }}

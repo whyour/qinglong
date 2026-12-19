@@ -11678,3 +11678,28 @@ test('a stale recovery scan cannot settle a command rebound before its transacti
   assert.equal(row.state, 'running');
   assert.equal(row.command_identity, systemOwner(process.pid));
 });
+
+test('cron responses decode JSON text without mutating the stored row', () => {
+  const extra = [{ schedule: '@minutely', id: 27 }];
+  const row = Object.freeze({
+    schedule: '@monthly',
+    extra_schedules: JSON.stringify(extra),
+  });
+  const visible = withNextRun(row);
+  assert.deepEqual(visible.extra_schedules, extra);
+  assert.ok(
+    visible.nextRunTime > Date.now() - 1000 &&
+      visible.nextRunTime <= Date.now() + 60000,
+  );
+  assert.equal(row.extra_schedules, JSON.stringify(extra));
+  for (const raw of ['[]', 'null', '{', '[null,{}]', 1]) {
+    assert.deepEqual(withNextRun({ extra_schedules: raw }).extra_schedules, []);
+  }
+  for (const raw of [[null, ...extra], JSON.stringify([{}, ...extra])]) {
+    const result = withNextRun({ ...row, isDisabled: 1, extra_schedules: raw });
+    assert.deepEqual(result.extra_schedules, extra);
+    assert.equal(result.nextRunTime, null);
+  }
+  assert.equal(withNextRun({ extra_schedules: extra }).extra_schedules, extra);
+  assert.equal(withNextRun({}).extra_schedules, undefined);
+});
