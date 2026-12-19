@@ -26,6 +26,17 @@ fn params(uri: &Uri) -> BTreeMap<String, String> {
         .collect()
 }
 fn upcoming(row: &mut Value, at: i64, cache: &mut BTreeMap<String, Option<i64>>) {
+    // Match develop's withNextRun on older SQLite projections. Never
+    // rewrite the stored definition or relax scheduler validation here.
+    if let Some(extra) = row.get_mut("extra_schedules").filter(|v| !v.is_null()) {
+        if let Value::String(text) = extra {
+            *extra = serde_json::from_str(text).unwrap_or(Value::Null);
+        }
+        match extra {
+            Value::Array(items) => items.retain(|item| item["schedule"].is_string()),
+            _ => *extra = json!([]),
+        }
+    }
     let next = (|| {
         if row["isDisabled"] == 1 || row["saved"] == false {
             return None;
@@ -296,6 +307,9 @@ impl Query {
             pages.push(q.select(&tx, 1, size, 1, Some(count))?);
         }
         tx.commit()?;
+        if size > 100 {
+            crate::readers::wake_writer();
+        }
         pages
             .into_iter()
             .map(Selection::finish)
@@ -366,6 +380,9 @@ impl Query {
         let tx = db.transaction()?;
         let page = self.select(&tx, page, size, width, None)?;
         tx.commit()?;
+        if size > 100 {
+            crate::readers::wake_writer();
+        }
         page.finish()
     }
     fn select(
@@ -441,14 +458,21 @@ impl Query {
         };
         // Only cache fixed shapes. Filter values, view definitions and response
         // data must not accumulate across requests on pooled readers.
-        let rows = if (common || known_count.is_some()) && total.is_some() && size <= 100 {
-            // Count and data must come from one snapshot. Release its shared
-            // lock before JSON, date and calendar work on the usual small pages.
+        // Release the shared lock before converting dates, JSON and
+        // schedules, including dense pages. Keep the existing 1,000-row
+        // materialization bound and avoid caching arbitrary query shapes.
+        let span = size.saturating_mul(width);
+        let rows = if (common || known_count.is_some())
+            && total.is_some()
+            && (1..=500).contains(&size)
+            && (1..=1000).contains(&span)
+        {
             let names: Vec<_> = TASK_COLUMNS.split(',').collect();
             let cells = {
                 let mut stmt = tx.prepare_cached(&sql)?;
                 let mut cursor = stmt.query(params_from_iter(&self.args))?;
-                let mut cells = Vec::new();
+                let capacity = span.min(total.unwrap_or_default()).max(0) as usize;
+                let mut cells = Vec::with_capacity(names.len() * capacity);
                 while let Some(row) = cursor.next()? {
                     for col in 0..names.len() {
                         let raw = row.get_ref(col)?;
@@ -565,6 +589,24 @@ pub(super) async fn list(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_normalizes_legacy_rules_even_for_disabled_tasks() {
+        let valid = json!({"schedule":"* * * * *"});
+        let mut cache = BTreeMap::new();
+        for (extra, expected) in [
+            (Value::Null, Value::Null),
+            (json!([{}, null, valid]), json!([valid])),
+            (json!(json!([valid]).to_string()), json!([valid])),
+            (json!("malformed"), json!([])),
+            (json!({"schedule": 3}), json!([])),
+        ] {
+            let mut row = json!({"isDisabled":1,"extra_schedules":extra});
+            upcoming(&mut row, 0, &mut cache);
+            assert_eq!(row["extra_schedules"], expected);
+            assert!(row["nextRunTime"].is_null());
+        }
+    }
 
     #[test]
     fn single_search_matches_independent_count_and_page() -> rusqlite::Result<()> {

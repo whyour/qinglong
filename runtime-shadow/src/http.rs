@@ -245,9 +245,13 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
         let env_read = retrieval
             && crate::bootstrap::enabled()
             && (route == "/api/envs" || route.starts_with("/api/envs/"));
-        // Preserve the list's original preference phase. Under an exclusive
-        // keyv lock it detects pressure before the mandatory session read.
-        // Both phases still share the same absolute request deadline.
+        // Successful panel list reads do not consume a language extension.
+        // When the pool is full avoid queueing a preference lookup in front
+        // of mandatory authentication. Keep SQLite's lock probe under actual
+        // keyv contention and resolve errors within the same list deadline.
+        let defer_locale = list
+            && state.preferences.slots.available_permits() == 0
+            && crate::readers::CACHE_PRESSURE.observed().is_none();
         let localized = scripts
             || (data && !env_read)
             || crons
@@ -280,14 +284,21 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
             .then(|| Arc::new(crate::timing::Timings::default()));
         let handle = crate::timing::scope(trace.clone(), async {
             let _total = crate::timing::start(crate::timing::Total);
-            if localized {
+            if localized && !defer_locale {
                 let en = english(&state).await;
                 if list {
                     locale = Some(en);
                 }
                 request.extensions_mut().insert(en);
             }
-            next.run(request).await
+            let response = next.run(request).await;
+            if defer_locale
+                && (response.headers().contains_key("x-ql-auth-error")
+                    || response.status() == StatusCode::INTERNAL_SERVER_ERROR)
+            {
+                locale = Some(english(&state).await);
+            }
+            response
         });
         let mut res = if list {
             let end = crate::readers::read_deadline();

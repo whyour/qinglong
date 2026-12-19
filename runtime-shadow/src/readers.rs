@@ -186,7 +186,7 @@ pub(super) fn wait_for_writer_lock(attempt: i32, limit: Duration) -> bool {
     })
 }
 
-fn wake_writer() {
+pub(super) fn wake_writer() {
     if WRITER_WAITING.load(std::sync::atomic::Ordering::Relaxed)
         && let Ok(mut signal) = RELEASED.try_lock()
     {

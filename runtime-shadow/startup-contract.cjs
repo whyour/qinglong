@@ -94,6 +94,17 @@ function children() {
   }
   return found;
 }
+// A cursor at shutdown is the first unadmitted slot, not a trigger.
+function onlineSlots(windows, id, step, end) {
+  const expected = [];
+  for (const { first, stop } of windows) {
+    for (let at = first[id]; at < (stop?.[id] ?? end); at += step) {
+      expected.push(at);
+    }
+  }
+  return expected;
+}
+
 async function legacy(db, rows, one) {
   const ready = async () => {
     const r = await fetch('http://127.0.0.1:5700/api/health', {
@@ -162,7 +173,7 @@ async function legacy(db, rows, one) {
     'legacy settled',
   );
   const end = Date.now();
-  const { since } = JSON.parse(
+  const { since, windows } = JSON.parse(
     fs.readFileSync(root + '/native-cutoff', 'utf8'),
   );
   const all = rows();
@@ -179,8 +190,9 @@ async function legacy(db, rows, one) {
   assert.equal(all.filter((r) => r.cron_id === 202).length, 3);
   const cron = all.filter((r) => r.cron_id === 200);
   const ids = new Set(cron.map((r) => r.id));
-  assert.equal(cron.length, Math.floor(end / 3000) - Math.floor(since / 3000));
-  for (let at = (Math.floor(since / 3000) + 1) * 3000; at <= end; at += 3000) {
+  const expected = onlineSlots(windows, 200, 3000, end + 1);
+  assert.equal(cron.length, expected.length);
+  for (const at of expected) {
     assert.ok(
       ids.has(
         createHash('sha256')
@@ -190,18 +202,16 @@ async function legacy(db, rows, one) {
       'missing slot ' + at,
     );
   }
-  const expectedMinutes = Math.floor(end / 60000) - Math.floor(since / 60000);
   const system = all.filter((r) => r.cron_id === 201);
-  assert.equal(
-    new Set(
-      system.map(
+  assert.deepEqual(
+    system
+      .map(
         (r) =>
           r.scheduled_at ?? Math.floor(r.system_dispatch_at / 60000) * 60000,
-      ),
-    ).size,
-    expectedMinutes,
+      )
+      .sort((a, b) => a - b),
+    onlineSlots(windows, 201, 60000, end + 1),
   );
-  assert.equal(system.length, expectedMinutes);
   assert.equal(
     one(
       "SELECT json_extract(info,'$.cronConcurrency') AS n FROM Auths WHERE type='systemConfig'",
@@ -233,7 +243,7 @@ async function legacy(db, rows, one) {
   );
   fs.writeFileSync(
     root + '/audit.json',
-    JSON.stringify({ since, end, starts, records: audit }),
+    JSON.stringify({ since, end, windows, starts, records: audit }),
   );
   console.log(
     'RETURN_RESULT ' +
@@ -298,7 +308,50 @@ async function probe() {
   assert.equal(current.grpc, undefined);
   assert.equal(fs.existsSync(root + '/config/grpc'), false);
   console.log('ready', cmd, current);
+  const file = root + '/uptime.json';
+  const windows =
+    cmd === 'dual' ? [] : JSON.parse(fs.readFileSync(file, 'utf8'));
+  const cursors = () =>
+    Object.fromEntries(
+      db
+        .prepare(
+          'SELECT cron_id,next_at FROM RustCronCursors WHERE cron_id IN (200,201)',
+        )
+        .all()
+        .map((r) => [r.cron_id, r.next_at]),
+    );
+  const stopped = () => {
+    windows.at(-1).stop = cursors();
+    windows.at(-1).paused = Date.now();
+    fs.writeFileSync(file, JSON.stringify(windows));
+  };
+  const resumed = () => {
+    const previous = windows.at(-1);
+    // A live tick may precede HTTP readiness.
+    const first = cursors();
+    for (const [id, step] of [
+      [200, 3000],
+      [201, 60000],
+    ]) {
+      const bound = previous?.stop[id] ?? 0;
+      const row = one(
+        'SELECT min(scheduled_at) AS at FROM CronTriggers WHERE cron_id=? AND scheduled_at>=?',
+        id,
+        bound,
+      );
+      first[id] = Math.min(first[id], row.at ?? Infinity);
+      assert.equal(first[id] % step, 0);
+      assert.ok(first[id] <= Date.now() + step);
+      if (previous) {
+        const minimum = previous.paused + (cmd === 'verify' ? 5000 : 0);
+        assert.ok(first[id] > minimum, 'offline slot replayed for ' + id);
+      }
+    }
+    windows.push({ first });
+    fs.writeFileSync(file, JSON.stringify(windows));
+  };
   if (cmd === 'dual') {
+    resumed();
     const saved = fs.readFileSync(spool, 'utf8');
     assert.equal(saved.split(external).length, 2);
     const active = saved
@@ -389,6 +442,7 @@ async function probe() {
     assert.equal((await down.json()).data.services.grpc, false);
     assert.equal(children().grpc, undefined);
     console.log('stopped Rust returns 503 without gRPC');
+    stopped();
     process.kill(current.rust, 'SIGKILL');
     fs.unlinkSync(root + '/hold');
     const next = await until(async () => {
@@ -396,6 +450,7 @@ async function probe() {
       return !p.grpc && p.rust !== current.rust && (await ready());
     }, 'native restart');
     console.log('native restart', next);
+    resumed();
     assert.equal(rows().filter((r) => r.cron_id === 202).length, 1);
     await until(drained, 'dual recovery');
     assert.equal(readId('completed'), running);
@@ -408,6 +463,7 @@ async function probe() {
   if (cmd === 'outage') {
     await until(drained, 'quiescence');
     process.kill(current.rust, 'SIGSTOP');
+    stopped();
     // Reproduce the durable image after rename but before the last ACK.
     db.exec(
       'UPDATE RustCronProduction SET pending=installed,installed=original WHERE id=1',
@@ -421,6 +477,9 @@ async function probe() {
     throw Error('power interruption missing');
   }
   assert.equal(cmd, 'verify');
+  resumed();
+  assert.equal(windows.length, 3);
+  assert.ok(windows[2].first[200] > windows[1].stop[200]);
   assert.equal(one('PRAGMA integrity_check').integrity_check, 'ok');
   assert.equal(
     one("SELECT 1 FROM sqlite_master WHERE name='TornWrite'"),
@@ -476,7 +535,7 @@ async function probe() {
     ).next_at;
     assert.ok(end > Date.now() - 500 && end <= Date.now() + step);
     const expected = [];
-    for (let at = (Math.floor(since / step) + 1) * step; at < end; at += step) {
+    for (const at of onlineSlots(windows, id, step, end)) {
       expected.push(
         createHash('sha256')
           .update(JSON.stringify([String(id), 0, rule, at]))
@@ -493,7 +552,7 @@ async function probe() {
     assert.equal(one('SELECT COUNT(*) AS n FROM ' + table).n, 0);
   fs.writeFileSync(
     root + '/native-cutoff',
-    JSON.stringify({ since, launches: starts.length }),
+    JSON.stringify({ since, windows, launches: starts.length }),
   );
   // Rebuild from the latest definitions, never restore the stale command.
   db.exec("UPDATE Crontabs SET command='task restored' WHERE id=201");
