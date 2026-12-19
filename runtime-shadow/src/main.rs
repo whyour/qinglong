@@ -265,13 +265,7 @@ impl Database {
             let _cache_slot = cache_slot;
             if standalone {
                 readers::within_budget(deadline, || {
-                    readers::query(&path, |db| {
-                        if list_cache {
-                            readers::list_cache_read(db, deadline, query)
-                        } else {
-                            query(db)
-                        }
-                    })
+                    readers::query_with_cache_deadline(&path, list_cache.then_some(deadline), query)
                 })
                 .map(PanelJson)
             } else {

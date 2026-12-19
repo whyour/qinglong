@@ -121,8 +121,20 @@ pub(super) fn query<T>(
     path: &Path,
     read: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
 ) -> rusqlite::Result<T> {
+    query_with_cache_deadline(path, None, read)
+}
+
+pub(super) fn query_with_cache_deadline<T>(
+    path: &Path,
+    cache_deadline: Option<Instant>,
+    read: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
     let Some(key) = identity(path) else {
-        return read(&mut super::open(path)?);
+        let mut db = super::open(path)?;
+        return match cache_deadline {
+            Some(end) => list_cache_read(&mut db, end, read),
+            None => read(&mut db),
+        };
     };
     // Neither open, query nor close under the pool mutex. A lease is
     // exclusive to the same blocking worker until its final statement ends.
@@ -132,6 +144,7 @@ pub(super) fn query<T>(
             .rposition(|r| r.path == path && r.identity == key)?;
         idle.remove(index)
     });
+    let fresh = cached.is_none();
     let mut reader = match cached {
         Some(r) => r,
         None => {
@@ -142,7 +155,6 @@ pub(super) fn query<T>(
             {
                 db.busy_handler(Some(retry_read))?;
             }
-            db.pragma_update(None, "cache_size", -256)?;
             Reader {
                 path: path.to_owned(),
                 identity: key,
@@ -150,7 +162,18 @@ pub(super) fn query<T>(
             }
         }
     };
-    let out = read(&mut reader.db)?;
+    // Even PRAGMA cache_size may need the schema lock on a cold connection.
+    // Charge initialization and the actual read to the same lease.
+    let execute = |db: &mut Connection| {
+        if fresh {
+            db.pragma_update(None, "cache_size", -256)?;
+        }
+        read(db)
+    };
+    let out = match cache_deadline {
+        Some(end) => list_cache_read(&mut reader.db, end, execute),
+        None => execute(&mut reader.db),
+    }?;
     if identity(path) != Some(key) {
         return Err(rusqlite::Error::InvalidPath(path.to_owned()));
     }
@@ -255,16 +278,20 @@ mod tests {
             .execute_batch("CREATE TABLE sessions(value);INSERT INTO sessions VALUES(1)")
             .unwrap();
         let outer = Instant::now() + LOCK_TIMEOUT;
-        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
-        within_budget(outer, || {
-            let end = Instant::now() + Duration::from_millis(35);
-            let error = query(&path, |db| list_cache_read(db, end, current)).unwrap_err();
-            assert_eq!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy));
-            assert!(Instant::now() < end + Duration::from_secs(1));
-            assert_eq!(DEADLINE.get(), Some(outer));
-        });
-        writer.execute_batch("UPDATE sessions SET value=2;COMMIT").unwrap();
-        assert_eq!(query(&path, current).unwrap(), 2);
+        for value in [2, 3] {
+            // The first pass starts cold. The successful read after releasing
+            // the lock returns a connection for the second pass.
+            writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+            within_budget(outer, || {
+                let end = Instant::now() + Duration::from_millis(35);
+                let error = query_with_cache_deadline(&path, Some(end), current).unwrap_err();
+                assert_eq!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy));
+                assert!(Instant::now() < end + Duration::from_secs(1));
+                assert_eq!(DEADLINE.get(), Some(outer));
+            });
+            writer.execute_batch("UPDATE sessions SET value=value+1;COMMIT").unwrap();
+            assert_eq!(query_with_cache_deadline(&path, Some(outer), current).unwrap(), value);
+        }
         assert_eq!(DEADLINE.get(), None);
     }
 
