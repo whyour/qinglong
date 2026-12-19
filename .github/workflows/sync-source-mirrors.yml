@@ -1,0 +1,149 @@
+name: Sync source mirrors
+
+on:
+  push:
+    branches: [develop, master]
+    tags: ['v*']
+  schedule:
+    - cron: '23 19 * * *'
+  workflow_dispatch:
+    inputs:
+      audit_only:
+        description: Compare both branches and all version tags without writing
+        type: boolean
+        default: false
+      branch:
+        description: Source branch to mirror
+        type: choice
+        options: [develop, master]
+        default: develop
+      version_tag:
+        description: Also mirror this version tag (e.g. v2.25.0)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: source-mirrors-${{ inputs.audit_only }}-${{ inputs.branch }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.version_tag }}
+  cancel-in-progress: false
+
+env:
+  SOURCE_BRANCH: ${{ inputs.branch || 'develop' }}
+  VERSION_TAG: ${{ inputs.version_tag }}
+
+jobs:
+  gitlab:
+    if: github.repository == 'whyour/qinglong' && github.event_name != 'schedule' && !inputs.audit_only && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Push and verify source refs
+        shell: bash
+        env:
+          MIRROR_SSH_KEY: ${{ secrets.GITLAB_SSH_PK }}
+        run: |
+          set -euo pipefail
+          : "${MIRROR_SSH_KEY:?Missing GITLAB_SSH_PK}"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            [[ "$SOURCE_BRANCH" == develop || "$SOURCE_BRANCH" == master ]] || exit 1
+            refs=("refs/heads/$SOURCE_BRANCH")
+            if [[ -n "$VERSION_TAG" ]]; then
+              if [[ "$VERSION_TAG" != v* ]] || ! git check-ref-format "refs/tags/$VERSION_TAG"; then
+                echo "::error::Expected an existing version tag beginning with v"
+                exit 1
+              fi
+              refs+=("refs/tags/$VERSION_TAG")
+            fi
+          else
+            refs=("$GITHUB_REF")
+          fi
+
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          printf '%s\n' "$MIRROR_SSH_KEY" > "$work/key"
+          unset MIRROR_SSH_KEY
+          # https://docs.gitlab.com/user/gitlab_com/#ssh-known_hosts-entries
+          echo 'gitlab.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAfuCHKVTjquxvt6CM6tdG4SLp1Btn/nOeHHE5UOzRdf' > "$work/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $work/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$work/known_hosts"
+
+          # Fetch live refs even on a rerun. Never check out or execute mirrored code.
+          git init --quiet --bare "$work/source.git"
+          cd "$work/source.git"
+          specs=()
+          for ref in "${refs[@]}"; do
+            specs+=("$ref:$ref")
+          done
+          git fetch --no-tags https://github.com/whyour/qinglong.git "${specs[@]}"
+          mirror=git@gitlab.com:whyour/qinglong.git
+          git push --atomic "$mirror" "${specs[@]}"
+          git ls-remote --exit-code --refs . "${refs[@]}" | sort > "$work/expected"
+          git ls-remote --exit-code --refs "$mirror" "${refs[@]}" | sort > "$work/actual"
+          diff -u "$work/expected" "$work/actual"
+          cat "$work/actual"
+
+  gitee:
+    if: github.repository == 'whyour/qinglong' && github.event_name != 'schedule' && !inputs.audit_only && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    permissions:
+      # Only for the fallback notification on the GitHub gitee-sync-trigger branch.
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: develop
+          persist-credentials: false
+          sparse-checkout: scripts/wait-for-mirror.sh
+          sparse-checkout-cone-mode: false
+      - name: Verify Gitee pull mirror and notify on lag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QL_MIRROR_NOTIFY_REPO: whyour/qinglong
+          QL_MIRROR_NOTIFY_ON_START: 'false'
+        run: |
+          set -euo pipefail
+          source_url=https://github.com/whyour/qinglong.git
+          mirror_url=https://gitee.com/whyour/qinglong.git
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            [[ "$SOURCE_BRANCH" == develop || "$SOURCE_BRANCH" == master ]] || exit 1
+            if [[ -n "$VERSION_TAG" ]]; then
+              if [[ "$VERSION_TAG" != v* ]] || ! git check-ref-format "refs/tags/$VERSION_TAG"; then
+                echo "::error::Expected an existing version tag beginning with v"
+                exit 1
+              fi
+            fi
+            bash scripts/wait-for-mirror.sh "$source_url" "$mirror_url" "$SOURCE_BRANCH" branch
+            if [[ -n "$VERSION_TAG" ]]; then
+              bash scripts/wait-for-mirror.sh "$source_url" "$mirror_url" "$VERSION_TAG" tag
+            fi
+          else
+            bash scripts/wait-for-mirror.sh "$source_url" "$mirror_url" "$GITHUB_REF_NAME" "$GITHUB_REF_TYPE"
+          fi
+
+  audit:
+    if: github.repository == 'whyour/qinglong' && (github.event_name == 'schedule' || inputs.audit_only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [gitlab.com, gitee.com]
+    steps:
+      - name: Compare published branches and all version tags without writing
+        shell: bash
+        env:
+          MIRROR_HOST: ${{ matrix.host }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C GIT_TERMINAL_PROMPT=0
+          refs=(refs/heads/develop refs/heads/master 'refs/tags/v*')
+          git ls-remote --exit-code --refs https://github.com/whyour/qinglong.git "${refs[@]}" | sort > expected
+          git ls-remote --exit-code --refs "https://$MIRROR_HOST/whyour/qinglong.git" "${refs[@]}" | sort > actual
+          for branch in develop master; do
+            grep -q "[[:space:]]refs/heads/$branch$" expected || { echo "::error::Missing source branch $branch"; exit 1; }
+          done
+          diff -u expected actual

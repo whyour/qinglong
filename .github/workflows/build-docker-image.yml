@@ -13,8 +13,8 @@ on:
       - 'cli/src/internal/maintenance/panelUpgrade.cjs'
       - 'cli/src/internal/maintenance/nodeRuntime.cjs'
       - '!.github/workflows/cli-package.yml'
-      - '!.github/workflows/sync-gitlab-source.yml'
-      - '!test/back/gitlab-source-sync.test.cjs'
+      - '!.github/workflows/sync-source-mirrors.yml'
+      - '!test/back/source-mirrors.test.cjs'
     branches:
       - 'master'
       - 'develop'
@@ -141,34 +141,15 @@ jobs:
           ssh-keyscan -T 10 gitlab.com >> ~/.ssh/known_hosts 2>/dev/null
           bash scripts/sync-static.sh git@gitlab.com:whyour/qinglong-static.git "$STATIC_BRANCH" "$STATIC_REF_TYPE"
 
-  verify-gitee-mirrors:
+  verify-static-gitee:
     needs: build-static
     runs-on: ubuntu-latest
     timeout-minutes: 14
     permissions:
-      contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        repository: [qinglong, qinglong-static]
+      contents: read
     steps:
       - uses: actions/checkout@v6
-      # Gitee Pull mirrors and GitHub push webhooks own synchronization.
-      # Verification runs alongside Docker builds and needs no Gitee credentials.
-      - name: Wait for Gitee Pull mirror
-        if: ${{ matrix.repository == 'qinglong' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          QL_MIRROR_NOTIFY_REPO: whyour/qinglong
-          MIRROR_REPOSITORY: ${{ matrix.repository }}
-          MIRROR_REF: ${{ github.ref_name }}
-          MIRROR_REF_TYPE: ${{ github.ref_type }}
-          QL_MIRROR_INCLUDE_VERSION_BRANCH: ${{ matrix.repository == 'qinglong-static' }}
-          QL_MIRROR_NOTIFY_ON_START: 'false'
-        run: |
-          bash scripts/wait-for-mirror.sh "https://github.com/whyour/$MIRROR_REPOSITORY.git" "https://gitee.com/whyour/$MIRROR_REPOSITORY.git" "$MIRROR_REF" "$MIRROR_REF_TYPE"
       - name: Notify and wait for Gitee static mirror
-        if: ${{ matrix.repository == 'qinglong-static' }}
         env:
           GH_TOKEN: ${{ secrets.API_TOKEN }}
           QL_MIRROR_NOTIFY_REPO: whyour/qinglong-static
