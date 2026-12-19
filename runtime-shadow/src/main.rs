@@ -221,6 +221,53 @@ async fn standalone_read_pressure_stays_bounded() {
     }
 }
 
+// Other keyv readers can use a free database slot normally. If both list
+// permits are occupied they must join the same FIFO. Bypassing it races
+// the very same locked file and can exhaust the SQLite timeout first.
+async fn cache_slot(
+    slots: &Arc<Semaphore>,
+    waiting: &Semaphore,
+    list: bool,
+    deadline: std::time::Instant,
+) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, ReadRefusal> {
+    if !list && slots.available_permits() > 0 {
+        return Ok(None);
+    }
+    read_slot(
+        slots.clone(),
+        Some(waiting),
+        deadline.saturating_duration_since(std::time::Instant::now()),
+    )
+    .await
+    .map(Some)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn contended_cache_shares_the_wait_limit_and_does_not_bypass_older_reads() {
+    let slots = Arc::new(Semaphore::new(2));
+    let waiting = Semaphore::new(2);
+    let end = std::time::Instant::now() + Duration::from_secs(1);
+    let acquire = |list| cache_slot(&slots, &waiting, list, end);
+    assert!(acquire(false).await.unwrap().is_none());
+    let first = acquire(true).await.unwrap().unwrap();
+    let second = acquire(true).await.unwrap().unwrap();
+    let mut older = Box::pin(acquire(true));
+    let mut profile = Box::pin(acquire(false));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(older.as_mut().poll(&mut cx).is_pending());
+    assert!(profile.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(acquire(false).await.unwrap_err(), ReadRefusal::QueueFull);
+    drop(first);
+    assert!(profile.as_mut().poll(&mut cx).is_pending());
+    let held = older.await.unwrap().unwrap();
+    drop(second);
+    drop(profile.await.unwrap().unwrap());
+    drop(held);
+    assert_eq!(waiting.available_permits(), 2);
+    assert_eq!(slots.available_permits(), 2);
+}
+
 impl Database {
     async fn read<F>(&self, query: F) -> ApiResult
     where
@@ -231,24 +278,17 @@ impl Database {
         static WAITING: Semaphore = Semaphore::const_new(256);
         let standalone = bootstrap::enabled();
         let deadline = readers::read_deadline();
-        let list_cache = standalone
-            && readers::LIST_DEADLINE.try_with(|_| ()).is_ok()
-            && self.path.file_name().is_some_and(|name| name == "keyv.sqlite");
+        let keyv = standalone && self.path.file_name().is_some_and(|name| name == "keyv.sqlite");
+        let list_cache = keyv && readers::LIST_DEADLINE.try_with(|_| ()).is_ok();
         // List authentication must not pin all four blocking readers when
         // keyv is locked. Both acquisitions share WAITING and the absolute
         // deadline. Take the narrower permit first, without holding a DB slot.
         static LIST_CACHE: std::sync::LazyLock<Arc<Semaphore>> =
             std::sync::LazyLock::new(|| Arc::new(Semaphore::new(2)));
-        let cache_slot = if list_cache {
-            Some(
-                read_slot(
-                    LIST_CACHE.clone(),
-                    Some(&WAITING),
-                    deadline.saturating_duration_since(std::time::Instant::now()),
-                )
+        let cache_slot = if keyv {
+            cache_slot(&LIST_CACHE, &WAITING, list_cache, deadline)
                 .await
-                .map_err(|reason| reason.status(std::any::type_name::<F>()))?,
-            )
+                .map_err(|reason| reason.status(std::any::type_name::<F>()))?
         } else {
             None
         };
