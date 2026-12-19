@@ -245,9 +245,12 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
         let env_read = retrieval
             && crate::bootstrap::enabled()
             && (route == "/api/envs" || route.starts_with("/api/envs/"));
+        // Preserve the list's original preference phase. Under an exclusive
+        // keyv lock it detects pressure before the mandatory session read.
+        // Both phases still share the same absolute request deadline.
         let localized = scripts
             || (data && !env_read)
-            || (crons && !list)
+            || crons
             || matches!(
                 route,
                 "/api/auth/token" | "/open/auth/token" | "/open/auth/token/"
@@ -279,18 +282,12 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
             let _total = crate::timing::start(crate::timing::Total);
             if localized {
                 let en = english(&state).await;
+                if list {
+                    locale = Some(en);
+                }
                 request.extensions_mut().insert(en);
             }
-            let response = next.run(request).await;
-            // The native list consumes no language extension. Resolve error
-            // text inside its existing deadline, never on a successful read.
-            if list
-                && (response.headers().contains_key("x-ql-auth-error")
-                    || response.status() == StatusCode::INTERNAL_SERVER_ERROR)
-            {
-                locale = Some(english(&state).await);
-            }
-            response
+            next.run(request).await
         });
         let mut res = if list {
             let end = crate::readers::read_deadline();

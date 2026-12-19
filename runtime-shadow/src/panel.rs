@@ -480,7 +480,12 @@ async fn authenticate(
     // Only combine initial list reads when all slots are occupied. Leave
     // probes, writes, other routes and post-query revocation checks independent.
     let (shared, direct);
-    let result = if list && sessions.db.slots.available_permits() == 0 {
+    // Once SQLite reports a lock, keep the existing per-reader admission
+    // path. A single busy session read must not fail an entire waiting group.
+    let result = if list
+        && sessions.db.slots.available_permits() == 0
+        && crate::readers::CACHE_PRESSURE.observed().is_none()
+    {
         shared = sessions.queued_list_snapshot().await;
         shared.as_deref()
     } else {
