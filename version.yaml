@@ -1,6 +1,6 @@
 version: 2.25.0
-changeLogLink: https://github.com/whyour/qinglong/blob/master/docs/releases/2.25.0.md
-publishTime: '2026-12-19 03:41:27'
+changeLogLink: https://github.com/whyour/qinglong/blob/v2.25.0/docs/releases/2.25.0.md
+publishTime: '2026-12-20 01:00:20'
 changeLog: |
   自 v2.24.0 以来的更新
 
@@ -31,7 +31,7 @@ changeLog: |
   • 限制高开销接口、配置保存频率及仪表盘趋势范围。隐藏服务端错误细节，加强升级包和离线安装校验。
 
   CLI 与构建
-  • 配套远程 CLI 改进跨平台配置，支持显式允许指定 HTTP 连接。支持按触发 ID 等待执行及查日志、查询调度异常与每日结果、文件分页和依赖复查。
+  • 远程 CLI 源码新增指定 HTTP 连接授权、按触发 ID 等待和查日志、调度异常与每日结果查询、文件分页和依赖复查。CLI 独立发布，npm 版 0.1.4 尚不包含这些功能。
   • 保留 Umi Max，改用 utoopack 构建，修复编辑器资源路径与压缩输出。修复 Node.js 24 开发冷启动。
   • 更新 SQLite、tar、Umi、CodeMirror、protobufjs、semver 等依赖。统一镜像构建版本，完善 npm 安装和升级验证。
 
