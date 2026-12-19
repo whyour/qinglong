@@ -217,7 +217,8 @@ test('static backfill uses existing snapshots and skips all source, build and im
   assert.equal(sync.env.STATIC_REF_TYPE, '${{ inputs.static_ref_type }}');
   assert.match(sync.run, /bash scripts\/sync-static.sh/);
   assert.doesNotMatch(sync.run, /publish-static|docker|pub.sh/);
-  for (const name of ['validate', 'code_gitlab', 'build-static'])
+  assert.equal(workflow.jobs.code_gitlab, undefined);
+  for (const name of ['validate', 'build-static'])
     assert.match(workflow.jobs[name].if, /!inputs.static_sync_only/);
   // Downstream jobs require the skipped build; none bypass dependency failures.
   for (const name of [
