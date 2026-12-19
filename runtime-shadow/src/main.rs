@@ -230,7 +230,10 @@ impl Database {
         // connections. Keep the queue bounded even under an indefinite lock.
         static WAITING: Semaphore = Semaphore::const_new(256);
         let standalone = bootstrap::enabled();
-        let deadline = std::time::Instant::now() + readers::LOCK_TIMEOUT;
+        let deadline = readers::read_deadline();
+        let list_cache = standalone
+            && readers::LIST_DEADLINE.try_with(|_| ()).is_ok()
+            && self.path.file_name().is_some_and(|name| name == "keyv.sqlite");
         let slot = read_slot(
             self.slots.clone(),
             standalone.then_some(&WAITING),
@@ -242,7 +245,16 @@ impl Database {
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
             if standalone {
-                readers::within_budget(deadline, || readers::query(&path, query)).map(PanelJson)
+                readers::within_budget(deadline, || {
+                    readers::query(&path, |db| {
+                        if list_cache {
+                            readers::list_cache_read(db, deadline, query)
+                        } else {
+                            query(db)
+                        }
+                    })
+                })
+                .map(PanelJson)
             } else {
                 open(&path).and_then(|mut db| query(&mut db)).map(PanelJson)
             }

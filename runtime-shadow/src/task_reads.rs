@@ -16,7 +16,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, LazyLock, Mutex},
 };
-use tokio::sync::{OnceCell, Semaphore, watch};
+use tokio::sync::{OnceCell, Semaphore, oneshot, watch};
 
 #[derive(Clone, Eq, PartialEq, Hash)]
 struct Key {
@@ -152,8 +152,12 @@ impl Searches {
 struct Flight {
     sender: watch::Sender<Result>,
     searches: Option<Searches>,
+    // None means the group owns a reader. Waiting groups live only in PENDING.
+    turn: Option<oneshot::Sender<()>>,
+    arrival: u64,
+    last_turn: u64,
 }
-type Flights = Mutex<HashMap<Key, Flight>>;
+type Flights = Mutex<Pending>;
 static PENDING: LazyLock<Flights> = LazyLock::new(Mutex::default);
 // Followers own no connection, blocking thread or independent response buffer.
 // Limit distinct work separately so a busy list cannot take all four DB readers.
@@ -164,15 +168,104 @@ pub(crate) fn list_backlog() -> bool {
     CLIENTS.available_permits() <= MAX_CLIENTS - 32
 }
 
-static RUNNING: Semaphore = Semaphore::const_new(2);
+const READERS: usize = 2;
 const GROUPS: usize = 64;
+
+// Fairness only controls execution order. Never use this coarse comparison to
+// share data: joins above/below still require the complete Key and search term.
+fn same_lane(left: &Key, right: &Key) -> bool {
+    left.session == right.session
+        && left.platform == right.platform
+        && left.database == right.database
+        && match (&left.query, &right.query) {
+            (QueryKey::Searches(a, _), QueryKey::Searches(b, _)) => a == b,
+            (QueryKey::Window(a, _), QueryKey::Window(b, _)) => {
+                a.get("size") == b.get("size")
+                    && a.contains_key("searchValue") == b.contains_key("searchValue")
+            }
+            (QueryKey::Exact(_), QueryKey::Exact(_)) => true,
+            _ => false,
+        }
+}
+
+type Pending = HashMap<Key, Flight>;
+
+fn reserve(
+    pending: &mut Pending,
+    key: &Key,
+    sender: watch::Sender<Result>,
+    searches: Option<Searches>,
+) -> Option<oneshot::Receiver<()>> {
+    if pending.len() >= GROUPS {
+        return None;
+    }
+    // A single burst must leave room for unrelated work. Identical queries
+    // have already joined their group and do not consume a reservation.
+    let mut peers = pending.iter().filter(|(k, _)| same_lane(k, key));
+    let peer = peers.next();
+    if pending.len() >= GROUPS - READERS && peer.is_some() && peers.count() >= GROUPS / 2 - 1 {
+        return None;
+    }
+    let stamp = next_stamp(pending);
+    let last_turn = peer.map_or(stamp, |(_, item)| item.last_turn);
+    let (tx, rx) = oneshot::channel();
+    pending.insert(
+        key.clone(),
+        Flight {
+            sender,
+            searches,
+            turn: Some(tx),
+            arrival: stamp,
+            last_turn,
+        },
+    );
+    if pending.len() <= READERS {
+        dispatch(pending);
+    }
+    Some(rx)
+}
+
+// Both counters are relative to the live set, under the same mutex.
+fn next_stamp(pending: &Pending) -> u64 {
+    pending
+        .values()
+        .map(|f| f.arrival.max(f.last_turn))
+        .max()
+        .unwrap_or(0)
+        + 1
+}
+
+fn dispatch(pending: &mut Pending) {
+    // Least recently served lane first, FIFO within it. A new lane starts
+    // at the back, so a stream of newcomers cannot starve an existing lane.
+    let Some(key) = pending
+        .iter()
+        .filter(|(_, f)| f.turn.is_some())
+        .min_by_key(|(_, f)| (f.last_turn, f.arrival))
+        .map(|(k, _)| k.clone())
+    else {
+        return;
+    };
+    let stamp = next_stamp(pending);
+    for (k, item) in pending.iter_mut() {
+        if same_lane(k, &key) {
+            item.last_turn = stamp;
+        }
+    }
+    // If the receiver just cancelled, its Registration still owns the slot
+    // and will pass it on when dropped.
+    let _ = pending.get_mut(&key).unwrap().turn.take().unwrap().send(());
+}
 
 struct Registration(Option<Key>);
 
 impl Registration {
     fn seal(&mut self) {
         if let Some(key) = self.0.take() {
-            PENDING.lock().unwrap().remove(&key);
+            let mut pending = PENDING.lock().unwrap();
+            if pending.remove(&key).is_some_and(|f| f.turn.is_none()) {
+                dispatch(&mut pending);
+            }
         }
     }
 }
@@ -218,29 +311,20 @@ where
     } else {
         None
     };
-    if pending.len() >= GROUPS {
-        return None;
-    }
     let (sender, receiver) = watch::channel(None);
-    pending.insert(
-        key.clone(),
-        Flight {
-            sender: sender.clone(),
-            searches,
-        },
-    );
+    let turn = reserve(&mut pending, &key, sender.clone(), searches)?;
     drop(pending);
     let mut entry = Registration(Some(key));
-    let end = tokio::time::Instant::now() + crate::readers::LOCK_TIMEOUT;
+    let end = crate::readers::read_deadline();
     tokio::spawn(async move {
         let job = async {
-            let _permit = RUNNING.acquire().await.ok()?;
-            read.await
+            turn.await.ok()?;
+            crate::readers::LIST_DEADLINE.scope(end, read).await
         };
         let result = tokio::select! {
             biased;
             _ = sender.closed() => None,
-            page = tokio::time::timeout_at(end, job) => page.ok().flatten(),
+            page = tokio::time::timeout_at(end.into(), job) => page.ok().flatten(),
         };
         entry.seal();
         sender.send_replace(result.map(|page| (page, Arc::new(OnceCell::new()))));
@@ -269,8 +353,7 @@ pub(super) async fn list(
     };
     let raw = request.uri().query().unwrap_or_default();
     let mut search = None;
-    let (query, index) = match (RUNNING.available_permits() == 0
-        || PENDING.lock().unwrap().len() >= 2)
+    let (query, index) = match (PENDING.lock().unwrap().len() >= READERS)
         .then(|| Window::parse(raw))
         .flatten()
     {
@@ -397,6 +480,36 @@ mod tests {
             platform: "desktop",
             query: QueryKey::Exact(query.to_owned()),
         }
+    }
+
+    #[test]
+    fn busy_lane_leaves_capacity_and_rotates_before_its_tail() {
+        let mut set = Pending::new();
+        let lane = |size, slot| {
+            let mut item = key("");
+            item.query = QueryKey::Searches(size, slot);
+            item
+        };
+        let add = |set: &mut Pending, key: Key| reserve(set, &key, watch::channel(None).0, None);
+        let mut hot: Vec<_> = (0..GROUPS - READERS)
+            .map(|i| add(&mut set, lane(500, i)).unwrap())
+            .collect();
+        assert!(add(&mut set, lane(500, GROUPS)).is_none());
+        let mut small = add(&mut set, lane(20, 0)).unwrap();
+        let mut page = add(&mut set, key("ordinary")).unwrap();
+        assert!(add(&mut set, lane(10, 0)).is_none());
+        assert_eq!(set.len(), GROUPS);
+        for i in 0..3 {
+            hot[i].try_recv().unwrap();
+            set.remove(&lane(500, i));
+            dispatch(&mut set);
+        }
+        small.try_recv().unwrap();
+        page.try_recv().unwrap();
+        assert!(hot[3].try_recv().is_err());
+        set.remove(&lane(20, 0));
+        dispatch(&mut set);
+        hot[3].try_recv().unwrap();
     }
 
     #[test]

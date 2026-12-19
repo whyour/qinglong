@@ -30,6 +30,35 @@ static IDLE: Mutex<VecDeque<Reader>> = Mutex::new(VecDeque::new());
 // on their original timeouts.
 pub(super) const LOCK_TIMEOUT: Duration = Duration::from_secs(8);
 
+// The list handler and its detached group leader share one absolute deadline.
+// No task-local value is inherited by a different request or a blocking thread.
+tokio::task_local! {
+    pub(super) static LIST_DEADLINE: Instant;
+}
+
+pub(super) fn read_deadline() -> Instant {
+    LIST_DEADLINE
+        .try_with(|end| *end)
+        .unwrap_or_else(|_| Instant::now() + LOCK_TIMEOUT)
+}
+
+// A pooled handle must never keep a short timeout for its next lease. A failed
+// read is discarded by query(), so only a successful read needs restoration.
+pub(super) fn list_cache_read<T>(
+    db: &mut Connection,
+    deadline: Instant,
+    read: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining >= super::READ_BUSY_TIMEOUT {
+        return read(db);
+    }
+    db.busy_timeout(remaining)?;
+    let value = read(db)?;
+    db.busy_timeout(super::READ_BUSY_TIMEOUT)?;
+    Ok(value)
+}
+
 thread_local! {
     static DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
@@ -194,6 +223,22 @@ mod tests {
             writer.execute_batch("COMMIT").unwrap();
             assert_eq!(read.join().unwrap().unwrap(), 2);
         });
+    }
+
+    #[tokio::test]
+    async fn list_deadline_is_scoped_and_cache_timeout_is_restored() {
+        let end = Instant::now() + Duration::from_millis(75);
+        LIST_DEADLINE.scope(end, async {
+            assert_eq!(read_deadline(), end);
+            let mut db = Connection::open_in_memory().unwrap();
+            db.busy_timeout(super::super::READ_BUSY_TIMEOUT).unwrap();
+            let timeout = |db: &mut Connection| {
+                db.query_row("PRAGMA busy_timeout", [], |row| row.get::<_, u64>(0))
+            };
+            assert!(list_cache_read(&mut db, end, timeout).unwrap() <= 75);
+            assert_eq!(timeout(&mut db).unwrap(), super::super::READ_BUSY_TIMEOUT.as_millis() as u64);
+        }).await;
+        assert!(read_deadline() > end);
     }
 
     #[test]

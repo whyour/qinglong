@@ -238,7 +238,12 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
             return StatusCode::BAD_REQUEST.into_response();
         };
         *request.uri_mut() = uri;
-        if scripts
+        // A list can otherwise spend a full queue budget on preferences, then
+        // another on authentication, then a third on the query and revocation.
+        // Only the side-effect-free panel list is cancellable at this boundary.
+        let list = retrieval && route == "/api/crons" && crate::bootstrap::enabled();
+        let mut locale = None;
+        let localized = scripts
             || data
             || crons
             || matches!(
@@ -259,18 +264,38 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
                         | "/open/system/notify"
                 ))
             || (matches!(*request.method(), Method::PUT | Method::DELETE)
-                && request.uri().path() == "/api/user/ip-blacklist")
-        {
-            request.extensions_mut().insert(english(&state).await);
-        }
+                && request.uri().path() == "/api/user/ip-blacklist");
         // Import uses GET for a write. Preserve HEAD so its non-mutating
         // handler can authorize the probe without invoking crontab.
         if head && !matches!(route, "/api/crons/import" | "/open/crons/import") {
             *request.method_mut() = Method::GET;
         }
-        let mut res = next.run(request).await;
+        let handle = async {
+            if localized {
+                let en = english(&state).await;
+                if list {
+                    locale = Some(en);
+                }
+                request.extensions_mut().insert(en);
+            }
+            next.run(request).await
+        };
+        let mut res = if list {
+            let end = crate::readers::read_deadline();
+            let read = crate::readers::LIST_DEADLINE.scope(end, handle);
+            tokio::time::timeout_at(end.into(), read)
+                .await
+                .unwrap_or_else(|_| {
+                    (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "1")]).into_response()
+                })
+        } else {
+            handle.await
+        };
         if let Some(reason) = res.headers_mut().remove("x-ql-auth-error") {
-            let en = english(&state).await;
+            let en = match locale {
+                Some(en) => en,
+                None => english(&state).await,
+            };
             let msg = match (reason.to_str().unwrap_or(""), en) {
                 ("credentials_required", true) => "Please login first",
                 ("credentials_required", false) => "请先登录",
@@ -292,7 +317,11 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
                 .get::<panel::scripts::HistoryError>()
                 .is_none()
         {
-            let msg = if english(&state).await {
+            let en = match locale {
+                Some(en) => en,
+                None => english(&state).await,
+            };
+            let msg = if en {
                 "Unknown error"
             } else {
                 "未知错误"
