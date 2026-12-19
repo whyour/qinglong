@@ -229,24 +229,23 @@ impl Timers {
                         .ok_or_else(|| format!("invalid cron for task {id} rule {i}"))?;
                     result.parsed.insert(rule.clone(), parsed);
                 }
+                // A durable cursor records admission, not permission to replay
+                // downtime. Only an explicit Node handoff bridges the transfer
+                // interval. A normal restart arms the first future occurrence.
                 let next = cursors
                     .get(&(id, i))
                     .copied()
                     .filter(|_| previous.tasks.get(&id) == Some(&task))
                     .or_else(|| {
+                        let start = restore.boundary?;
                         restore
                             .slots
                             .get(&(id, i))
                             .filter(|(r, v, _)| r == rule && *v == task.revision)
                             .map(|s| s.2)
+                            .or_else(|| result.parsed[rule].next(start.max(task.revision)))
                     })
-                    .or_else(|| {
-                        result.parsed[rule].next(
-                            restore
-                                .boundary
-                                .map_or(at, |start| start.max(task.revision)),
-                        )
-                    })
+                    .or_else(|| result.parsed[rule].next(at))
                     .ok_or_else(|| format!("no next slot for task {id} rule {i}"))?;
                 if durable::enabled() {
                     durable::save(tx, &task, i, next, &tz)?;
@@ -256,23 +255,23 @@ impl Timers {
             result.tasks.insert(id, task);
         }
         queue::restore(tx, &result.tasks, &previous.tasks, scope, owner, at)?;
+        // Already-admitted work is recovered above independently of the
+        // look-back setting. Unobserved slots are only considered at startup.
+        if !initial || restore.boundary.is_some() {
+            return Ok(result);
+        }
         for task in result.tasks.values() {
-            if previous.tasks.get(&task.id) == Some(task) || task.catchup == 0 || task.revision == 0
-            {
+            if task.catchup == 0 || task.revision == 0 {
                 continue;
             }
             for (index, rule) in task.rules.iter().enumerate() {
-                if restore
-                    .slots
-                    .get(&(task.id, index))
-                    .is_some_and(|(r, v, _)| r == rule && *v == task.revision)
-                    || restore.boundary.is_some()
-                {
-                    continue;
-                }
-                if let Some(slot) =
-                    result.parsed[rule].latest(task.revision.max(at - task.catchup), at)
-                {
+                let since = task.revision.max(at - task.catchup);
+                if let Some(slot) = result.parsed[rule].latest(since, at) {
+                    if restore.slots.get(&(task.id, index)).is_some_and(|(r, v, next)| {
+                        r == rule && *v == task.revision && *next > slot
+                    }) {
+                        continue;
+                    }
                     queue::publish(
                         tx,
                         task,

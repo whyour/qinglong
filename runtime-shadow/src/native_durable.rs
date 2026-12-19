@@ -177,7 +177,9 @@ impl Resume {
                 )
                 .optional()?;
             tx.execute("UPDATE RustCronTransfer SET phase='active' WHERE id=1", [])?;
-            since
+            // Standalone startup also fences crond. Its persistent fencing
+            // timestamp is not the start of a live scheduler handoff.
+            since.filter(|_| env::var("QL_RUST_CRON_HANDOFF").as_deref() == Ok("node"))
         } else {
             None
         };

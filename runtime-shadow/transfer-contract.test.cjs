@@ -377,44 +377,38 @@ test(
       );
     };
     await scenario(
-      'Downtime beyond queue capacity replays every second exactly once through a second kill',
+      'A zero catch-up window skips offline slots across two deaths without losing live ticks',
       async () => {
-        const live = await created(rule);
+        const live = await api('POST', '', {
+          command: 'task probe',
+          schedule: rule,
+          catchup_seconds: 0,
+        });
         await done(live.id, 1);
-        await stop('SIGKILL');
-        const first = (await records(live.id))[0].scheduled_at;
-        const saved = await next(live.id);
-        // Re-read an already committed slot, as when the old owner also
-        // published during a lost acknowledgement. It must not run again.
-        await sql('UPDATE RustCronCursors SET next_at=$1 WHERE cron_id=$2', [
-          first,
-          live.id,
-        ]);
-        await sleep(8200);
-        await block(live.id);
-        await start('all', opts);
-        await until(
-          async () =>
-            (await next(live.id)) > saved &&
-            (await events(live.id)).length === 2,
-          'cursor moved',
-        );
-        await stop('SIGKILL');
-        await start('all', opts);
-        // More than six new slots arrive while the inherited job is running.
-        // They must not overflow the live queue when recovery catches up.
-        await sleep(7300);
-        await release(live.id);
-        await until(
-          async () =>
-            (await next(live.id)) > Date.now() + 350 &&
-            (await records(live.id)).every((r) => r.counted === 1),
-          'backlog drained',
-        );
+        for (let cycle = 0; cycle < 2; cycle++) {
+          await stop('SIGKILL');
+          const stopped = Date.now();
+          const before = await records(live.id);
+          // Include a stale, already committed cursor on the first restart.
+          if (!cycle) {
+            await sql(
+              'UPDATE RustCronCursors SET next_at=$1 WHERE cron_id=$2',
+              [before[0].scheduled_at, live.id],
+            );
+          }
+          await sleep(3200);
+          const started = Date.now();
+          await start('all', opts);
+          const rows = await done(live.id, before.length + 2);
+          assert.ok(rows.some((r) => r.scheduled_at >= started));
+          assert.ok(
+            rows.every(
+              (r) => r.scheduled_at <= stopped || r.scheduled_at >= started,
+            ),
+          );
+          assert.equal(new Set(rows.map((r) => r.id)).size, rows.length);
+        }
         await stop();
-        const end = await next(live.id);
-        assert.ok(end - saved >= 15000);
-        await verifyRange(live.id, first, end);
         await sql('UPDATE Crontabs SET isDisabled=1 WHERE id=$1', [live.id]);
       },
     );
