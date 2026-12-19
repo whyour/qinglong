@@ -574,8 +574,8 @@ mod tests {
             INSERT INTO Crontabs(id,name,command,status,saved,isPinned,isDisabled,createdAt,updatedAt)
             SELECT i,'作业'||i,'echo '||i,1,0,i%7=0,0,'2026-01-01','2026-01-01' FROM ids;")?;
         for term in ["name:作业67", "作业", "command:echo 2", "label:X", "%", "_", "no hits"] {
-            let q = Query::build(&BTreeMap::from([("searchValue".into(), term.into())])).unwrap();
             for size in [1, 10, 32, 500] {
+                let q = Query::build(&BTreeMap::from([("searchValue".into(), term.into())])).unwrap();
                 let pages = Query::search_pages(&mut db, vec![term.into()], size)?;
                 assert_eq!(pages[0], q.read(&mut db, 1, size)?);
             }
