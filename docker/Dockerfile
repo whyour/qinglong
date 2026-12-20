@@ -121,7 +121,18 @@ ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PNPM_HOM
   PIP_CACHE_DIR=${PYTHON_HOME}/pip \
   PYTHONPATH=${PYTHON_HOME}:${PYTHON_HOME}/lib/python${PYTHON_SHORT_VERSION}:${PYTHON_HOME}/lib/python${PYTHON_SHORT_VERSION}/site-packages:${QL_DIR}/python-base/lib/python${PYTHON_SHORT_VERSION}/site-packages
 
-RUN pip3 install --ignore-installed --prefix ${QL_DIR}/python-base requests
+# QEMU may advertise ARMv7 when pip selects wheels for the ARMv6 image.
+# In particular, the native charset_normalizer modules trap on ARM1176.
+RUN --mount=type=tmpfs,target=/tmp/ql-wheels set -eu; \
+    if [ "$TARGETARCH/${TARGETVARIANT:-}" = arm/v6 ]; then \
+      pip3 download --no-cache-dir --platform any --only-binary=:all: \
+        --dest /tmp/ql-wheels requests; \
+      pip3 install --ignore-installed --prefix "$QL_DIR/python-base" \
+        --no-index --find-links=/tmp/ql-wheels requests; \
+      QEMU_CPU=arm1176 python3 -c 'import requests, charset_normalizer.md as md; assert md.__file__.endswith(".py")'; \
+    else \
+      pip3 install --ignore-installed --prefix "$QL_DIR/python-base" requests; \
+    fi
 
 COPY --from=builder /tmp/build/node_modules/. /ql/node_modules/
 
