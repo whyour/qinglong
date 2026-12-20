@@ -221,7 +221,30 @@ impl Query {
         }
         format!("({})", terms.join(" OR "))
     }
-    fn search_pages(db: &mut Connection, terms: Vec<String>, size: i64) -> rusqlite::Result<Value> {
+    fn search_pages<T>(
+        db: &mut Connection,
+        terms: Vec<String>,
+        size: i64,
+        encode: impl Fn(Value) -> T,
+    ) -> rusqlite::Result<Vec<T>> {
+        let mut pages = Vec::with_capacity(terms.len());
+        while pages.len() < terms.len() {
+            let selected = Self::search_slice(db, &terms[pages.len()..], size)?;
+            for page in selected {
+                pages.push(encode(page.finish()?));
+            }
+        }
+        Ok(pages)
+    }
+
+    fn search_slice(
+        db: &mut Connection,
+        terms: &[String],
+        size: i64,
+    ) -> rusqlite::Result<Vec<Selection>> {
+        if !(1..=500).contains(&size) || !(1..=8).contains(&terms.len()) {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         let tx = db.transaction()?;
         let mut counter = Self::default();
         let predicates = terms
@@ -286,7 +309,16 @@ impl Query {
         }
         let mut pages = Vec::with_capacity(terms.len());
         let by_id = format!("SELECT {} FROM Crontabs WHERE id=?1", columns());
-        for ((term, count), id) in terms.into_iter().zip(counts).zip(ids) {
+        // Charge hits, not requested page sizes. If several terms are dense,
+        // finish this prefix outside SQLite and recount the remaining terms
+        // in a fresh snapshot. Never mix a count with rows from another read.
+        let mut remaining = 1000;
+        for ((term, count), id) in terms.iter().zip(counts).zip(ids) {
+            let needed = count.min(size);
+            if needed > remaining {
+                break;
+            }
+            remaining -= needed;
             if count == 0 {
                 pages.push(Selection::empty(0));
                 continue;
@@ -302,7 +334,7 @@ impl Query {
                 });
                 continue;
             }
-            let args = BTreeMap::from([("searchValue".to_owned(), term)]);
+            let args = BTreeMap::from([("searchValue".to_owned(), term.clone())]);
             let q = Self::build(&args).ok_or(rusqlite::Error::InvalidQuery)?;
             pages.push(q.select(&tx, 1, size, 1, Some(count))?);
         }
@@ -310,11 +342,7 @@ impl Query {
         if size > 100 {
             crate::readers::wake_writer();
         }
-        pages
-            .into_iter()
-            .map(Selection::finish)
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map(Value::Array)
+        Ok(pages)
     }
     fn build(args: &BTreeMap<String, String>) -> Option<Self> {
         let decode = |key: &str| {
@@ -554,21 +582,22 @@ pub(super) async fn list(
         // Keep the same bounded group open until a reader actually
         // starts. No batching timer or extra place in the admission queue.
         return match db
-            .read(move |db| Query::search_pages(db, group.seal(), size))
+            .read_result(move |db| {
+                Query::search_pages(db, group.seal(), size, |page| {
+                    crate::response::encode(&page).into()
+                })
+            })
             .await
         {
-            Ok(crate::PanelJson(values)) => Searches::response(values),
+            Ok(pages) => Searches::response(pages),
             Err(status) => status.into_response(),
         };
     }
     if let Some(Extension(w)) = window {
-        return match db
-            .read(move |db| q.read_window(db, w.first, size, w.width))
+        return db
+            .read_result(move |db| q.read_window(db, w.first, size, w.width).map(|doc| w.response(doc)))
             .await
-        {
-            Ok(crate::PanelJson(doc)) => w.response(doc),
-            Err(status) => status.into_response(),
-        };
+            .into_response();
     }
     // Initial readers do not have a group yet. Avoid scanning a second
     // time for a single sparse match, using the very same snapshot plan.
@@ -576,14 +605,20 @@ pub(super) async fn list(
         && let Some(term) = args.get("searchValue").filter(|v| !v.is_empty() && v.len() <= 256)
     {
         let terms = vec![term.clone()];
-        return db.read(move |db| {
-            let mut pages = Query::search_pages(db, terms, size)?;
-            pages.as_array_mut().and_then(Vec::pop).ok_or(rusqlite::Error::InvalidQuery)
-        }).await.into_response();
+        return db
+            .read_result(move |db| {
+                Query::search_pages(db, terms, size, |page| crate::PanelJson(page).into_response())?
+                    .pop()
+                    .ok_or(rusqlite::Error::InvalidQuery)
+            })
+            .await
+            .into_response();
     }
-    db.read(move |db| q.read(db, page, size))
-        .await
-        .into_response()
+    db.read_result(move |db| {
+        q.read(db, page, size).map(|doc| crate::PanelJson(doc).into_response())
+    })
+    .await
+    .into_response()
 }
 
 #[cfg(test)]
@@ -618,7 +653,7 @@ mod tests {
         for term in ["name:作业67", "作业", "command:echo 2", "label:X", "%", "_", "no hits"] {
             for size in [1, 10, 32, 500] {
                 let q = Query::build(&BTreeMap::from([("searchValue".into(), term.into())])).unwrap();
-                let pages = Query::search_pages(&mut db, vec![term.into()], size)?;
+                let pages = Query::search_pages(&mut db, vec![term.into()], size, std::convert::identity)?;
                 assert_eq!(pages[0], q.read(&mut db, 1, size)?);
             }
         }
@@ -636,7 +671,14 @@ mod tests {
               SELECT id,'job'||id,'echo '||id,1,0,id%11=0,id%9=0,'2026-01-01','2026-01-01' FROM ids;
               UPDATE Crontabs SET name='中文 空格' WHERE id=2;
               UPDATE Crontabs SET name='%E4%B8%AD%E6%96%87' WHERE id=3;"))?;
+            if limit == 1050 {
+                let dense = ["job", "command:echo", "%", "name:job"].map(String::from);
+                assert_eq!(Query::search_slice(&mut db, &dense, 500)?.len(), 2);
+                let sparse = ["job135", "job134", "job133", "missing"].map(String::from);
+                assert_eq!(Query::search_slice(&mut db, &sparse, 500)?.len(), 4);
+            }
             for terms in [
+                ["job", "command:echo", "%", "name:job", "missing", "job134", "job133", "_"],
                 [
                     "name:job135",
                     "name:job4",
@@ -679,10 +721,10 @@ mod tests {
                 ],
             ] {
                 for size in [10, 13, 20, 50, 100, 200, 500] {
-                    let width = (100usize / size as usize).clamp(2, 8);
+                    let width = (100usize / size as usize).clamp(4, 8);
                     for chunk in terms.chunks(width) {
                         let searches = chunk.iter().map(|term| (*term).to_owned()).collect();
-                        let batch = Query::search_pages(&mut db, searches, size)?;
+                        let batch = Query::search_pages(&mut db, searches, size, std::convert::identity)?;
                         for (i, term) in chunk.iter().enumerate() {
                             let q = Query::build(&BTreeMap::from([(
                                 "searchValue".to_owned(),

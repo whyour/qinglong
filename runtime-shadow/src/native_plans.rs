@@ -435,6 +435,54 @@ impl Change {
             values.push(&n);
             tx.execute(&format!("UPDATE Crontabs SET name=?1,command=?2,schedule=?3,timestamp=?4,labels=?5,sub_id=?6,extra_schedules=?7,task_before=?8,task_after=?9,log_name=?10,work_dir=?11,allow_multiple_instances=?12,skip_if_pending=?13,max_queue_wait=?14,catchup_seconds=?15,recovery_from=?16,saved=1,updatedAt={STAMP} WHERE id=?17"),values.as_slice())?;
         }
-        Ok(Reply::new(json!({"code":200,"data":current(tx,n)?})))
+        let mut saved = current(tx, n)?;
+        if matches!(self.op, Op::Create)
+            && let Some(row) = &mut saved
+        {
+            created_fields(row, &self.body);
+        }
+        Ok(Reply::new(json!({"code":200,"data":saved})))
     }
+}
+
+// Sequelize returns the new instance before a reload. It includes explicit
+// nulls and model defaults, but omits undefined attributes. Detail and update
+// still return the complete stored row.
+fn created_fields(row: &mut Value, input: &Value) {
+    if let Some(fields) = row.as_object_mut() {
+        for key in ["pid", "queued_token", "last_instance_id"] {
+            fields.remove(key);
+        }
+        for key in [
+            "name",
+            "sub_id",
+            "extra_schedules",
+            "task_before",
+            "task_after",
+            "work_dir",
+        ] {
+            if input.get(key).is_none() {
+                fields.remove(key);
+            }
+        }
+    }
+}
+
+#[test]
+fn created_task_distinguishes_missing_and_null() {
+    let stored = json!({
+        "id": 1, "name": null, "labels": [], "pid": null, "queued_token": null,
+        "last_instance_id": null, "sub_id": 0, "extra_schedules": [], "task_before": "",
+        "task_after": null, "work_dir": null, "skip_if_pending": false, "catchup_seconds": 0
+    });
+    let mut row = stored.clone();
+    let supplied = json!({"sub_id":0,"extra_schedules":[],"task_before":"","work_dir":null});
+    created_fields(&mut row, &supplied);
+    assert_eq!(row, json!({
+        "id":1,"labels":[],"skip_if_pending":false,"catchup_seconds":0,
+        "sub_id":0,"extra_schedules":[],"task_before":"","work_dir":null
+    }));
+    let mut minimal = stored;
+    created_fields(&mut minimal, &json!({}));
+    assert_eq!(minimal, json!({"id":1,"labels":[],"skip_if_pending":false,"catchup_seconds":0}));
 }

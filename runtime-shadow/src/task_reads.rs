@@ -72,6 +72,22 @@ impl Window {
         ))
     }
 
+    // Bound SQL predicates independently from adjacent pagination. The
+    // selector charges actual hits to the row budget before fetching them.
+    pub(super) fn search_width(self) -> usize {
+        (self.width as usize).max(4)
+    }
+
+    // The search lane already owns page one. Do not sort, materialize
+    // or encode that page again for a request from the rest of its band.
+    fn after_search(mut self) -> Self {
+        debug_assert!(self.first == 1 && self.index > 0);
+        self.first += 1;
+        self.index -= 1;
+        self.width -= 1;
+        self
+    }
+
     // Encode each slice once using the normal Express-compatible serializer.
     // Only per-page bytes reach the outer ETag/compression middleware.
     pub(super) fn response(self, mut value: Value) -> Response {
@@ -137,15 +153,8 @@ impl Searches {
         state.sealed = true;
         state.terms.clone()
     }
-    pub(super) fn response(values: Value) -> Response {
-        let Value::Array(values) = values else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        };
-        let pages: Arc<[Bytes]> = values
-            .iter()
-            .map(|v| crate::response::encode(v).into())
-            .collect();
-        page_response(pages, 0)
+    pub(super) fn response(pages: Vec<Bytes>) -> Response {
+        page_response(pages.into(), 0)
     }
 }
 
@@ -420,22 +429,21 @@ pub(super) async fn list(
         // always retain their full key and original query plan.
         Some((QueryKey::Window(mut args, _), w))
             if w.first == 1
-                && w.index == 0
                 && args.len() == 2
                 && args
                     .get("searchValue")
                     .is_some_and(|x| !x.is_empty() && x.len() <= 256) =>
         {
-            let group = Searches::default();
-            request.extensions_mut().insert(group.clone());
-            // Use the same row budget as adjacent pages. At size 500 only
-            // two predicates can share a snapshot, never eight full pages.
-            search = Some((
-                args.remove("searchValue").unwrap(),
-                group,
-                w.width as usize,
-            ));
-            (QueryKey::Searches(w.size, 0), 0)
+            if w.index == 0 {
+                let group = Searches::default();
+                request.extensions_mut().insert(group.clone());
+                search = Some((args.remove("searchValue").unwrap(), group, w.search_width()));
+                (QueryKey::Searches(w.size, 0), 0)
+            } else {
+                let rest = w.after_search();
+                request.extensions_mut().insert(rest);
+                (QueryKey::Window(args, rest.first), rest.index)
+            }
         }
         Some((key, window)) => {
             request.extensions_mut().insert(window);
@@ -516,9 +524,9 @@ mod tests {
 
     #[test]
     fn search_count_is_bounded_and_sealed() {
-        for (size, limit) in [(12, 8), (13, 7), (20, 5), (50, 2), (500, 2)] {
+        for (size, limit) in [(12, 8), (13, 7), (20, 5), (50, 4), (500, 4)] {
             let (_, window) = Window::parse(&format!("page=1&size={size}")).unwrap();
-            let width = window.width as usize;
+            let width = window.search_width();
             assert_eq!(width, limit);
             let group = Searches::default();
             for i in 0..width {
@@ -532,6 +540,20 @@ mod tests {
         assert_eq!(small.join("a", 8), Some(0));
         assert_eq!(small.seal(), ["a"]);
         assert_eq!(small.join("b", 8), None);
+    }
+
+    #[test]
+    fn search_tail_excludes_the_first_page() {
+        for size in [1, 13, 20, 50, 500] {
+            let (_, first) = Window::parse(&format!("page=1&size={size}")).unwrap();
+            for page in 2..=first.width {
+                let (_, page_window) = Window::parse(&format!("page={page}&size={size}")).unwrap();
+                let tail = page_window.after_search();
+                assert_eq!(tail.first + tail.index as i64, page);
+                assert_eq!(tail.width, first.width - 1);
+                assert!(tail.first > 1 && tail.index < tail.width as usize);
+            }
+        }
     }
 
     fn key(query: &str) -> Key {

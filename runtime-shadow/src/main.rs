@@ -331,6 +331,16 @@ impl Database {
     where
         F: FnOnce(&mut Connection) -> rusqlite::Result<Value> + Send + 'static,
     {
+        self.read_result(query).await.map(PanelJson)
+    }
+
+    // Allow list readers to finish encoding on their existing blocking
+    // worker after COMMIT. Keep the same permits, deadline and error mapping.
+    async fn read_result<T, F>(&self, query: F) -> Result<T, StatusCode>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
+    {
         let standalone = bootstrap::enabled();
         let deadline = readers::read_deadline();
         let keyv = standalone && self.path.file_name().is_some_and(|name| name == "keyv.sqlite");
@@ -402,10 +412,10 @@ impl Database {
                             ACTIVE_LISTS.changed.notify_waiters();
                         }
                     }
-                    result.map(PanelJson)
+                    result
                 })
             } else {
-                open(&path).and_then(|mut db| query(&mut db)).map(PanelJson)
+                open(&path).and_then(|mut db| query(&mut db))
             }
         })
         .await
