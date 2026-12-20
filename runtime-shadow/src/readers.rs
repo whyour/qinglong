@@ -166,33 +166,47 @@ pub(super) fn wait_for_lock(attempt: i32, limit: Duration, contended: bool) -> b
     backoff(attempt, limit, contended, std::thread::sleep)
 }
 
-// Only the single environment writer uses this wake-up. SQLite owns the
-// actual lock. Missing a signal (including an external reader) falls back
-// to exactly the original sleep, with no change to the deadline.
-static WRITER_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static WAKE: std::sync::Condvar = std::sync::Condvar::new();
-static RELEASED: Mutex<bool> = Mutex::new(false);
+// Only the serialized environment writer registers here. No SQLite call,
+// I/O or backoff sleep runs under this mutex. A reader that observes a
+// registered waiter must not lose its signal between registration and
+// the condvar's atomic unlock. External lock holders still use the timer.
+#[derive(Default)]
+struct WriterWake {
+    waiting: std::sync::atomic::AtomicBool,
+    released: Mutex<bool>,
+    changed: std::sync::Condvar,
+}
+
+impl WriterWake {
+    fn wait(&self, delay: Duration) {
+        let mut signal = self.released.lock().unwrap_or_else(|e| e.into_inner());
+        *signal = false;
+        self.waiting.store(true, std::sync::atomic::Ordering::Release);
+        let _result = self.changed.wait_timeout_while(signal, delay, |ready| !*ready);
+        self.waiting.store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    fn notify(&self) {
+        use std::sync::atomic::Ordering::Acquire;
+        if !self.waiting.load(Acquire) {
+            return;
+        }
+        let mut signal = self.released.lock().unwrap_or_else(|e| e.into_inner());
+        if self.waiting.load(Acquire) && !*signal {
+            *signal = true;
+            self.changed.notify_one();
+        }
+    }
+}
+
+static WRITER: std::sync::LazyLock<WriterWake> = std::sync::LazyLock::new(WriterWake::default);
 
 pub(super) fn wait_for_writer_lock(attempt: i32, limit: Duration) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    backoff(attempt, limit, true, |delay| {
-        let Ok(mut signal) = RELEASED.try_lock() else {
-            return std::thread::sleep(delay);
-        };
-        *signal = false;
-        WRITER_WAITING.store(true, Relaxed);
-        let _result = WAKE.wait_timeout_while(signal, delay, |released| !*released);
-        WRITER_WAITING.store(false, Relaxed);
-    })
+    backoff(attempt, limit, true, |delay| WRITER.wait(delay))
 }
 
 pub(super) fn wake_writer() {
-    if WRITER_WAITING.load(std::sync::atomic::Ordering::Relaxed)
-        && let Ok(mut signal) = RELEASED.try_lock()
-    {
-        *signal = true;
-        WAKE.notify_one();
-    }
+    WRITER.notify();
 }
 
 fn backoff(attempt: i32, limit: Duration, contended: bool, sleep: impl FnOnce(Duration)) -> bool {
@@ -308,6 +322,27 @@ pub(super) fn query_with_cache_deadline<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writer_signal_covers_registration_and_is_not_replayed() {
+        use std::sync::atomic::Ordering::Release;
+        let wake = WriterWake::default();
+        let guard = wake.released.lock().unwrap();
+        wake.waiting.store(true, Release);
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| wake.notify());
+            let (flag, _) = wake.changed
+                .wait_timeout_while(guard, Duration::from_secs(2), |ready| !*ready)
+                .unwrap();
+            assert!(*flag);
+            wake.waiting.store(false, Release);
+            drop(flag);
+            reader.join().unwrap();
+        });
+        wake.wait(Duration::ZERO);
+        wake.notify();
+        assert!(!*wake.released.lock().unwrap());
+    }
 
     #[test]
     fn busy_wait_does_not_restart_the_queue_budget() {

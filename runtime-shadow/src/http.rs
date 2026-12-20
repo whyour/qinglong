@@ -10,13 +10,13 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
-use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use std::{env, error::Error, sync::Arc};
 
 #[derive(Clone)]
 struct HttpState {
     preferences: Database,
+    pending_locale: panel::PendingLocale,
     database: std::path::PathBuf,
     prefix: String,
     env_js: Arc<str>,
@@ -48,6 +48,7 @@ pub(super) fn router(db: Database) -> Result<Router, Box<dyn Error>> {
         .unwrap_or_default();
     let state = HttpState {
         database: db.path.clone(),
+        pending_locale: panel::PendingLocale::default(),
         preferences: Database {
             path: db.path.with_file_name("keyv.sqlite"),
             slots: db.slots.clone(),
@@ -87,19 +88,20 @@ pub(super) fn router(db: Database) -> Result<Router, Box<dyn Error>> {
 }
 
 async fn english(state: &HttpState) -> bool {
-    let lang = state
-        .preferences
-        .read(|conn| {
-            let raw: Option<String> = conn
-                .prepare_cached("SELECT value FROM keyv WHERE key=?1")?
-                .query_row(["keyv:lang"], |row| row.get(0))
-                .optional()?;
-            Ok(raw
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                .unwrap_or(Value::Null))
-        })
-        .await;
-    match lang.as_ref().ok().and_then(|v| v.0["value"].as_str()) {
+    // Keep the lock probe, but avoid a FIFO full of identical language
+    // reads ahead of writes. Each follower still occupies a waiting ticket
+    // and has its original deadline. Admission closes before SELECT.
+    let (shared, direct);
+    let lang = if crate::readers::LIST_DEADLINE.try_with(|_| ()).is_ok()
+        && crate::readers::CACHE_PRESSURE.observed().is_some()
+    {
+        shared = state.pending_locale.read(&state.preferences).await;
+        shared.as_deref().ok()
+    } else {
+        direct = state.preferences.read(panel::read_language).await;
+        direct.as_ref().ok().map(|v| &v.0)
+    };
+    match lang.and_then(|v| v["value"].as_str()) {
         Some("en") => true,
         Some("zh") => false,
         _ => state.english_default,
