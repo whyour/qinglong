@@ -10,6 +10,48 @@ use rusqlite::OptionalExtension;
 use serde_json::json;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub(super) const RESET: &str = "/open/system/auth/reset";
+
+// A capability for shell/api.sh only. The caller must check it again using
+// the live app record inside the transaction that changes credentials.
+#[derive(Clone)]
+pub(super) struct SystemReset(String);
+
+impl SystemReset {
+    pub(super) fn live(&self, apps: &serde_json::Value) -> bool {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        apps["value"].as_array().into_iter().flatten().any(|app| {
+            app["name"] == "system"
+                && app["scopes"].as_array().is_some_and(|s| s.iter().any(|v| v == "system"))
+                && app["tokens"].as_array().is_some_and(|tokens| {
+                    tokens.iter().any(|t| {
+                        t["value"] == self.0.as_str()
+                            && t["expiration"].as_f64().is_some_and(|exp| exp >= now.as_secs_f64().round())
+                    })
+                })
+        })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn reset_requires_an_unexpired_builtin_system_token() {
+    let auth = SystemReset("fixture".to_owned());
+    let mut apps = json!({"value":[{"name":"system","scopes":["system"],
+        "tokens":[{"value":"fixture","expiration":9999999999u64}]}]});
+    assert!(auth.live(&apps));
+    apps["value"][0]["name"] = json!("custom");
+    assert!(!auth.live(&apps));
+    apps["value"][0]["name"] = json!("system");
+    apps["value"][0]["scopes"] = json!(["crons"]);
+    assert!(!auth.live(&apps));
+    apps["value"][0]["scopes"] = json!(["system"]);
+    apps["value"][0]["tokens"][0]["expiration"] = json!(1);
+    assert!(!auth.live(&apps));
+    apps["value"][0]["tokens"] = json!([]);
+    assert!(!auth.live(&apps));
+}
+
 pub(super) enum Access {
     Granted,
     Session,
@@ -73,6 +115,10 @@ pub(super) async fn authorize(db: &Database, request: &mut Request) -> Access {
                     ) && has(&format!("{key}:read")))
             } else {
                 match request.uri().path() {
+                    RESET => {
+                        request.method() == axum::http::Method::PUT
+                            && app["name"] == "system" && has("system")
+                    }
                     "/open/system" => {
                         has("system")
                             && matches!(
@@ -131,7 +177,9 @@ pub(super) async fn authorize(db: &Database, request: &mut Request) -> Access {
             {
                 return Access::Denied(denied("invalid_token"));
             }
-            if let Some(scope) = super::data::write_scope(request).or(operation) {
+            if request.uri().path() == RESET {
+                request.extensions_mut().insert(SystemReset(token));
+            } else if let Some(scope) = super::data::write_scope(request).or(operation) {
                 request
                     .extensions_mut()
                     .insert(super::data::Writer::App { token, scope });

@@ -258,7 +258,10 @@ pub(super) async fn gate(
             | "/open/configs/save"
     );
     let command = request.uri().path() == "/api/system/command-run";
-    let limit = if command || request.uri().path() == "/api/system/auth/reset" {
+    let limit = if command || matches!(
+        request.uri().path(),
+        "/api/system/auth/reset" | super::open_read::RESET
+    ) {
         60u32
     } else if download {
         600u32

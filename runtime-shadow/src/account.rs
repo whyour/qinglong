@@ -212,15 +212,10 @@ fn begin(db: &mut Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
     Ok(tx)
 }
 
-// Recheck the current session after slow I/O, inside the transaction that
-// publishes the result. Never overwrite a concurrent logout or rotation.
-fn active_account(tx: &Connection, session: &Verified) -> rusqlite::Result<Option<Value>> {
+// Use the attached cache in the same transaction as the account write.
+fn current_record(tx: &Connection, key: &str) -> rusqlite::Result<Option<Value>> {
     let raw: Option<String> = tx
-        .query_row(
-            "SELECT value FROM cache.keyv WHERE key='keyv:authInfo'",
-            [],
-            |r| r.get(0),
-        )
+        .query_row("SELECT value FROM cache.keyv WHERE key=?1", [key], |r| r.get(0))
         .optional()?;
     let Some(raw) = raw else {
         return Ok(None);
@@ -229,10 +224,20 @@ fn active_account(tx: &Connection, session: &Verified) -> rusqlite::Result<Optio
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
+    if envelope["expires"].as_f64().is_some_and(|v| v < now.as_millis() as f64) {
+        return Ok(None);
+    }
+    Ok(Some(envelope))
+}
+
+// Recheck the current session after slow I/O, inside the transaction that
+// publishes the result. Never overwrite a concurrent logout or rotation.
+fn active_account(tx: &Connection, session: &Verified) -> rusqlite::Result<Option<Value>> {
+    let Some(envelope) = current_record(tx, "keyv:authInfo")? else {
+        return Ok(None);
+    };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     if now.as_secs_f64().floor() >= session.expires
-        || envelope["expires"]
-            .as_f64()
-            .is_some_and(|v| v < now.as_millis() as f64)
         || !live(
             &envelope["value"],
             &session.token,

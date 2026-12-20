@@ -118,6 +118,38 @@ async fn list_language(state: &HttpState) -> Option<bool> {
         .unwrap_or(Some(default))
 }
 
+// Express shares these handlers with a panel session under /open.
+// Keep all app-authorized operations on their own router. In particular,
+// never turn an application credential into an authenticated panel session.
+fn panel_alias(route: &str) -> Option<String> {
+    let suffix = route.strip_prefix("/open/")?;
+    match suffix.split('/').next()? {
+        "user" | "update" => {}
+        "system" => match suffix.strip_suffix('/').unwrap_or(suffix) {
+            "system" | "system/notify" | "system/notify-log" | "system/auth/reset" => return None,
+            path if path.starts_with("system/storage-retention/") => return None,
+            _ => {}
+        },
+        _ => return None,
+    }
+    Some(format!("/api/{suffix}"))
+}
+
+#[cfg(test)]
+#[test]
+fn panel_alias_keeps_separate_app_authority() {
+    for route in [
+        "/open/auth/token", "/open/apps", "/open/crons/import", "/open/system",
+        "/open/system/notify/", "/open/system/notify-log", "/open/system/auth/reset/",
+        "/open/system/storage-retention/logs", "/open/userinfo", "/api/user",
+    ] {
+        assert_eq!(panel_alias(route), None, "{route}");
+    }
+    for path in ["user", "user/login", "user/two-factor/login", "system/config", "update/data"] {
+        assert_eq!(panel_alias(&format!("/open/{path}")), Some(format!("/api/{path}")));
+    }
+}
+
 async fn serve(State(state): State<HttpState>, mut request: Request, next: Next) -> Response {
     let head = request.method() == Method::HEAD;
     let retrieval = head || request.method() == Method::GET;
@@ -175,6 +207,10 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
         } else {
             &path
         };
+        let alias = panel_alias(route);
+        if let Some(canonical) = alias.as_deref() {
+            route = canonical;
+        }
         if matches!(
             route,
             "/api/apps/"

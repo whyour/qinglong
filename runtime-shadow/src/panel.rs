@@ -384,9 +384,9 @@ async fn authenticate(
     mut request: Request,
     next: Next,
 ) -> Response {
-    // Only the open alias accepts client credentials without a panel session.
-    // A supplied Bearer credential must still pass the existing authorization.
-    if request.uri().path() == "/open/auth/token"
+    // Both endpoints are on develop's exact public whitelist. A supplied
+    // Bearer credential must still pass the existing authorization.
+    if matches!(request.uri().path(), "/open/auth/token" | "/open/system")
         && !request
             .headers()
             .get("authorization")

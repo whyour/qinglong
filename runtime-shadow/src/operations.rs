@@ -93,6 +93,10 @@ pub(crate) fn routes(store: Database) -> Router<Database> {
             }
             _ => put(handle),
         };
+        if path == "system/auth/reset" {
+            // Share the limiter with the panel route.
+            r = r.route(crate::panel::open_read::RESET, route.clone());
+        }
         r = r.route(&format!("/api/{path}"), route);
     }
     // Keep the same methods on both surfaces. System maintenance stays on

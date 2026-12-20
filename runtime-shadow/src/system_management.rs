@@ -1,6 +1,7 @@
 //! Administrative endpoints available only on the standalone authenticated listener.
 use super::super::{LoginState, PASSWORD_SLOT, hash_password, reset_sessions, save_account};
 use super::*;
+use crate::panel::open_read::{RESET, SystemReset};
 use crate::panel::realtime::Hub;
 use std::{
     sync::{Mutex, OnceLock},
@@ -30,7 +31,7 @@ const ROOT: &str = "/api/system/";
 pub(super) fn handles(path: &str) -> bool {
     matches!(
         path,
-        "/api/update/reload" | "/api/update/system" | "/api/update/data"
+        "/api/update/reload" | "/api/update/system" | "/api/update/data" | RESET
     ) || matches!(
         path.strip_prefix(ROOT),
         Some(
@@ -66,11 +67,34 @@ fn denied() -> Response {
 }
 
 #[derive(Clone)]
+enum Authority {
+    Panel(Verified),
+    Reset(SystemReset),
+}
+
+impl Authority {
+    fn account(&self, db: &Connection) -> rusqlite::Result<Option<Value>> {
+        match self {
+            Self::Panel(session) => active_account(db, session),
+            Self::Reset(reset) => {
+                let Some(apps) = super::super::current_record(db, "keyv:apps")? else {
+                    return Ok(None);
+                };
+                if !reset.live(&apps) {
+                    return Ok(None);
+                }
+                super::super::current_record(db, "keyv:authInfo")
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
 struct Admin {
     database: PathBuf,
     data: PathBuf,
     root: PathBuf,
-    session: Verified,
+    authority: Authority,
     en: bool,
 }
 impl Admin {
@@ -78,7 +102,7 @@ impl Admin {
     fn commit<T>(&self, action: impl FnOnce(&Connection, Value) -> Result<T>) -> Result<Option<T>> {
         let mut db = open_writer(&self.database)?;
         let tx = begin(&mut db)?;
-        let Some(user) = active_account(&tx, &self.session)? else {
+        let Some(user) = self.authority.account(&tx)? else {
             return Ok(None);
         };
         let result = action(&tx, user)?;
@@ -89,7 +113,7 @@ impl Admin {
         let copy = self.clone();
         tokio::task::spawn_blocking(move || {
             let db = open_writer(&copy.database)?;
-            Ok(active_account(&db, &copy.session)?.is_some())
+            Ok(copy.authority.account(&db)?.is_some())
         })
         .await?
     }
@@ -104,7 +128,14 @@ impl Admin {
     }
 }
 pub(super) async fn handle(db: Database, request: Request) -> Response {
-    let Some(session) = request.extensions().get::<Verified>().cloned() else {
+    let authority = if let Some(session) = request.extensions().get::<Verified>() {
+        Authority::Panel(session.clone())
+    } else if request.uri().path() == RESET
+        && request.method() == axum::http::Method::PUT
+        && let Some(reset) = request.extensions().get::<SystemReset>()
+    {
+        Authority::Reset(reset.clone())
+    } else {
         return denied();
     };
     let Some(dir) = db.path.parent().and_then(Path::parent) else {
@@ -116,7 +147,7 @@ pub(super) async fn handle(db: Database, request: Request) -> Response {
             .unwrap_or_else(|| dir.to_owned()),
         data: dir.to_owned(),
         database: db.path.clone(),
-        session,
+        authority,
         en: request.extensions().get::<bool>() == Some(&true),
     };
     match dispatch(&admin, request).await {
@@ -137,7 +168,10 @@ async fn dispatch(admin: &Admin, request: Request) -> Result<Response> {
         };
         return update::execute(admin, "reload", &payload).await;
     }
-    let route = request.uri().path().strip_prefix(ROOT).unwrap().to_owned();
+    let route = match request.uri().path() {
+        RESET => "auth/reset",
+        path => path.strip_prefix(ROOT).ok_or("unexpected system path")?,
+    }.to_owned();
     if route == "data/import" {
         return archive::import(admin, request).await;
     }
