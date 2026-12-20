@@ -134,7 +134,10 @@ jobs:
           mkdir rollback
           python3 runtime-shadow/acceptance/verify-rollback.py candidate rollback
           gzip -1 <rollback.tar > rollback/image.tar.gz
-          (cd rollback && sha256sum image.tar.gz image.json > SHA256SUMS)
+          if [[ "$TARGET_NAME" == x64-musl ]]; then
+            python3 runtime-shadow/acceptance/verify-crond.py rollback
+          fi
+          (cd rollback && sha256sum image.tar.gz *.json > SHA256SUMS)
           gzip -1 <candidate.tar > candidate/image.tar.gz
           cd candidate
           sha256sum image.tar.gz image.json build.json upgrade/* > SHA256SUMS

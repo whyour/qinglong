@@ -98,16 +98,21 @@ export default async () => {
       { where: { id: docs.map((x) => x.id!) } },
     );
 
-    setTimeout(async () => {
-      await dependenceService.installDependenceOneByOne(docs);
+    // Only cold rollback with no dependencies skips the installation delay.
+    // Keep the queue barrier even in this case.
+    setTimeout(
+      async () => {
+        await dependenceService.installDependenceOneByOne(docs);
 
-      if (nativeStartup || rollbackRequested) {
-        dependenciesReady();
-        return;
-      }
-      const bootAfterLoader = await import('./bootAfter');
-      bootAfterLoader.default();
-    }, 5000);
+        if (nativeStartup || rollbackRequested) {
+          dependenciesReady();
+          return;
+        }
+        const bootAfterLoader = await import('./bootAfter');
+        bootAfterLoader.default();
+      },
+      rollbackRequested && docs.length === 0 ? 0 : 5000,
+    );
   };
 
   // 初始化更新 linux/python/nodejs 镜像源配置

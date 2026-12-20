@@ -315,7 +315,8 @@ reload_pm2() {
   restore_env_vars
   
   # Try to start PM2, but handle failures gracefully
-  if pm2 flush &>/dev/null && pm2 startOrGracefulReload ecosystem.config.js --update-env; then
+  if { [[ ${1:-} == --cold-rollback ]] || pm2 flush &>/dev/null; } &&
+    pm2 startOrGracefulReload ecosystem.config.js --update-env; then
     return 0
   else
     local exit_code=$?

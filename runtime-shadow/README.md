@@ -489,10 +489,14 @@ QL_SCHEDULER=node GRPC_PORT=5500 QL_RUST_CRON_HANDOFF=node \
 
 #### 显式回退到 Node 与原系统 crond
 
+候选流水线从同一份面板和同一份目标二进制构建独立镜像及配套回退镜像。回退归档名为 `ql-rollback-<目标>-<提交>`，与升级包分开保存。解包后在归档目录执行 `sha256sum -c SHA256SUMS`，核对 `image.json` 中的目标、提交、独立镜像 ID 和二进制 SHA-256，再执行 `docker load -i image.tar.gz`。使用 `image.json` 中的镜像 ID。Alpine 选择对应的 musl 目标，Debian 选择 glibc 目标。勿挂载其他镜像的可执行文件覆盖内置版本。
+
+默认调度模式是 `node`。使用 BusyBox 时，两侧都要显式指定 `QL_SCHEDULER=system` 并持久化同一份 `/etc/crontabs`，不得在另一容器同时运行 crond。x64 Alpine 的候选验收额外记录 `crond.json`，覆盖真实分钟的面板规则、外部规则及接管前后的执行归属。
+
 1. 单实例停机，先保留一致备份。核对未决退出回执，处理仍待执行的扩展 `@once 时间戳` 任务。旧调度器无法表示这些计划，存在未消费的扩展计划时回退会停止。
-2. 复用同一数据卷、原时区、原调度模式和 BusyBox 目录。去掉 `QL_RUST_STARTUP` 和 `QL_RUST_PANEL`，通过容器环境设置 `QL_RUST_ROLLBACK=1`，保留同版本的 `QL_RUST_BIN`。两个开关同时打开会拒绝启动。回退使用此分支的容器入口及编译后端，目标为 Node 调度模式。
+2. 复用同一数据卷、原时区、原调度模式和 BusyBox 目录。去掉 `QL_RUST_STARTUP` 和 `QL_RUST_PANEL`，通过容器环境设置 `QL_RUST_ROLLBACK=1`，使用配套镜像内置的 `QL_RUST_BIN`。同时请求接管和回退会拒绝启动。
 3. 入口暂缓系统 crond。Node 启动空的目标 gRPC 服务。Rust 持锁时先由 Node 生成并安装系统计划，核验磁盘内容后通过专用管道确认。Rust 再排空在途工作，按原始游标补齐停机窗口，通过 mTLS 移交即时快照，覆盖到确认时刻。随后 Node 复核系统文件、按原调度模式注册计划并恢复并发额度。系统模式保留原用户条目，核对实际安装内容和配置副本。重试共用 SQLite 中的回退启动标识。
-4. 注册、健康检查和文件核验均通过后，在事务中撤销系统写入限制、接管记录和游标，保留历史、特殊任务去重记录和外部条目。移除 `config/.rust-scheduler` 后允许 crond 启动。确认健康、任务执行和用户条目，再去掉回退开关与二进制挂载。下次可直接以相同的 Node 模式启动。
+4. 注册、健康检查和文件核验均通过后，在事务中撤销系统写入限制、接管记录和游标，保留历史、特殊任务去重记录和外部条目。移除 `config/.rust-scheduler` 后允许 crond 启动。确认健康、任务执行和用户条目，再去掉回退开关。下次可直接以相同的 Node 模式启动。
 5. 如中途断电或发布失败，保持相同配置重新执行回退。文件内容与已记录版本不符时应先人工核对，禁止直接删除接管标记。外部副作用缺少回执时仍需使用触发 ID 对账。恢复流程无法覆盖存储设备丢写或多实例同时抢占。
 
 在 env-access dev 的独立 `/tmp/ql-standalone.*` 目录准备 develop 副本 `base`、本分支入口与 `runtime-shadow`、编译后端 `compiled`、`build/release`、`tools` 和 `extra` 的 Node 依赖及 `musl/{ld,busybox}`。用 `QL_DEV_FIXTURE="$PWD" bash runtime-shadow/startup-contract.sh 512 normal512` 运行全流程，追加环境变量 `QL_TEST_INTERRUPT_RETURN=1` 并更换测试名可模拟计划安装后确认丢失，另测 1024。禁网容器只运行记录触发 ID 的测试命令。覆盖独立启动、暂停时 503、在途强杀、脏事务容器重建、变更计划后回退、旧定时器及 BusyBox 实际执行、再次正常启动。

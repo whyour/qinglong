@@ -165,11 +165,15 @@ if [[ ${QL_RUST_PANEL:-} == 1 ]]; then
   exit 1
 fi
 
-# Try to initialize PM2, but don't fail if it doesn't work
-pm2 l &>/dev/null || log_with_style "WARN" "PM2 初始化可能失败，将在启动时尝试使用备用方案"
-
 log_with_style "INFO" "⚙️  2. 启动 pm2 服务..."
-reload_pm2
+# On a fresh rollback, startOrGracefulReload itself starts the daemon.
+# Keep existing PM2 state and normal container startup on the original path.
+if [[ ${QL_RUST_ROLLBACK:-} == 1 && -d "$dir_config/.rust-scheduler" && ! -e "${PM2_HOME:-$HOME/.pm2}" ]]; then
+  reload_pm2 --cold-rollback
+else
+  pm2 l &>/dev/null || log_with_style "WARN" "PM2 初始化可能失败，将在启动时尝试使用备用方案"
+  reload_pm2
+fi
 
 if [[ $AutoStartBot == true ]]; then
   log_with_style "INFO" "🤖  3. 启动 bot..."
