@@ -127,7 +127,11 @@ fn stage(admin: &Admin) -> Result<tempfile::TempDir> {
     // Run the same schema, journal and dual-account checks as a cold start
     // against the staging copy. Keep unselected live folders intact.
     fs::create_dir_all(next.join("config/.rust-scheduler"))?;
-    crate::bootstrap::prepare(&next.join("db/database.sqlite")).map_err(|e| e.to_string())?;
+    crate::bootstrap::prepare(
+        &next.join("db/database.sqlite"),
+        crate::bootstrap::Target::Staged,
+    )
+    .map_err(|e| e.to_string())?;
     for item in fs::read_dir(&next)? {
         let entry = item?;
         if !selected.contains(&entry.file_name().to_str().ok_or("invalid name")?) {

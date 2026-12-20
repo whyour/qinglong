@@ -23,6 +23,17 @@ struct HttpState {
     english_default: bool,
 }
 
+pub(crate) fn default_english() -> bool {
+    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .find_map(|k| env::var(k).ok().filter(|s| !s.is_empty()))
+        .unwrap_or_default();
+    locale.is_empty()
+        || locale == "POSIX"
+        || locale.split('.').next() == Some("C")
+        || locale.starts_with("en")
+}
+
 pub(super) fn router(db: Database) -> Result<Router, Box<dyn Error>> {
     let base = env::var("QlBaseUrl").unwrap_or_default();
     let prefix = if base.trim_matches('/').is_empty() {
@@ -42,10 +53,6 @@ pub(super) fn router(db: Database) -> Result<Router, Box<dyn Error>> {
             ));
         }
     }
-    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
-        .iter()
-        .find_map(|k| env::var(k).ok().filter(|s| !s.is_empty()))
-        .unwrap_or_default();
     let state = HttpState {
         database: db.path.clone(),
         preferences: Database {
@@ -54,10 +61,7 @@ pub(super) fn router(db: Database) -> Result<Router, Box<dyn Error>> {
         },
         prefix,
         env_js: lines.join("\n").into(),
-        english_default: locale.is_empty()
-            || locale == "POSIX"
-            || locale.split('.').next() == Some("C")
-            || locale.starts_with("en"),
+        english_default: default_english(),
     };
     let env_js = state.env_js.clone();
     let app = panel::router(db, true)?

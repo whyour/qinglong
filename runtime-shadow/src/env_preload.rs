@@ -83,13 +83,14 @@ fn prepare(root: &Path, backup: &Path, name: &str, bytes: &[u8]) -> io::Result<P
     })
 }
 
-fn install(
+fn install<const N: usize>(
     root: &Path,
-    contents: [String; 3],
+    names: [&str; N],
+    contents: [String; N],
     verify: impl FnOnce() -> Result<()>,
     commit: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    let targets = NAMES
+    let targets = names
         .iter()
         .map(|name| files::Target::new(root, "", name, false))
         .collect::<io::Result<Vec<_>>>()?;
@@ -98,7 +99,7 @@ fn install(
         .prefix(".ql-env-")
         .tempdir_in(root)?;
     let mut pending = Vec::new();
-    for (name, content) in NAMES.into_iter().zip(contents) {
+    for (name, content) in names.into_iter().zip(contents) {
         pending.push(prepare(root, backup.path(), name, content.as_bytes())?);
     }
     verify()?;
@@ -138,15 +139,74 @@ fn install(
 pub(super) fn publish(tx: Transaction<'_>, verify: impl FnOnce() -> Result<()>) -> Result<()> {
     let root = super::home().join("shell/preload");
     let contents = render(&tx)?;
-    install(&root, contents, verify, || {
+    install(&root, NAMES, contents, verify, || {
         crate::timing::commit(tx)?;
         Ok(())
     })
 }
 
+// /ql/shell/preload is outside the data volume. Regenerate from the
+// committed source of truth before scheduling any recovered or boot task.
+pub(crate) fn publish_startup(tx: Transaction<'_>) -> Result<()> {
+    let root = super::home().join("shell/preload");
+    install_startup(&root, tx)
+}
+
+fn install_startup(root: &Path, tx: Transaction<'_>) -> Result<()> {
+    let info: String = tx.query_row(
+        "SELECT info FROM Auths WHERE type='systemConfig' LIMIT 1",
+        [],
+        |r| r.get(0),
+    )?;
+    let config = serde_json::from_str::<serde_json::Value>(&info)?;
+    let lang = match config["lang"].as_str() {
+        Some("zh") => "zh",
+        Some("en") => "en",
+        _ if crate::http::default_english() => "en",
+        _ => "zh",
+    };
+    let [shell, js, python] = render(&tx)?;
+    let [sh, node, py] = NAMES;
+    install(
+        root,
+        [sh, node, py, "lang_env.sh"],
+        [shell, js, python, format!("export QL_LANG='{lang}'\n")],
+        || Ok(()),
+        || {
+            tx.commit()?;
+            Ok(())
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_rebuilds_files_and_removes_deleted_values() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE Auths(type TEXT, info TEXT);
+            INSERT INTO Auths VALUES('systemConfig','{"lang":"zh"}');
+            CREATE TABLE Envs(name TEXT,value TEXT,status INTEGER,isPinned INTEGER,position INTEGER,createdAt INTEGER);
+            INSERT INTO Envs VALUES('SAMPLE','on',0,0,1,1),('SAMPLE','off',1,0,2,1);"#,
+        ).unwrap();
+        install_startup(root, db.transaction().unwrap()).unwrap();
+        for name in NAMES {
+            let value = fs::read_to_string(root.join(name)).unwrap();
+            assert!(value.contains("SAMPLE") && value.contains("on") && !value.contains("off"));
+        }
+        assert_eq!(fs::read_to_string(root.join("lang_env.sh")).unwrap(), "export QL_LANG='zh'\n");
+        db.execute("DELETE FROM Envs", []).unwrap();
+        install_startup(root, db.transaction().unwrap()).unwrap();
+        for name in NAMES {
+            assert!(!fs::read_to_string(root.join(name)).unwrap().contains("SAMPLE"));
+        }
+    }
+
     #[test]
     fn rollback_restores_prior_files_and_removes_first_install() {
         let tmp = tempfile::tempdir().unwrap();
@@ -155,6 +215,7 @@ mod tests {
         fs::write(root.join("env.py"), "python").unwrap();
         let result = install(
             root,
+            NAMES,
             ["shell".into(), "js".into(), "py".into()],
             || Ok(()),
             || {

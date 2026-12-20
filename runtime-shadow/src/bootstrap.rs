@@ -10,7 +10,12 @@ pub(crate) fn enabled() -> bool {
     env::var("QL_RUST_PANEL").as_deref() == Ok("1")
 }
 
-pub(crate) fn prepare(path: &Path) -> Result<(), Box<dyn Error>> {
+pub(crate) enum Target {
+    Live,
+    Staged,
+}
+
+pub(crate) fn prepare(path: &Path, target: Target) -> Result<(), Box<dyn Error>> {
     if env::var("QL_RUST_STARTUP").as_deref() != Ok("1")
         || env::var("QL_RUST_SCHEDULER").as_deref() != Ok("native")
         || env::var("QL_RUST_CRON_IDS").as_deref() != Ok("all")
@@ -120,7 +125,12 @@ pub(crate) fn prepare(path: &Path) -> Result<(), Box<dyn Error>> {
         }
     }
     tx.execute("INSERT OR IGNORE INTO CrontabViews(name,type,position,createdAt,updatedAt) SELECT '全部任务',1,2250000000000000,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP WHERE NOT EXISTS(SELECT 1 FROM CrontabViews WHERE name='全部任务')",[])?;
-    tx.commit()?;
+    // Only the owner of the live volume may replace task inputs. Restoring a
+    // backup also prepares a candidate database while current tasks can run.
+    match target {
+        Target::Live => super::panel::data::publish_startup(tx).map_err(|e| e.to_string())?,
+        Target::Staged => tx.commit()?,
+    }
     drop(db);
     super::panel::system_command(path, true, false).map_err(|e| e.to_string())?;
     for dir in [

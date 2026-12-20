@@ -3,6 +3,7 @@
 mod config;
 #[path = "environment.rs"]
 mod envs;
+pub(crate) use envs::publish_startup;
 pub(in crate::panel) use envs::{encode_uri, timestamp};
 #[path = "retention.rs"]
 mod retention;

@@ -4,6 +4,7 @@
 mod input;
 #[path = "env_preload.rs"]
 mod preload;
+pub(crate) use preload::publish_startup;
 
 use super::{
     Database, Extension, PanelJson, Reply, Request, Response, State, StatusCode, Uri, Value,

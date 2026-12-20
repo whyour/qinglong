@@ -642,7 +642,7 @@ async fn run_panel() -> Result<(), Box<dyn Error>> {
         let guard =
             panel::operations::system::restore::acquire(&path).map_err(|e| e.to_string())?;
         panel::operations::system::release::boot().map_err(|e| e.to_string())?;
-        bootstrap::prepare(&path)?;
+        bootstrap::prepare(&path, bootstrap::Target::Live)?;
         maintenance.spawn(
             panel::maintain_system_token(&path)
                 .map_err(|_| "could not publish the system token")?,
