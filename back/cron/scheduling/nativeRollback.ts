@@ -80,6 +80,45 @@ export async function nodePlan(db: Sequelize, generated: string) {
   return next;
 }
 
+async function readNodeList() {
+  return readFile(config.crontabFile, 'utf8').catch(
+    (e: NodeJS.ErrnoException) => {
+      if (e.code === 'ENOENT') return null;
+      throw e;
+    },
+  );
+}
+
+// Node-only registration also rewrites crontab.list. Retain both images
+// until the final handback commits, even though no crond spool is installed.
+export async function stageNodeList(db: Sequelize, next: string) {
+  if (
+    !rollbackRequested ||
+    !existsSync(marker()) ||
+    !(await exists(db, 'RustCronProduction'))
+  )
+    return;
+  const current = await readNodeList();
+  await db.transaction(
+    { type: Transaction.TYPES.IMMEDIATE },
+    async (transaction) => {
+      const [owner] = await db.query<{ retired: string | null }>(
+        `SELECT retired FROM RustCronProduction WHERE id=1 AND directory=''
+          AND retired IS $current
+          AND EXISTS (SELECT 1 FROM RustCronTransfer WHERE id=1 AND phase='returning')`,
+        { bind: { current }, transaction, type: QueryTypes.SELECT },
+      );
+      if (!owner) throw new Error('Unexpected Node plan during rollback');
+      if (owner.retired !== next) {
+        await db.query(
+          'UPDATE RustCronProduction SET original_list=retired, retired=$next WHERE id=1',
+          { bind: { next }, transaction },
+        );
+      }
+    },
+  );
+}
+
 export async function returnToNode(
   db: Sequelize,
   readiness: SchedulerReadiness,
@@ -181,16 +220,20 @@ export async function returnToNode(
       async (transaction) => {
         const [owner] = await db.query<{
           directory: string;
+          retired: string | null;
           pending: string | null;
           external: string;
         }>(
           `
-        SELECT directory,pending,external FROM RustCronProduction WHERE id=1
+        SELECT directory,retired,pending,external FROM RustCronProduction WHERE id=1
         AND EXISTS(SELECT 1 FROM RustCronTransfer WHERE phase='returning')
         AND NOT EXISTS(SELECT 1 FROM CronTriggers WHERE owner='rust-timer' AND state IN ('queued','running'))`,
           { type: QueryTypes.SELECT, transaction },
         );
         if (!owner) throw new Error('Incomplete Rust handback');
+        if (!owner.directory && (await readNodeList()) !== owner.retired) {
+          throw new Error('Rollback Node plan was not installed');
+        }
         if (
           owner.directory &&
           (!owner.pending ||

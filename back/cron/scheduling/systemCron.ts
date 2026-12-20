@@ -88,7 +88,13 @@ export class SystemCronAdapter {
         crontab_string = next;
       }
       const plan = system ? await stageSystemPlan(db, rules) : undefined;
-      if (!system) await suspendSystemPlan(db);
+      if (!system) {
+        await suspendSystemPlan(db);
+        if (config.dbPath && process.env.QL_RUST_ROLLBACK === '1') {
+          const { stageNodeList } = await import('./nativeRollback');
+          await stageNodeList(db, crontab_string);
+        }
+      }
       await writeFileWithLock(config.crontabFile, crontab_string);
       if (plan !== undefined) {
         execFileSync('crontab', [config.crontabFile]);
