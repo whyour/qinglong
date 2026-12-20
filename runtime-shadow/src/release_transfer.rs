@@ -226,6 +226,7 @@ pub(super) fn download(
         if input.metadata()?.len() > MAX {
             return Err("Bundle is too large".into());
         }
+        job.publish(json!({"artifact":"qinglong-bundle"}))?;
         snapshot(input, &file, MAX, None)?;
         return Ok(None);
     }
@@ -239,6 +240,7 @@ pub(super) fn download(
     let entry = &index["packages"][target];
     let size = entry["size"].as_u64().unwrap_or(0);
     let expected = candidate(&index, target, url == channel(branch))?;
+    job.publish(json!({"artifact":"qinglong-bundle"}))?;
     job.progress(0, size)?;
     let checksum = fetch(
         entry["url"].as_str().ok_or("missing package URL")?,

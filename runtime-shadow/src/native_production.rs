@@ -138,7 +138,13 @@ fn config(database: &Path) -> Result<PathBuf> {
         .join("config/crontab.list"))
 }
 
-pub(super) fn withdraw(db: &Connection, path: &Path, spool: Option<&Spool>) -> Result<()> {
+pub(super) fn withdraw(
+    db: &Connection,
+    path: &Path,
+    spool: Option<&Spool>,
+    offline: bool,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     if !enabled() {
         return durable::withdrawing(db);
     }
@@ -158,8 +164,12 @@ pub(super) fn withdraw(db: &Connection, path: &Path, spool: Option<&Spool>) -> R
         )? {
             return Err("unknown rollback plan or scheduler directory".into());
         }
+        // Old journals cannot prove which @once mode was active. Keep
+        // blocking rollback in that case, even if the switch is now unset.
         if tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM Crontabs WHERE isDisabled IS NOT 1
+            "SELECT NOT EXISTS(SELECT 1 FROM RustCronSpecial
+             WHERE kind='once-mode' AND epoch='manual')
+             AND EXISTS(SELECT 1 FROM Crontabs WHERE isDisabled IS NOT 1
             AND schedule GLOB '@once *' AND NOT EXISTS(SELECT 1 FROM RustCronSpecial
             WHERE kind='once' AND (epoch=Crontabs.id||':'||substr(schedule,7)
             OR epoch=Crontabs.id||':'||substr(schedule,7)||'000')))",
@@ -212,10 +222,15 @@ pub(super) fn withdraw(db: &Connection, path: &Path, spool: Option<&Spool>) -> R
         if external.contains(super::spool::MARKER) {
             return Err("untracked managed spool".into());
         }
+        if offline {
+            super::takeover::adopt(&tx, path)?;
+        }
         if tx.query_row("SELECT EXISTS(SELECT 1 FROM CronTriggers WHERE state IN ('queued','running') AND owner IS NOT 'rust-timer')",[],|r|r.get::<_,bool>(0))?{
             return Err("legacy jobs still draining".into())
         }
         tx.execute("INSERT INTO RustCronProduction(id,directory,original,original_list,external,retired) VALUES(1,?1,?2,?3,?4,?5)",params![dir,original,list,external,retired])?;
+        // A newly acquired volume starts with Node's manual-only semantics.
+        tx.execute("INSERT OR IGNORE INTO RustCronSpecial VALUES('once-mode','manual')", [])?;
         // Container entrypoint holds crond down until this transaction. The
         // old service may have already dispatched deterministic Node slots.
         let start = env::var("QL_RUST_START_AT")?.parse::<i64>()?;
@@ -227,7 +242,13 @@ pub(super) fn withdraw(db: &Connection, path: &Path, spool: Option<&Spool>) -> R
             [start],
         )?;
     }
+    // Sticky for this ownership epoch. A subsequent cold boot with the
+    // opt-in unset must not silently discard pending timed submissions.
+    if !returning() && env::var("QL_RUST_ONCE_AT").as_deref() == Ok("1") {
+        tx.execute("DELETE FROM RustCronSpecial WHERE kind='once-mode'", [])?;
+    }
     durable::withdrawing(&tx)?;
+    check()?;
     tx.commit()?;
     Ok(())
 }

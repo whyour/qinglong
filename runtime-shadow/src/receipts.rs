@@ -747,6 +747,22 @@ impl Batch {
     }
 }
 
+// A queued legacy row with a start sample or receipt is not proof of an
+// unstarted task. Do not transfer even part of that queue.
+pub(in crate::panel) fn check_unstarted(database: &Path, ids: &BTreeSet<&str>) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let dir = database.parent().ok_or("invalid database")?;
+    let _guard = collector(dir)?;
+    if ids.iter().any(|id| sample(id).is_some())
+        || scan(dir)?.iter().any(|w| ids.contains(w.id.as_str()))
+    {
+        return Err("queued Node task has execution evidence".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn recover(path: &Path) -> Result<Value> {
     let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     db.busy_timeout(std::time::Duration::from_secs(2))?;

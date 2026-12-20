@@ -16,6 +16,8 @@ mod execution;
 pub(crate) mod supervisor;
 #[path = "native_handoff.rs"]
 mod handoff;
+#[path = "native_takeover.rs"]
+mod takeover;
 #[path = "native_manual.rs"]
 mod manual;
 #[path = "native_production.rs"]

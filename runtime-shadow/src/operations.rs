@@ -154,6 +154,11 @@ pub(crate) fn routes(store: Database) -> Router<Database> {
     }
     r
 }
+fn body_error(key: &str, message: &str) -> Value {
+    json!({"statusCode":400,"error":"Bad Request","message":"Validation failed",
+        "validation":{"body":{"source":"body","keys":[key],"message":message}}})
+}
+
 fn unsupported() -> Value {
     json!({"code":501,"message":"Operation unavailable in standalone Rust mode"})
 }
@@ -263,6 +268,8 @@ async fn handle(State(db): State<Database>, request: Request) -> Response {
             _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
     }
+    let subscription_detail = c.method == "GET"
+        && c.path.strip_prefix("/api/subscriptions/").is_some_and(|id| id.parse::<i64>().is_ok());
     let no_store = c.method == "GET" && c.path.starts_with("/api/dependencies/refresh/");
     let result = tokio::task::spawn_blocking(move || -> Result<Value> {
         if c.method == "GET" {
@@ -290,6 +297,17 @@ async fn handle(State(db): State<Database>, request: Request) -> Response {
         };
         if !authorized {
             return Ok(json!({"code":401}));
+        }
+        if c.method == "POST" {
+            match c.path.as_str() {
+                "/api/subscriptions" if c.body.is_object() && c.body.get("type").is_none() => {
+                    return Ok(body_error("type", "\"type\" is required"));
+                }
+                "/api/dependencies" if !c.body.is_array() => {
+                    return Ok(body_error("", "\"value\" must be an array"));
+                }
+                _ => {}
+            }
         }
         let Some(cleanup) = subscriptions::Cleanup::plan(&tx, &c)? else {
             return Ok(invalid());
@@ -326,7 +344,9 @@ async fn handle(State(db): State<Database>, request: Request) -> Response {
                 Some(401) => return crate::panel::denied("invalid_token"),
                 Some(409) => StatusCode::CONFLICT,
                 Some(503) => StatusCode::SERVICE_UNAVAILABLE,
+                Some(500) if subscription_detail => StatusCode::INTERNAL_SERVER_ERROR,
                 Some(404) => StatusCode::NOT_FOUND,
+                None if v["statusCode"] == 400 => StatusCode::BAD_REQUEST,
                 Some(400) if stats || v["message"] == "param schedule error" => StatusCode::OK,
                 Some(400) => StatusCode::BAD_REQUEST,
                 _ => StatusCode::OK,
@@ -477,7 +497,7 @@ impl Call {
             _ => "lang",
         };
         if self.body.as_object().is_none_or(|p| {
-            !(key == "cronConcurrency" && p.is_empty()) && (p.len() != 1 || !p.contains_key(key))
+            !(matches!(key, "cronConcurrency" | "lang") && p.is_empty()) && (p.len() != 1 || !p.contains_key(key))
         }) {
             return Ok(invalid());
         }

@@ -151,7 +151,12 @@ pub(super) fn boot(tx: &Transaction, owner: &str) -> Result<()> {
     {
         let ids = tx
             .prepare(
-                "SELECT id FROM Crontabs WHERE id>0 AND schedule GLOB '@boot*' AND isDisabled IS NOT 1",
+                // Preserve an accepted single-instance submission and its
+                // queue token across a restart instead of superseding it.
+                "SELECT id FROM Crontabs c WHERE id>0 AND schedule GLOB '@boot*' AND isDisabled IS NOT 1
+                 AND (allow_multiple_instances=1 OR NOT EXISTS(
+                    SELECT 1 FROM CronTriggers t JOIN CronManualSubmissions m ON m.trigger_id=t.id
+                    WHERE t.cron_id=c.id AND t.state='queued' AND m.token=c.queued_token))",
             )?
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<Selection>>()?;

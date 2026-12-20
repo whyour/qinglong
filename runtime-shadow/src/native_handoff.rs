@@ -78,13 +78,19 @@ impl Handoff {
                 }
             }
         }
-        Self::drained(db)?;
+        // Only a cold, exclusively mounted data volume can attest that
+        // an old container is stopped. A live handoff must always drain.
+        let offline = standalone && crate::bootstrap::enabled()
+            && env::var("QL_RUST_NODE_TAKEOVER").as_deref() == Ok("offline");
+        if !offline {
+            Self::drained(db)?;
+        }
         guard.lock.check()?;
         let mut empty = vec![];
         number(&mut empty, 2, 1);
         // A lost reply is ambiguous. Re-register on error, in serialized RPC
         // order, even if the server may have already applied the withdrawal.
-        production::withdraw(db, path, spool)?;
+        production::withdraw(db, path, spool, offline, || guard.check())?;
         // The persistent launcher resumes Rust even after a lost reply.
         // Only a temporary handoff may restore the old timers on drop.
         guard.detached = !production::enabled();

@@ -396,7 +396,7 @@ async fn batch(
     if items.is_empty() {
         return validation(
             "body",
-            json!([]),
+            json!([""]),
             "\"value\" does not contain 1 required value(s)",
         );
     }

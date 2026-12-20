@@ -355,7 +355,7 @@ pub(crate) fn run() -> Result<()> {
         libc::nice(10);
     }
     let mut job = Job { root, state };
-    job.publish(json!({"status":"running","pid":std::process::id(),"artifact":"qinglong-bundle"}))?;
+    job.publish(json!({"status":"running","pid":std::process::id()}))?;
     let result = execute(&mut job, &tmp);
     if let Err(e) = result {
         eprintln!("{e}");
