@@ -331,6 +331,11 @@ impl Drop for ListGuard<'_> {
 // draw from the same budget. Neither holds a connection or blocking thread.
 static WAITING: Semaphore = Semaphore::const_new(256);
 
+enum OnRecovery<T> {
+    Read,
+    Defer(T),
+}
+
 impl Database {
     async fn read<F>(&self, query: F) -> ApiResult
     where
@@ -342,6 +347,18 @@ impl Database {
     // Allow list readers to finish encoding on their existing blocking
     // worker after COMMIT. Keep the same permits, deadline and error mapping.
     async fn read_result<T, F>(&self, query: F) -> Result<T, StatusCode>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
+    {
+        self.read_with_admission(query, OnRecovery::Read).await
+    }
+
+    async fn read_with_admission<T, F>(
+        &self,
+        query: F,
+        on_recovery: OnRecovery<T>,
+    ) -> Result<T, StatusCode>
     where
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
@@ -392,6 +409,15 @@ impl Database {
                     .await
                     .map_err(|reason| reason.status(std::any::type_name::<F>()))?
             };
+            // Let the original FIFO and busy probes run throughout the lock.
+            // Only a dispensable list preference can finish at its turn after
+            // another reader has confirmed recovery. Never skip authentication.
+            if list_cache
+                && let OnRecovery::Defer(value) = on_recovery
+                && readers::CACHE_PRESSURE.observed().is_none()
+            {
+                return Ok(value);
+            }
             slot = acquire().await?;
             Some(permit)
         } else {

@@ -10,13 +10,13 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
+use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use std::{env, error::Error, sync::Arc};
 
 #[derive(Clone)]
 struct HttpState {
     preferences: Database,
-    pending_locale: panel::PendingLocale,
     database: std::path::PathBuf,
     prefix: String,
     env_js: Arc<str>,
@@ -48,7 +48,6 @@ pub(super) fn router(db: Database) -> Result<Router, Box<dyn Error>> {
         .unwrap_or_default();
     let state = HttpState {
         database: db.path.clone(),
-        pending_locale: panel::PendingLocale::default(),
         preferences: Database {
             path: db.path.with_file_name("keyv.sqlite"),
             slots: db.slots.clone(),
@@ -87,25 +86,36 @@ pub(super) fn router(db: Database) -> Result<Router, Box<dyn Error>> {
         .layer(middleware::from_fn_with_state(state, serve)))
 }
 
-async fn english(state: &HttpState) -> bool {
-    // Keep the lock probe, but avoid a FIFO full of identical language
-    // reads ahead of writes. Each follower still occupies a waiting ticket
-    // and has its original deadline. Admission closes before SELECT.
-    let (shared, direct);
-    let lang = if crate::readers::LIST_DEADLINE.try_with(|_| ()).is_ok()
-        && crate::readers::CACHE_PRESSURE.observed().is_some()
-    {
-        shared = state.pending_locale.read(&state.preferences).await;
-        shared.as_deref().ok()
-    } else {
-        direct = state.preferences.read(panel::read_language).await;
-        direct.as_ref().ok().map(|v| &v.0)
-    };
-    match lang.and_then(|v| v["value"].as_str()) {
+fn read_language(conn: &mut rusqlite::Connection, default: bool) -> rusqlite::Result<bool> {
+    let raw: Option<String> = conn
+        .prepare_cached("SELECT value FROM keyv WHERE key=?1")?
+        .query_row(["keyv:lang"], |row| row.get(0))
+        .optional()?;
+    let lang = raw.and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    Ok(match lang.as_ref().and_then(|v| v["value"].as_str()) {
         Some("en") => true,
         Some("zh") => false,
-        _ => state.english_default,
-    }
+        _ => default,
+    })
+}
+
+async fn english(state: &HttpState) -> bool {
+    let default = state.english_default;
+    state.preferences
+        .read_result(move |conn| read_language(conn, default))
+        .await
+        .unwrap_or(default)
+}
+
+async fn list_language(state: &HttpState) -> Option<bool> {
+    let default = state.english_default;
+    state.preferences
+        .read_with_admission(
+            move |conn| read_language(conn, default).map(Some),
+            super::OnRecovery::Defer(None),
+        )
+        .await
+        .unwrap_or(Some(default))
 }
 
 async fn serve(State(state): State<HttpState>, mut request: Request, next: Next) -> Response {
@@ -287,14 +297,17 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
         let handle = crate::timing::scope(trace.clone(), async {
             let _total = crate::timing::start(crate::timing::Total);
             if localized && !defer_locale {
-                let en = english(&state).await;
                 if list {
-                    locale = Some(en);
+                    locale = list_language(&state).await;
+                    if let Some(en) = locale {
+                        request.extensions_mut().insert(en);
+                    }
+                } else {
+                    request.extensions_mut().insert(english(&state).await);
                 }
-                request.extensions_mut().insert(en);
             }
             let response = next.run(request).await;
-            if defer_locale
+            if list && locale.is_none()
                 && (response.headers().contains_key("x-ql-auth-error")
                     || response.status() == StatusCode::INTERNAL_SERVER_ERROR)
             {

@@ -318,39 +318,8 @@ impl Sessions {
     }
 
     async fn queued_list_snapshot(&self) -> Result<Arc<Value>, StatusCode> {
-        self.pending.queued(&self.db, read_session).await
-    }
-}
-
-// Each pending group belongs to one key and one router. Never let a
-// language lookup join a session read, even if both use the same database.
-#[derive(Clone, Default)]
-pub(super) struct PendingLocale(Arc<PendingAuth>);
-
-pub(super) fn read_language(conn: &mut rusqlite::Connection) -> rusqlite::Result<Value> {
-    let raw: Option<String> = conn
-        .prepare_cached("SELECT value FROM keyv WHERE key=?1")?
-        .query_row(["keyv:lang"], |row| row.get(0))
-        .optional()?;
-    Ok(raw
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .unwrap_or(Value::Null))
-}
-
-impl PendingLocale {
-    pub(super) async fn read(&self, db: &Database) -> Result<Arc<Value>, StatusCode> {
-        self.0.queued(db, read_language).await
-    }
-}
-
-impl PendingAuth {
-    async fn queued(
-        self: &Arc<Self>,
-        db: &Database,
-        query: fn(&mut rusqlite::Connection) -> rusqlite::Result<Value>,
-    ) -> Result<Arc<Value>, StatusCode> {
         const BUSY: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
-        match self.join() {
+        match self.pending.join() {
             AuthRead::Joined(mut rx) => {
                 let _ticket = crate::WAITING.try_acquire().map_err(|_| BUSY)?;
                 let end = crate::readers::read_deadline();
@@ -361,13 +330,11 @@ impl PendingAuth {
                 rx.borrow_and_update().clone().ok_or(BUSY)
             }
             AuthRead::First(seal, tx) => {
-                let PanelJson(record) = db
-                    .read(move |conn| {
-                        // Dropping the closure on cancellation also closes admission.
-                        drop(seal);
-                        query(conn)
-                    })
-                    .await?;
+                let PanelJson(record) = self.db.read(move |conn| {
+                    // Dropping the closure on cancellation also closes admission.
+                    drop(seal);
+                    read_session(conn)
+                }).await?;
                 let record = Arc::new(record);
                 let _ = tx.send(Some(record.clone()));
                 Ok(record)
