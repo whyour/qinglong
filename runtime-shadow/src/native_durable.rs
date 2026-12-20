@@ -90,11 +90,21 @@ pub(super) fn timestamp(rule: &str) -> Option<i64> {
         _ => None,
     }
 }
+// Node treats both markers as prefixes. A suffix on @once is opaque
+// unless the operator explicitly enables Rust's timestamp extension.
+fn legacy_special(rule: &str, boot: bool, timed: bool) -> bool {
+    (boot && rule.starts_with("@boot"))
+        || rule == "@once"
+        || (!timed && rule.starts_with("@once"))
+}
+
 pub(super) fn supported(rule: &str) -> bool {
     enabled()
-        && (rule == "@once"
-            || (rule == "@boot" && env::var_os("QL_RUST_BOOT_ID").is_some())
-            || timestamp(rule).is_some())
+        && (legacy_special(
+            rule,
+            env::var_os("QL_RUST_BOOT_ID").is_some(),
+            env::var("QL_RUST_ONCE_AT").as_deref() == Ok("1"),
+        ) || timestamp(rule).is_some())
 }
 
 pub(super) fn deadlines(db: &Connection) -> Result<BTreeMap<i64, i64>> {
@@ -141,7 +151,7 @@ pub(super) fn boot(tx: &Transaction, owner: &str) -> Result<()> {
     {
         let ids = tx
             .prepare(
-                "SELECT id FROM Crontabs WHERE id>0 AND schedule='@boot' AND isDisabled IS NOT 1",
+                "SELECT id FROM Crontabs WHERE id>0 AND schedule GLOB '@boot*' AND isDisabled IS NOT 1",
             )?
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<Selection>>()?;
@@ -213,4 +223,24 @@ pub(super) fn busy(tx: &Transaction, id: i64, replay: bool) -> Result<bool> {
              AND state='running' AND (?2 OR (source='recovery' AND owner='rust-timer')))",
         )?
         .query_row(params![id, replay], |r| r.get(0))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::legacy_special;
+
+    #[test]
+    fn legacy_rules_respect_boot_ownership_and_explicit_timestamps() {
+        for rule in ["@boot", "@boot legacy", "@boot:old"] {
+            assert!(legacy_special(rule, true, false));
+            assert!(!legacy_special(rule, false, false));
+        }
+        for rule in ["@once manual", "@once 2208988800", "@once:old"] {
+            assert!(legacy_special(rule, false, false));
+            assert!(!legacy_special(rule, false, true));
+        }
+        assert!(legacy_special("@once", false, true));
+        assert!(!legacy_special("@BOOT", true, false));
+        assert!(!legacy_special("0 * * * *", true, false));
+    }
 }
