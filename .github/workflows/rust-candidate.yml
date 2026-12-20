@@ -119,7 +119,7 @@ jobs:
           }
           mkdir candidate
           cp "$QL_MATRIX_WORK/$RUST_TARGET/result.json" candidate/build.json
-      - name: Build the standalone image and matching upgrade archive without publishing
+      - name: Build the standalone, rollback and upgrade artifacts without publishing
         env:
           BUILDX_NO_DEFAULT_ATTESTATIONS: '1'
         run: |
@@ -129,7 +129,12 @@ jobs:
           cmp "$NATIVE_DIR/qinglong-runtime-shadow" "$RUNNER_TEMP/native/qinglong-runtime-shadow"
           docker buildx bake -f docker/rust-candidate.hcl
           docker load -i candidate.tar
+          docker load -i rollback.tar
           python3 runtime-shadow/acceptance/verify-candidate.py candidate
+          mkdir rollback
+          python3 runtime-shadow/acceptance/verify-rollback.py candidate rollback
+          gzip -1 <rollback.tar > rollback/image.tar.gz
+          (cd rollback && sha256sum image.tar.gz image.json > SHA256SUMS)
           gzip -1 <candidate.tar > candidate/image.tar.gz
           cd candidate
           sha256sum image.tar.gz image.json build.json upgrade/* > SHA256SUMS
@@ -137,6 +142,15 @@ jobs:
         with:
           name: rust-${{ matrix.name }}-${{ github.sha }}
           path: candidate/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+      # Keep the rollback image out of the rust-* upgrade index inputs.
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ql-rollback-${{ matrix.name }}-${{ github.sha }}
+          path: rollback/
           compression-level: 0
           if-no-files-found: error
           retention-days: 1

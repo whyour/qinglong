@@ -7,7 +7,7 @@ variable "TARGET_NAME" {}
 variable "NATIVE_DIR" {}
 
 group "default" {
-  targets = ["candidate", "upgrade"]
+  targets = ["candidate", "rollback", "upgrade"]
 }
 
 target "platform" {
@@ -44,6 +44,17 @@ target "candidate" {
   }
   tags = ["ql-rust-check:${TARGET_NAME}-${SOURCE_COMMIT}"]
   output = ["type=docker,dest=./candidate.tar"]
+}
+
+target "rollback" {
+  inherits = ["native"]
+  dockerfile = "docker/Dockerfile.rollback"
+  args = {
+    TARGET_NAME = TARGET_NAME
+    LIBC = LIBC
+  }
+  tags = ["ql-rust-rollback:${TARGET_NAME}-${SOURCE_COMMIT}"]
+  output = ["type=docker,dest=./rollback.tar"]
 }
 
 target "upgrade" {
