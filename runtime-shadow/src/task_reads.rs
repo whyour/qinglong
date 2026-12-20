@@ -88,6 +88,10 @@ impl Window {
         self
     }
 
+    pub(super) fn packed(self, pages: Vec<Bytes>) -> Response {
+        page_response(pages.into(), self.index)
+    }
+
     // Encode each slice once using the normal Express-compatible serializer.
     // Only per-page bytes reach the outer ETag/compression middleware.
     pub(super) fn response(self, mut value: Value) -> Response {

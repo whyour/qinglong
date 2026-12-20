@@ -67,45 +67,50 @@ fn project<'a>(
     let mut object = Map::with_capacity(names.len());
     for (index, &name) in names.iter().enumerate() {
         let raw = raw(index)?;
-        let value = match (raw, name) {
-            (ValueRef::Null, _) => Value::Null,
-            (ValueRef::Integer(n), "saved" | "skip_if_pending") => Value::Bool(n != 0),
-            (ValueRef::Integer(n), _) => json!(n),
-            (ValueRef::Real(n), _) => json!(n),
-            (
-                ValueRef::Text(_),
-                "filters" | "sorts" | "labels" | "extra_schedules" | "scopes" | "tokens",
-            ) => serde_json::from_str(raw.as_str()?).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(index, Type::Text, Box::new(e))
-            })?,
-            (ValueRef::Text(_), "createdAt" | "updatedAt") => {
-                let s = raw.as_str()?;
-                // Sequelize's SQLite dialect appends its configured UTC offset to
-                // unzoned timestamps, including SQLite CURRENT_TIMESTAMP values.
-                let date = DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f %:z")
-                    .or_else(|_| DateTime::parse_from_rfc3339(s))
-                    .map(|date| date.to_utc())
-                    .or_else(|_| {
-                        NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f")
-                            .map(|date| date.and_utc())
-                    });
-                json!(
-                    date.ok()
-                        .map(|date| date.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
-                )
-            }
-            (ValueRef::Text(_), _) => json!(raw.as_str()?),
-            (ValueRef::Blob(_), _) => {
-                return Err(rusqlite::Error::InvalidColumnType(
-                    index,
-                    name.into(),
-                    Type::Blob,
-                ));
-            }
-        };
+        let value = project_cell(index, name, raw)?;
         object.insert(name.to_owned(), value);
     }
     Ok(Value::Object(object))
+}
+
+fn project_cell(index: usize, name: &str, raw: ValueRef<'_>) -> rusqlite::Result<Value> {
+    let value = match (raw, name) {
+        (ValueRef::Null, _) => Value::Null,
+        (ValueRef::Integer(n), "saved" | "skip_if_pending") => Value::Bool(n != 0),
+        (ValueRef::Integer(n), _) => json!(n),
+        (ValueRef::Real(n), _) => json!(n),
+        (
+            ValueRef::Text(_),
+            "filters" | "sorts" | "labels" | "extra_schedules" | "scopes" | "tokens",
+        ) => serde_json::from_str(raw.as_str()?).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(index, Type::Text, Box::new(e))
+        })?,
+        (ValueRef::Text(_), "createdAt" | "updatedAt") => {
+            let s = raw.as_str()?;
+            // Sequelize's SQLite dialect appends its configured UTC offset to
+            // unzoned timestamps, including SQLite CURRENT_TIMESTAMP values.
+            let date = DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f %:z")
+                .or_else(|_| DateTime::parse_from_rfc3339(s))
+                .map(|date| date.to_utc())
+                .or_else(|_| {
+                    NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f")
+                        .map(|date| date.and_utc())
+                });
+            json!(
+                date.ok()
+                    .map(|date| date.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+            )
+        }
+        (ValueRef::Text(_), _) => json!(raw.as_str()?),
+        (ValueRef::Blob(_), _) => {
+            return Err(rusqlite::Error::InvalidColumnType(
+                index,
+                name.into(),
+                Type::Blob,
+            ));
+        }
+    };
+    Ok(value)
 }
 
 type ApiResult = Result<PanelJson, StatusCode>;

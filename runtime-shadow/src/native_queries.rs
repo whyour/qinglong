@@ -4,6 +4,7 @@ use super::{Database, Extension, Reply, Response, Uri, validation};
 use crate::panel::task_reads::{Searches, Window};
 use crate::{TASK_COLUMNS, panel::data::encode_uri, record};
 use axum::{
+    body::Bytes,
     extract::{Path, State},
     response::IntoResponse,
 };
@@ -226,13 +227,13 @@ impl Query {
         db: &mut Connection,
         terms: Vec<String>,
         size: i64,
-        encode: impl Fn(Value) -> T,
+        encode: impl Fn(Selection) -> rusqlite::Result<T>,
     ) -> rusqlite::Result<Vec<T>> {
         let mut pages = Vec::with_capacity(terms.len());
         while pages.len() < terms.len() {
             let selected = Self::search_slice(db, &terms[pages.len()..], size)?;
             for page in selected {
-                pages.push(encode(page.finish()?));
+                pages.push(encode(page)?);
             }
         }
         Ok(pages)
@@ -397,8 +398,9 @@ impl Query {
         ));
         Some(q)
     }
+    #[cfg(test)]
     fn read(self, db: &mut Connection, page: i64, size: i64) -> rusqlite::Result<Value> {
-        self.read_window(db, page, size, 1)
+        self.read_window(db, page, size, 1)?.finish()
     }
     fn read_window(
         self,
@@ -406,14 +408,14 @@ impl Query {
         page: i64,
         size: i64,
         width: i64,
-    ) -> rusqlite::Result<Value> {
+    ) -> rusqlite::Result<Selection> {
         let tx = db.transaction()?;
         let page = self.select(&tx, page, size, width, None)?;
         tx.commit()?;
         if size > 100 {
             crate::readers::wake_writer();
         }
-        page.finish()
+        Ok(page)
     }
     fn select(
         mut self,
@@ -543,6 +545,60 @@ impl Selection {
             total: Some(count),
         }
     }
+    // Keep one projection per large result, after releasing the read
+    // transaction. A repeated cell is reusable only within this snapshot.
+    // The ordinary path handles short, filtered and unbounded results.
+    fn packed(&self, width: i64, size: i64) -> rusqlite::Result<Option<Vec<Bytes>>> {
+        let (SelectedRows::Raw(cells), Some(total)) = (&self.rows, self.total) else {
+            return Ok(None);
+        };
+        let columns = TASK_COLUMNS.as_bytes().iter().filter(|&&c| c == b',').count() + 1;
+        if cells.len() < 64 * columns {
+            return Ok(None);
+        }
+        let names: Vec<_> = TASK_COLUMNS.split(',').collect();
+        let mut row = crate::project(&names, |_| Ok(rusqlite::types::ValueRef::Null))?;
+        let mut previous: Option<&[Sql]> = None;
+        let mut rows = cells.chunks_exact(columns);
+        let mut pages = Vec::with_capacity(width as usize);
+        let mut cache = BTreeMap::new();
+        let at = now();
+        for _ in 0..width {
+            let mut body = Vec::new();
+            body.extend_from_slice(br#"{"code":200,"data":{"data":["#);
+            for (offset, next) in rows.by_ref().take(size as usize).enumerate() {
+                // project() inserted the fixed TASK_COLUMNS in order.
+                // upcoming() appends nextRunTime and normalizes extra_schedules.
+                // Always restore the latter, even when adjacent SQL values match.
+                let fields = row.as_object_mut().unwrap().values_mut();
+                for (i, (field, &name)) in fields.zip(&names).enumerate() {
+                    if name == "extra_schedules" || previous.is_none_or(|old| old[i] != next[i]) {
+                        *field = crate::project_cell(i, name, (&next[i]).into())?;
+                    }
+                }
+                previous = Some(next);
+                upcoming(&mut row, at, &mut cache);
+                if offset != 0 {
+                    body.push(b',');
+                }
+                crate::response::write_value(&row, &mut body);
+            }
+            body.extend_from_slice(br#"],"total":"#);
+            crate::response::write_value(&json!(total), &mut body);
+            body.extend_from_slice(b"}}");
+            pages.push(Bytes::from(body));
+        }
+        debug_assert!(rows.next().is_none());
+        Ok(Some(pages))
+    }
+
+    fn bytes(self, size: i64) -> rusqlite::Result<Bytes> {
+        if let Some(mut pages) = self.packed(1, size)? {
+            return pages.pop().ok_or(rusqlite::Error::InvalidQuery);
+        }
+        Ok(crate::response::encode(&self.finish()?).into())
+    }
+
     fn finish(self) -> rusqlite::Result<Value> {
         let total = self.total;
         let mut rows = match self.rows {
@@ -587,9 +643,7 @@ pub(super) async fn list(
         // starts. No batching timer or extra place in the admission queue.
         return match db
             .read_result(move |db| {
-                Query::search_pages(db, group.seal(), size, |page| {
-                    crate::response::encode(&page).into()
-                })
+                Query::search_pages(db, group.seal(), size, |page| page.bytes(size))
             })
             .await
         {
@@ -599,7 +653,13 @@ pub(super) async fn list(
     }
     if let Some(Extension(w)) = window {
         return db
-            .read_result(move |db| q.read_window(db, w.first, size, w.width).map(|doc| w.response(doc)))
+            .read_result(move |db| {
+                let selection = q.read_window(db, w.first, size, w.width)?;
+                if let Some(pages) = selection.packed(w.width, size)? {
+                    return Ok(w.packed(pages));
+                }
+                selection.finish().map(|doc| w.response(doc))
+            })
             .await
             .into_response();
     }
@@ -611,18 +671,23 @@ pub(super) async fn list(
         let terms = vec![term.clone()];
         return db
             .read_result(move |db| {
-                Query::search_pages(db, terms, size, |page| crate::PanelJson(page).into_response())?
+                Query::search_pages(db, terms, size, |page| page.bytes(size))?
                     .pop()
+                    .map(json_body)
                     .ok_or(rusqlite::Error::InvalidQuery)
             })
             .await
             .into_response();
     }
     db.read_result(move |db| {
-        q.read(db, page, size).map(|doc| crate::PanelJson(doc).into_response())
+        q.read_window(db, page, size, 1)?.bytes(size).map(json_body)
     })
     .await
     .into_response()
+}
+
+fn json_body(bytes: Bytes) -> Response {
+    ([(axum::http::header::CONTENT_TYPE, "application/json")], bytes).into_response()
 }
 
 #[cfg(test)]
@@ -657,7 +722,7 @@ mod tests {
         for term in ["name:作业67", "作业", "command:echo 2", "label:X", "%", "_", "no hits"] {
             for size in [1, 10, 32, 500] {
                 let q = Query::build(&BTreeMap::from([("searchValue".into(), term.into())])).unwrap();
-                let pages = Query::search_pages(&mut db, vec![term.into()], size, std::convert::identity)?;
+                let pages = Query::search_pages(&mut db, vec![term.into()], size, Selection::finish)?;
                 assert_eq!(pages[0], q.read(&mut db, 1, size)?);
             }
         }
@@ -728,7 +793,7 @@ mod tests {
                     let width = (100usize / size as usize).clamp(4, 8);
                     for chunk in terms.chunks(width) {
                         let searches = chunk.iter().map(|term| (*term).to_owned()).collect();
-                        let batch = Query::search_pages(&mut db, searches, size, std::convert::identity)?;
+                        let batch = Query::search_pages(&mut db, searches, size, Selection::finish)?;
                         for (i, term) in chunk.iter().enumerate() {
                             let q = Query::build(&BTreeMap::from([(
                                 "searchValue".to_owned(),
@@ -743,7 +808,7 @@ mod tests {
             for size in [51, 100, 200, 500] {
                 for first in [1, 3, 119] {
                     let q = || Query::build(&BTreeMap::new()).unwrap();
-                    let pair = q().read_window(&mut db, first, size, 2)?;
+                    let pair = q().read_window(&mut db, first, size, 2)?.finish()?;
                     let mut expected = vec![];
                     for page in [first, first + 1] {
                         let doc = q().read(&mut db, page, size)?;
@@ -754,6 +819,33 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn packed_rows_match_single_reads_across_changes_and_partial_pages() -> rusqlite::Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch(include_str!("panel_schema.sql"))?;
+        db.execute_batch(r#"WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<99)
+          INSERT INTO Crontabs(id,name,command,saved,status,isDisabled,createdAt,updatedAt)
+          SELECT i,'任务"' || i,'echo ' || i,0,1,i%2,'2026-01-01 10:20:30.123 +08:00',
+            '2026-01-01 00:00:00' FROM ids;
+          UPDATE Crontabs SET labels='["x",{"9":1,"1":2}]',extra_schedules='[null,{"schedule":"0 0 * * *"}]' WHERE id%3=0;
+          UPDATE Crontabs SET work_dir='/', pid=9007199254740993 WHERE id%5=0;"#)?;
+        let query = || Query::build(&BTreeMap::new()).unwrap();
+        for size in [64, 80, 100] {
+            let window = query().read_window(&mut db, 1, size, 2)?;
+            let packed = window.packed(2, size)?.unwrap();
+            assert_eq!(packed.len(), 2);
+            for (i, bytes) in packed.iter().enumerate() {
+                let expected = query().read(&mut db, i as i64 + 1, size)?;
+                assert_eq!(bytes.as_ref(), crate::response::encode(&expected));
+            }
+        }
+        db.execute("UPDATE Crontabs SET labels='broken' WHERE id=99", [])?;
+        let bad = query().read_window(&mut db, 1, 100, 1)?;
+        assert!(bad.packed(1, 100).is_err());
+        assert!(bad.finish().is_err());
         Ok(())
     }
 
@@ -792,7 +884,15 @@ mod tests {
                 let all = query().read(&mut db, 0, 0)?;
                 let rows = all["data"]["data"].as_array().unwrap();
                 for (i, expected) in rows.chunks(1000).enumerate() {
-                    let part = query().read_window(&mut db, 2 * i as i64 + 1, 500, 2)?;
+                    let selection = query().read_window(&mut db, 2 * i as i64 + 1, 500, 2)?;
+                    let packed = selection.packed(2, 500)?;
+                    let part = selection.finish()?;
+                    if let Some(pages) = packed {
+                        for (offset, bytes) in pages.iter().enumerate() {
+                            let doc = query().read(&mut db, (2 * i + offset + 1) as i64, 500)?;
+                            assert_eq!(bytes.as_ref(), crate::response::encode(&doc));
+                        }
+                    }
                     assert_eq!(part["data"]["total"], rows.len());
                     assert_eq!(part["data"]["data"].as_array().unwrap(), expected);
                 }

@@ -12,7 +12,7 @@ fn array_index(key: &str) -> Option<u32> {
     (index != u32::MAX && index.to_string() == key).then_some(index)
 }
 
-fn write_value(value: &Value, out: &mut Vec<u8>) {
+pub(super) fn write_value(value: &Value, out: &mut Vec<u8>) {
     match value {
         Value::Number(n) => {
             let mut buffer = ryu_js::Buffer::new();
