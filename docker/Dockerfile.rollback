@@ -12,7 +12,7 @@ RUN --network=none set -eu; \
       glibc) test -f /etc/debian_version ;; \
       *) exit 1 ;; \
     esac; \
-    command -v pm2; test -s /ql/static/build/app.js; \
+    test -s /ql/.env; command -v pm2; test -s /ql/static/build/app.js; \
     test -s /ql/static/build/cron/scheduling/nativeRollback.js; \
     test -x /ql/docker/docker-entrypoint.sh; \
     if [ "$TARGET_NAME" = armv6-musl ]; then export QEMU_CPU=arm1176; fi; \

@@ -20,6 +20,8 @@ use std::{
 };
 #[path = "catalog.rs"]
 mod catalog;
+#[path = "catalog_input.rs"]
+mod catalog_input;
 #[path = "dashboard.rs"]
 mod dashboard;
 #[path = "dependencies.rs"]
@@ -232,7 +234,7 @@ async fn handle(State(db): State<Database>, request: Request) -> Response {
     let Some(data) = db.path.parent().and_then(Path::parent) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let c = Call {
+    let mut c = Call {
         data: data.to_owned(),
         root: std::env::var_os("QL_DIR")
             .map(PathBuf::from)
@@ -304,16 +306,8 @@ async fn handle(State(db): State<Database>, request: Request) -> Response {
         if !authorized {
             return Ok(json!({"code":401}));
         }
-        if c.method == "POST" {
-            match c.path.as_str() {
-                "/api/subscriptions" if c.body.is_object() && c.body.get("type").is_none() => {
-                    return Ok(body_error("type", "\"type\" is required"));
-                }
-                "/api/dependencies" if !c.body.is_array() => {
-                    return Ok(body_error("", "\"value\" must be an array"));
-                }
-                _ => {}
-            }
+        if let Err(error) = catalog_input::validate(&c.path, &c.method, &mut c.body) {
+            return Ok(error);
         }
         let Some(cleanup) = subscriptions::Cleanup::plan(&tx, &c)? else {
             return Ok(invalid());

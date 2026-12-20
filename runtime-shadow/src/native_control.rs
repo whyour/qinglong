@@ -391,7 +391,7 @@ async fn batch(
     headers: HeaderMap,
 ) -> Response {
     let Some(items) = body.0.as_array() else {
-        return validation("body", json!([]), "\"value\" must be an array");
+        return validation("body", json!([""]), "\"value\" must be an array");
     };
     if items.is_empty() {
         return validation(
