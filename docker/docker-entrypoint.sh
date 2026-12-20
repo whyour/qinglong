@@ -125,6 +125,14 @@ if [[ ${QL_RUST_STARTUP:-} == 1 || ( ${QL_RUST_ROLLBACK:-} == 1 && -d "$dir_conf
   fi
   export QL_RUST_BIN="${QL_RUST_BIN:-$QL_DIR/bin/qinglong-runtime-shadow}"
   [[ $QL_RUST_BIN = /* && -x $QL_RUST_BIN ]] || { echo "Missing Rust scheduler binary" >&2; exit 1; }
+  # A mounted executable may require a loader absent in the Node image.
+  # Fail before starting PM2 or either scheduler on an incompatible rollback.
+  if [[ ${QL_RUST_ROLLBACK:-} == 1 ]]; then
+    "$QL_RUST_BIN" --upgrade-probe >/dev/null || {
+      echo "Rust rollback binary failed its startup probe. Check architecture, libc and runtime libraries." >&2
+      exit 1
+    }
+  fi
   export QL_RUST_START_AT="$(date +%s)000"
   export QL_RUST_BOOT_ID="${QL_RUST_BOOT_ID:-$(cat /proc/sys/kernel/random/boot_id)-$(awk '{print $22}' /proc/1/stat)}"
   if [[ ${QL_SCHEDULER:-} == system ]] || { [[ -z ${QL_SCHEDULER:-} ]] && command -v crond >/dev/null; }; then

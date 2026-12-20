@@ -81,10 +81,6 @@ pub(super) fn serve(db: &Connection, c: &Call) -> Result<Value> {
             )
             .optional()?;
         let Some(row) = row else {
-            if !dep && parts.next().is_none() {
-                let selector = json!({"id":id});
-                return Ok(json!({"code":500, "message":format!("Subscription {selector} not found")}));
-            }
             return Ok(json!({"code":404}));
         };
         return Ok(match parts.next() {

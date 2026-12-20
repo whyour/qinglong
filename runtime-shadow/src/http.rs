@@ -390,12 +390,13 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
             )
                 .into_response();
         }
-        // A corrupt script archive has a localized public diagnostic. Mask all other 500s.
+        // Only explicitly typed public diagnostics may bypass 500 redaction.
         if res.status() == StatusCode::INTERNAL_SERVER_ERROR
             && res
                 .extensions()
                 .get::<panel::scripts::HistoryError>()
                 .is_none()
+            && res.extensions().get::<panel::operations::MissingSubscription>().is_none()
         {
             let en = match locale {
                 Some(en) => en,

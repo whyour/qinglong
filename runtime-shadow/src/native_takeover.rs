@@ -9,18 +9,18 @@ fn gone(birth: &str) -> Result<u32> {
     let valid = parts.next() == Some("crond")
         && parts.next().is_some_and(|p| {
             p.parse::<u32>()
-                .is_ok_and(|pid| pid > 0 && pid <= i32::MAX as u32)
+                .is_ok_and(|pid| pid > 0 && pid <= i32::MAX as u32 && p == pid.to_string())
         })
         && parts
             .next()
-            .is_some_and(|v| v.parse::<u64>().is_ok_and(|n| n > 0))
+            .is_some_and(|v| v.parse::<u64>().is_ok_and(|n| n > 0 && v == n.to_string()))
         && parts.next().is_some_and(|boot| {
             boot.len() == 36
                 && boot.bytes().enumerate().all(|(i, c)| {
                     if matches!(i, 8 | 13 | 18 | 23) {
                         c == b'-'
                     } else {
-                        c.is_ascii_hexdigit()
+                        c.is_ascii_hexdigit() && !c.is_ascii_uppercase()
                     }
                 })
         })
@@ -164,6 +164,10 @@ mod tests {
     fn live_or_malformed_process_is_not_proof_of_exit() {
         let birth = super::super::queue::identity(std::process::id()).unwrap();
         assert!(gone(&birth).is_err());
+        let (prefix, ticks) = birth.rsplit_once(':').unwrap().0.rsplit_once(':').unwrap();
+        let boot = birth.rsplit_once(':').unwrap().1;
+        assert!(gone(&format!("{prefix}:0{ticks}:{boot}")).is_err());
+        assert!(gone(&format!("{prefix}:{ticks}:AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA")).is_err());
         for value in [
             "http",
             "crond:0",

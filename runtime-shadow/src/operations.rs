@@ -154,6 +154,11 @@ pub(crate) fn routes(store: Database) -> Router<Database> {
     }
     r
 }
+// The public develop error for a missing subscription is a fixed template,
+// never the text of an internal failure.
+#[derive(Clone)]
+pub(crate) struct MissingSubscription;
+
 fn body_error(key: &str, message: &str) -> Value {
     json!({"statusCode":400,"error":"Bad Request","message":"Validation failed",
         "validation":{"body":{"source":"body","keys":[key],"message":message}}})
@@ -268,8 +273,9 @@ async fn handle(State(db): State<Database>, request: Request) -> Response {
             _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
     }
-    let subscription_detail = c.method == "GET"
-        && c.path.strip_prefix("/api/subscriptions/").is_some_and(|id| id.parse::<i64>().is_ok());
+    let subscription_id = c.path.strip_prefix("/api/subscriptions/")
+        .filter(|_| c.method == "GET")
+        .and_then(|id| id.parse::<i64>().ok());
     let no_store = c.method == "GET" && c.path.starts_with("/api/dependencies/refresh/");
     let result = tokio::task::spawn_blocking(move || -> Result<Value> {
         if c.method == "GET" {
@@ -339,12 +345,18 @@ async fn handle(State(db): State<Database>, request: Request) -> Response {
     .await;
     match result {
         Ok(Ok(v)) => {
+            if let Some(id) = subscription_id && v["code"] == 404 {
+                let selector = json!({"id":id});
+                let body = json!({"code":500,"message":format!("Subscription {selector} not found")});
+                let mut response = (StatusCode::INTERNAL_SERVER_ERROR, PanelJson(body)).into_response();
+                response.extensions_mut().insert(MissingSubscription);
+                return response;
+            }
             let status = match v["code"].as_u64() {
                 Some(501) => StatusCode::NOT_IMPLEMENTED,
                 Some(401) => return crate::panel::denied("invalid_token"),
                 Some(409) => StatusCode::CONFLICT,
                 Some(503) => StatusCode::SERVICE_UNAVAILABLE,
-                Some(500) if subscription_detail => StatusCode::INTERNAL_SERVER_ERROR,
                 Some(404) => StatusCode::NOT_FOUND,
                 None if v["statusCode"] == 400 => StatusCode::BAD_REQUEST,
                 Some(400) if stats || v["message"] == "param schedule error" => StatusCode::OK,
