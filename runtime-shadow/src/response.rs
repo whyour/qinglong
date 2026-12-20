@@ -34,21 +34,42 @@ fn write_value(value: &Value, out: &mut Vec<u8>) {
         }
         Value::Object(object) => {
             out.push(b'{');
-            let mut entries: Vec<_> = object.iter().collect();
-            // Array-index property names precede other keys, which keep insertion order.
-            entries.sort_by_key(|(key, _)| array_index(key).unwrap_or(u32::MAX));
-            for (i, (key, item)) in entries.into_iter().enumerate() {
-                if i != 0 {
-                    out.push(b',');
-                }
-                serde_json::to_writer(&mut *out, key).expect("writing a string into Vec");
-                out.push(b':');
-                write_value(item, out);
+            // Most objects (including every ordinary task row) have no
+            // array-index keys. Keep insertion order without a temporary Vec.
+            if object.keys().any(|key| array_index(key).is_some()) {
+                let mut entries: Vec<_> = object.iter().collect();
+                entries.sort_by_key(|(key, _)| array_index(key).unwrap_or(u32::MAX));
+                write_fields(entries.into_iter(), out);
+            } else {
+                write_fields(object.iter(), out);
             }
             out.push(b'}');
         }
         _ => serde_json::to_writer(out, value).expect("writing JSON primitives into Vec"),
     }
+}
+
+fn write_fields<'a>(fields: impl Iterator<Item = (&'a String, &'a Value)>, out: &mut Vec<u8>) {
+    for (i, (key, item)) in fields.enumerate() {
+        if i != 0 {
+            out.push(b',');
+        }
+        serde_json::to_writer(&mut *out, key).expect("writing a string into Vec");
+        out.push(b':');
+        write_value(item, out);
+    }
+}
+
+#[test]
+fn express_property_order_preserves_response_bytes() {
+    let doc = serde_json::json!({
+        "z": {"name":"中文","id":7,"labels":[]}, "x": {},
+        "10": true, "02": false, "2": null, "4294967295": 0, "0": "first"
+    });
+    assert_eq!(
+        encode(&doc),
+        r#"{"0":"first","2":null,"10":true,"z":{"name":"中文","id":7,"labels":[]},"x":{},"02":false,"4294967295":0}"#.as_bytes()
+    );
 }
 
 pub(super) fn encode(value: &Value) -> Vec<u8> {

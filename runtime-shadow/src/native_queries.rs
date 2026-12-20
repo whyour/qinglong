@@ -16,7 +16,7 @@ const STATUS:&str="CASE WHEN EXISTS(SELECT 1 FROM CronTriggers WHERE cron_id=Cro
 // Unary + is a no-op in SQLite. Match the expression index only on this
 // path so live-status and custom sorts retain their previous tie order.
 const STORED_ORDER: &str =
-    "FROM Crontabs ORDER BY +isPinned DESC,isDisabled ASC,status ASC,createdAt DESC,id ASC";
+    "ORDER BY +isPinned DESC,isDisabled ASC,status ASC,createdAt DESC,id ASC";
 fn columns() -> String {
     TASK_COLUMNS.replace(",status,", &format!(",{STATUS} AS status,"))
 }
@@ -126,6 +126,7 @@ fn field(name: &str) -> Option<&str> {
 }
 #[derive(Default)]
 struct Query {
+    simple_search: bool,
     conditions: Vec<String>,
     order: Vec<String>,
     args: Vec<Sql>,
@@ -371,6 +372,7 @@ impl Query {
             ))
         }
         if let Some(s) = args.get("searchValue").filter(|s| !s.is_empty()) {
+            q.simple_search = args.keys().all(|k| matches!(k.as_str(), "page" | "size" | "searchValue"));
             let condition = q.search(s);
             q.conditions.push(condition);
         }
@@ -459,7 +461,9 @@ impl Query {
             // Both existence probes and the page are read under the same
             // transaction. Never sort on a stored status when a trigger can
             // override it. Probe each partial trigger index independently.
-            if common
+            // A plain LIKE search can walk the same ordered index. Retain
+            // the predicate and its bindings, and never bypass live status.
+            if (common || self.simple_search)
                 && count >= 1024
                 && !tx
                     .prepare_cached(
@@ -468,7 +472,7 @@ impl Query {
                     )?
                     .query_row([], |r| r.get::<_, bool>(0))?
             {
-                sql = format!("SELECT {TASK_COLUMNS} {STORED_ORDER} {limit}");
+                sql = format!("SELECT {TASK_COLUMNS} {source} {STORED_ORDER} {limit}");
             } else if self.order.len() == 1 && count > size.saturating_mul(4) {
                 sql = format!(
                     "SELECT {projection} FROM Crontabs WHERE id IN \
@@ -490,7 +494,7 @@ impl Query {
         // schedules, including dense pages. Keep the existing 1,000-row
         // materialization bound and avoid caching arbitrary query shapes.
         let span = size.saturating_mul(width);
-        let rows = if (common || known_count.is_some())
+        let rows = if (common || self.simple_search || known_count.is_some())
             && total.is_some()
             && (1..=500).contains(&size)
             && (1..=1000).contains(&span)
@@ -764,7 +768,7 @@ mod tests {
         )?;
         let plan = db
             .prepare(&format!(
-                "EXPLAIN QUERY PLAN SELECT {TASK_COLUMNS} {STORED_ORDER} LIMIT 1000 OFFSET 1000"
+                "EXPLAIN QUERY PLAN SELECT {TASK_COLUMNS} FROM Crontabs {STORED_ORDER} LIMIT 1000 OFFSET 1000"
             ))?
             .query_map([], |r| r.get::<_, String>(3))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -779,13 +783,19 @@ mod tests {
             "DROP INDEX cron_list_stored_status",
         ] {
             db.execute_batch(change)?;
-            let query = || Query::build(&BTreeMap::new()).unwrap();
-            let all = query().read(&mut db, 0, 0)?;
-            let rows = all["data"]["data"].as_array().unwrap();
-            for (i, expected) in rows.chunks(1000).enumerate() {
-                let part = query().read_window(&mut db, 2 * i as i64 + 1, 500, 2)?;
-                assert_eq!(part["data"]["total"], rows.len());
-                assert_eq!(part["data"]["data"].as_array().unwrap(), expected);
+            for args in [
+                BTreeMap::new(),
+                BTreeMap::from([("searchValue".into(), "name:row".into())]),
+                BTreeMap::from([("searchValue".into(), "echo 1".into())]),
+            ] {
+                let query = || Query::build(&args).unwrap();
+                let all = query().read(&mut db, 0, 0)?;
+                let rows = all["data"]["data"].as_array().unwrap();
+                for (i, expected) in rows.chunks(1000).enumerate() {
+                    let part = query().read_window(&mut db, 2 * i as i64 + 1, 500, 2)?;
+                    assert_eq!(part["data"]["total"], rows.len());
+                    assert_eq!(part["data"]["data"].as_array().unwrap(), expected);
+                }
             }
         }
         Ok(())

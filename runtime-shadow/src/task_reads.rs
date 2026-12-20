@@ -420,11 +420,23 @@ pub(super) async fn list(
         return busy();
     };
     let raw = request.uri().query().unwrap_or_default();
+    let mut key = Key {
+        database: sessions.db.path.clone(),
+        session: digest(&SHA256, token.as_bytes())
+            .as_ref()
+            .try_into()
+            .unwrap(),
+        platform,
+        query: QueryKey::Exact(raw.to_owned()),
+    };
+    // A reader started before saturation still owns its exact key. Avoid a
+    // second SQL plan for its followers when the other reader becomes busy.
+    let group = {
+        let pending = PENDING.lock().unwrap();
+        pending.len() >= READERS && !pending.contains_key(&key)
+    };
     let mut search = None;
-    let (query, index) = match (PENDING.lock().unwrap().len() >= READERS)
-        .then(|| Window::parse(raw))
-        .flatten()
-    {
+    let (query, index) = match group.then(|| Window::parse(raw)).flatten() {
         // Only the three supported arguments. Custom sorts, views and filters
         // always retain their full key and original query plan.
         Some((QueryKey::Window(mut args, _), w))
@@ -449,17 +461,9 @@ pub(super) async fn list(
             request.extensions_mut().insert(window);
             (key, window.index)
         }
-        _ => (QueryKey::Exact(raw.to_owned()), 0),
+        _ => (key.query, 0),
     };
-    let key = Key {
-        database: sessions.db.path.clone(),
-        session: digest(&SHA256, token.as_bytes())
-            .as_ref()
-            .try_into()
-            .unwrap(),
-        platform,
-        query,
-    };
+    key.query = query;
     let Some((mut receiver, index)) = subscribe_read(
         key,
         async move {
