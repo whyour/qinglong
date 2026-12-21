@@ -117,28 +117,18 @@ pub(super) async fn read(
 }
 
 pub(super) fn apply(tx: &Transaction, paths: &Paths, rows: &Value, en: bool) -> Result<Reply> {
-    let mut lookup =
-        tx.prepare("SELECT id FROM Crontabs WHERE command=?1 AND schedule=?2 ORDER BY id LIMIT 1")?;
+    // The scheduler serializes this transaction across import requests.
+    // A matching row may be a manually edited or disabled task. Do not
+    // rewrite it, reset its revision or collapse pre-existing user rows.
+    let mut lookup = tx.prepare("SELECT 1 FROM Crontabs WHERE command=?1 AND schedule=?2 LIMIT 1")?;
     for row in rows.as_array().ok_or("invalid import batch")? {
-        let existing = lookup
-            .query_row(
-                params![row["command"].as_str(), row["schedule"].as_str()],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()?;
-        let mut body = row.clone();
-        let op = if existing.is_some() {
-            // Keep the user's name, disabled state, labels, additional rules,
-            // runtime fields and log settings. Refresh the existing revision.
-            body.as_object_mut().unwrap().remove("name");
-            Op::Update
-        } else {
-            Op::Create
-        };
+        if lookup.exists(params![row["command"].as_str(), row["schedule"].as_str()])? {
+            continue;
+        }
         let change = Change {
-            op,
-            ids: existing.into_iter().collect(),
-            body,
+            op: Op::Create,
+            ids: Selection::new(),
+            body: row.clone(),
             en,
         };
         let result = change.apply(tx, paths)?;

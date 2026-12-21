@@ -10,7 +10,7 @@ use std::{
     process::Command,
 };
 
-const SHELL_DIGEST: &str = "333e7ffd8822987850b4594b0a4b86f5b07a85202970ed25ad8816176fe77674";
+const SHELL_DIGEST: &str = "d4049de2305b66ec028ffccd015de979d076409d499fa81f227e3ce1d5202123";
 const SHELL: &[&str] = &[
     "/ql/shell/task.sh",
     "/ql/shell/share.sh",
@@ -127,6 +127,15 @@ pub(super) fn executable(name: &str) -> Option<PathBuf> {
     None
 }
 
+// Keep the two layouts in sync with shell/node_path_cache.sh.
+fn stock_node(path: &Path) -> bool {
+    (path == Path::new("/usr/local/bin/node")
+        || (path == Path::new("/usr/bin/node")
+            && absent("/usr/local/bin/node")
+            && fs::symlink_metadata("/etc/alpine-release").is_ok_and(|m| m.is_file())))
+        && fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+}
+
 fn stock() -> Option<()> {
     let home = env::var("HOME").ok()?;
     if !matches!(home.as_str(), "/root" | "/home/qinglong")
@@ -165,8 +174,7 @@ fn stock() -> Option<()> {
         || executable("task")?.canonicalize().ok()? != Path::new(SHELL[0])
         || executable("pnpm")? != Path::new("/usr/local/bin/pnpm")
         || fs::canonicalize("/usr/local/bin/pnpm").ok()? != Path::new(CLI)
-        || executable("node")? != Path::new("/usr/local/bin/node")
-        || Path::new("/usr/local/bin/node").is_symlink()
+        || !stock_node(&executable("node")?)
         || ![
             "/.npmrc",
             "/pnpm-workspace.yaml",

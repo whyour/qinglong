@@ -722,6 +722,11 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
             // Rollback retains the journal until the HTTP loader has also
             // installed and checked the final split Node / BusyBox snapshot.
             queue::shutdown(&mut db, &owner)?;
+            if standalone && valid && inherited.is_empty() {
+                drop(daemon.take());
+                let guard = handoff.as_ref().ok_or("missing standalone lease")?;
+                production::park(&mut db, || guard.check())?;
+            }
             if !production::enabled()
                 && let Some(guard) = &mut handoff
             {

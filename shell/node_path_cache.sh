@@ -85,9 +85,19 @@ ql_bundled_node_global_path() {
   [[ ${PNPM_HOME:-} == /ql/data/dep_cache/node && -z ${NODE_OPTIONS:-} && -z ${XDG_CONFIG_HOME:-} ]] || return 1
   [[ $(ql_node_config_names) == PNPM_HOME ]] || return 1
   [[ ${HOME:-} == /root || ${HOME:-} == /home/qinglong ]] || return 1
-  [[ $(command -v pnpm) == /usr/local/bin/pnpm && $(command -v node) == /usr/local/bin/node ]] || return 1
-  local pkg=/usr/local/lib/node_modules/pnpm
-  [[ /usr/local/bin/pnpm -ef "$pkg/bin/pnpm.cjs" && ! -L /usr/local/bin/node && -x /usr/local/bin/node ]] || return 1
+  local pkg=/usr/local/lib/node_modules/pnpm node_bin
+  [[ $(command -v pnpm) == /usr/local/bin/pnpm && /usr/local/bin/pnpm -ef "$pkg/bin/pnpm.cjs" ]] || return 1
+  node_bin=$(command -v node) || return 1
+  # Alpine's non-amd64 images use the apk binary directly. Never accept a
+  # PATH override, a broken local install or a user-supplied symlink.
+  case "$node_bin" in
+    /usr/local/bin/node) ;;
+    /usr/bin/node)
+      [[ -f /etc/alpine-release && ! -L /etc/alpine-release && ! -e /usr/local/bin/node && ! -L /usr/local/bin/node ]] || return 1
+      ;;
+    *) return 1 ;;
+  esac
+  [[ -f $node_bin && ! -L $node_bin && -x $node_bin ]] || return 1
   local file
   for file in /.npmrc /pnpm-workspace.yaml /ql/pnpm-workspace.yaml \
     "$HOME/.npmrc" "$HOME/.config/pnpm/rc" /etc/npmrc /usr/local/etc/npmrc "$pkg/npmrc"; do
