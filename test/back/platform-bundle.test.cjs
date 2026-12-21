@@ -7,6 +7,35 @@ const tar = require('tar');
 const bundle = require('../../cli/src/internal/maintenance/platformBundle.cjs');
 const artifacts = require('../../shell/upgrade.cjs');
 
+test('ARMv7 build checks fresh dependencies for each tree and requires SQLite readback', async (t) => {
+  const {
+    checkBuildDependencies,
+  } = require('../../scripts/build-upgrade-bundle.cjs');
+  const target = { platform: 'linux', arch: 'armv7', libc: 'musl' };
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ql-probe-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await checkBuildDependencies(path.resolve(__dirname, '../..'), target);
+  const sqlite = path.join(root, 'node_modules/sqlite3');
+  await fs.mkdir(sqlite, { recursive: true });
+  const entry = path.join(sqlite, 'index.js');
+  await fs.writeFile(entry, 'process.exit(0);');
+  await assert.rejects(
+    checkBuildDependencies(root, target),
+    /did not verify SQLite/,
+  );
+  await fs.writeFile(entry, 'throw new Error("invalid staged dependency");');
+  await assert.rejects(
+    checkBuildDependencies(root, target),
+    /invalid staged dependency/,
+  );
+  await fs.rm(entry);
+  await fs.symlink(require.resolve('sqlite3'), entry);
+  await assert.rejects(
+    checkBuildDependencies(root, target),
+    /outside staged payload/,
+  );
+});
+
 test('dependency probes allow slow ARMv6 startup while preserving cancellation and normal Node execution', async () => {
   const vm = require('node:vm');
   const filename = require.resolve(

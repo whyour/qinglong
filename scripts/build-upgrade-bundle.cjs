@@ -1,4 +1,5 @@
 const fs = require('node:fs/promises');
+const { Worker } = require('node:worker_threads');
 const { execFileSync } = require('node:child_process');
 const assert = require('node:assert/strict');
 const path = require('node:path');
@@ -21,6 +22,37 @@ async function normalizeModes(directory) {
   }
 }
 
+// Emulated ARMv7 can spend the whole probe deadline starting a second
+// Node process. Use a fresh module cache for each build tree. The installer
+// still verifies downloaded payloads in a separate process.
+async function checkBuildDependencies(source, target) {
+  if (bundle.targetKey(target) !== 'linux-armv7-musl') {
+    return bundle.smokeDependencies(source);
+  }
+  await new Promise((resolve, reject) => {
+    const worker = new Worker(bundle.dependencyProbe, {
+      eval: true,
+      workerData: { source },
+      execArgv: [],
+      env: { ...process.env, NODE_PATH: '', NODE_OPTIONS: '' },
+    });
+    let verified = false;
+    const timer = setTimeout(() => {
+      reject(new Error('ARMv7 dependency probe timed out'));
+      void worker.terminate();
+    }, 30000);
+    worker.once('message', (value) => {
+      verified = value === 42;
+    });
+    worker.once('error', reject);
+    worker.once('exit', (code) => {
+      clearTimeout(timer);
+      if (code === 0 && verified) resolve();
+      else reject(new Error('ARMv7 dependency probe did not verify SQLite'));
+    });
+  });
+}
+
 async function buildBundle(root, output) {
   root = path.resolve(root);
   output = path.resolve(output);
@@ -28,7 +60,7 @@ async function buildBundle(root, output) {
   if (process.platform !== 'linux')
     throw new Error('Release bundles must be built and probed on Linux');
   const build = await verifyUpgrade(root, path.join(root, 'static'));
-  await bundle.smokeDependencies(root);
+  await checkBuildDependencies(root, target);
   await fs.mkdir(output, { recursive: true });
   const workspace = await fs.mkdtemp(path.join(output, '.bundle-'));
   try {
@@ -146,7 +178,7 @@ async function buildBundle(root, output) {
         backendSha256: archived.files[native],
       };
     }
-    await bundle.smokeDependencies(extracted.source);
+    await checkBuildDependencies(extracted.source, target);
     console.log('Archived production dependencies and SQLite verified');
     const bytes = await fs.readFile(path.join(output, filename));
     const record = {
@@ -170,7 +202,7 @@ async function buildBundle(root, output) {
     await fs.rm(workspace, { recursive: true, force: true });
   }
 }
-module.exports = { buildBundle, normalizeModes };
+module.exports = { buildBundle, normalizeModes, checkBuildDependencies };
 if (require.main === module)
   buildBundle(process.argv[2] || '/ql', process.argv[3] || '/out').catch(
     (e) => {

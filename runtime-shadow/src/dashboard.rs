@@ -150,11 +150,7 @@ fn system() -> Value {
     let host = size("MemTotal:");
     let (cpus, total, free) = resources(host, size("MemAvailable:"));
     let (used, heap) = heap_mib();
-    let loads: Vec<f64> = read("/proc/loadavg")
-        .split_whitespace()
-        .take(3)
-        .filter_map(|s| s.parse().ok())
-        .collect();
+    let loads = load_average(&read("/proc/loadavg"));
     let stat = read("/proc/self/stat");
     let start = stat
         .rsplit_once(") ")
@@ -402,4 +398,25 @@ fn db_now(db: &Connection) -> rusqlite::Result<i64> {
         [],
         |r| r.get(0),
     )
+}
+
+// JSON.stringify emits integral samples without a decimal suffix.
+fn load_average(line: &str) -> Vec<Value> {
+    line.split_whitespace()
+        .take(3)
+        .filter_map(|s| s.parse::<f64>().ok())
+        .map(|sample| {
+            if sample.fract() == 0.0 {
+                Value::from(sample as i64)
+            } else {
+                Value::from(sample)
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn load_average_matches_js_number_format() {
+    let loads = load_average("0.00 1.50 2.00 1/300 991");
+    assert_eq!(serde_json::to_string(&loads).unwrap(), "[0,1.5,2]");
 }

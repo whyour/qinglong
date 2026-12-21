@@ -27,6 +27,9 @@ RUN --network=none set -eu; \
     rm -rf /usr/local/lib/node_modules/pm2 /usr/local/bin/pm2*; \
     test -s /ql/static/dist/index.html; test -x /usr/local/bin/node || test -x /usr/bin/node
 
+# Compact the image only. The verified upgrade tree keeps its original files.
+RUN --network=none --mount=type=bind,source=docker/compact-ui.py,target=/tmp/compact-ui.py python3 -I /tmp/compact-ui.py /ql/static/dist
+
 # Flatten the filtered filesystem so PM2 and the Node backend are absent from all layers.
 FROM scratch
 COPY --from=runtime / /

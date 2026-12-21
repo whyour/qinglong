@@ -198,25 +198,41 @@ async function verifyPayload(selected, manifest, target) {
   );
 }
 
-async function smokeDependencies(source, signal) {
-  // This probe is installed verifier code, never a verifier supplied by an archive.
-  const probe = `
-    const path = require('node:path'),fs = require('node:fs');
-    const root = fs.realpathSync(process.cwd());
-    const r = require('node:module').createRequire(path.join(root,'package.json'));
-    for (const name of ['sqlite3','sequelize','cron-parser','@grpc/grpc-js','undici']) {
-      if (!fs.realpathSync(r.resolve(name)).startsWith(root + path.sep)) throw new Error('Dependency outside staged payload: '+name);
-      r(name);
+// Shared by the isolated installer process and the ARMv7 build worker.
+// The staged directory never supplies the verifier itself.
+const dependencyProbe = `
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { parentPort, workerData } = require('node:worker_threads');
+  const root = fs.realpathSync(parentPort ? workerData.source : process.cwd());
+  const r = require('node:module').createRequire(path.join(root, 'package.json'));
+  for (const name of ['sqlite3', 'sequelize', 'cron-parser', '@grpc/grpc-js', 'undici']) {
+    if (!fs.realpathSync(r.resolve(name)).startsWith(root + path.sep)) {
+      throw new Error('Dependency outside staged payload: ' + name);
     }
-    const sqlite=r('sqlite3'), db=new sqlite.Database(':memory:');
-    db.serialize(()=>{db.run('CREATE TABLE verify_bundle(value INTEGER)');db.run('INSERT INTO verify_bundle VALUES(42)');
-      db.get('SELECT value FROM verify_bundle',(err,row)=>{if(err||row.value!==42){console.error(err||'SQLite readback failed');process.exitCode=1;}db.close();});});
-  `;
+    r(name);
+  }
+  const sqlite = r('sqlite3');
+  const db = new sqlite.Database(':memory:');
+  db.serialize(() => {
+    db.run('CREATE TABLE verify_bundle(value INTEGER)');
+    db.run('INSERT INTO verify_bundle VALUES(42)');
+    db.get('SELECT value FROM verify_bundle', (err, row) => {
+      if (err || row?.value !== 42) throw err || new Error('SQLite readback failed');
+      db.close((error) => {
+        if (error) throw error;
+        parentPort?.postMessage(42);
+      });
+    });
+  });
+`;
+
+async function smokeDependencies(source, signal) {
   // Match the server's normal runtime. Node 20.18's built-in HTTP parser needs
   // WebAssembly, which --jitless disables; only archive workers need that flag.
   await execute(
     process.execPath,
-    [...serverRuntimeArgs(process), '-e', probe],
+    [...serverRuntimeArgs(process), '-e', dependencyProbe],
     {
       cwd: source,
       env: { ...process.env, NODE_PATH: '', NODE_OPTIONS: '' },
@@ -596,6 +612,7 @@ module.exports = {
   inventory,
   verifyPayload,
   smokeDependencies,
+  dependencyProbe,
   extractArchive,
   stageBundle,
   verifyStagedBundle,
