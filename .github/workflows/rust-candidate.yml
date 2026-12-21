@@ -127,7 +127,14 @@ jobs:
           mkdir -p "$NATIVE_DIR"
           install -m755 "$RUNNER_TEMP/native/qinglong-runtime-shadow" "$NATIVE_DIR/"
           cmp "$NATIVE_DIR/qinglong-runtime-shadow" "$RUNNER_TEMP/native/qinglong-runtime-shadow"
-          docker buildx bake -f docker/rust-candidate.hcl
+          # Under ARMv7 emulation, running the two image probes alongside
+          # the archive worker can exhaust the SQLite probe's 30s budget.
+          if [[ "$TARGET_NAME" == armv7-musl ]]; then
+            docker buildx bake -f docker/rust-candidate.hcl candidate rollback
+            docker buildx bake -f docker/rust-candidate.hcl upgrade
+          else
+            docker buildx bake -f docker/rust-candidate.hcl
+          fi
           docker load -i candidate.tar
           docker load -i rollback.tar
           python3 runtime-shadow/acceptance/verify-candidate.py candidate

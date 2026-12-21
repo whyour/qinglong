@@ -105,7 +105,10 @@ RUN git clone --depth=1 -b ${QL_BRANCH} ${QL_URL} ${QL_DIR} \
 COPY static/ /ql/static/
 COPY docker/verify-build.cjs docker/build-manifest.cjs /tmp/
 COPY --from=builder /tmp/build/pnpm-lock.yaml /tmp/dependency-lock.yaml
-RUN cd ${QL_DIR} && node /tmp/verify-build.cjs /tmp/dependency-lock.yaml
+RUN cd ${QL_DIR} && \
+    if [ "$TARGETARCH/${TARGETVARIANT:-}" = arm/v6 ]; then \
+      QEMU_CPU=arm1176 node --jitless /tmp/verify-build.cjs /tmp/dependency-lock.yaml; \
+    else node /tmp/verify-build.cjs /tmp/dependency-lock.yaml; fi
 RUN if [ "$TARGETARCH" = arm ] && [ "${TARGETVARIANT:-}" = v6 ]; then \
       QEMU_CPU=arm1176 node --jitless ${QL_DIR}/shell/node-runtime-probe.cjs; \
     else node ${QL_DIR}/shell/node-runtime-probe.cjs; fi
