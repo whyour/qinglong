@@ -143,6 +143,8 @@ jobs:
           gzip -1 <rollback.tar > rollback/image.tar.gz
           if [[ "$TARGET_NAME" == x64-musl ]]; then
             python3 runtime-shadow/acceptance/verify-crond.py rollback
+            # Verify recovery from a missing exit receipt on the exact image we export.
+            python3 runtime-shadow/acceptance/verify-interrupted.py "$(jq -er .image candidate/image.json)"
           fi
           (cd rollback && sha256sum image.tar.gz *.json > SHA256SUMS)
           gzip -1 <candidate.tar > candidate/image.tar.gz
