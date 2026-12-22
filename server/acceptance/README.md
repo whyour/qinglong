@@ -2,6 +2,16 @@
 
 本目录在实验工作树运行。所有容器指定本机 Docker Desktop 的 `desktop-linux`，禁用镜像拉取和容器网络，使用 1 核、1 GiB 内存、零额外交换空间。依赖本机已有 Python 3.10+、Node、Chrome、Playwright、项目依赖、平台匹配的基础镜像和待验收二进制。缺少任何一项时记录为阻塞。不要把已有面板卷、本机配置、凭据或生产备份传给测试。
 
+## 合成历史库迁移
+
+在隔离的 Linux amd64 环境中，从仓库根目录执行下列命令。参数取自已校验且已载入的配套回退镜像。CI 在 Alpine 和 Debian 上运行相同的检查。
+
+```sh
+bash server/acceptance/verify-migration.sh "$(jq -er .image rollback/image.json)"
+```
+
+测试使用镜像自带的 Node 迁移模块和 Rust 程序，在 UTC 下逐项比较四种历史修复记录，验证不一致的 Keyv 快照会使迁移回滚。夹具包含安装目录里的 `shell/preload`，不挂载已有数据卷。
+
 ## 复用已有镜像
 
 每个镜像由一个元数据文件标识。保留 `offline-image.py` 输出的完整记录，包含镜像 ID、平台、字节数、源版本、UI 版本和二进制摘要。测试从 ID 启动并检查实际容器。结果目录必须是新目录。下列命令从项目根目录运行，变量指向已有本地文件。

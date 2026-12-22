@@ -1,5 +1,7 @@
-// Run in the isolated Node differential container with ts-node registered.
+// Use the checked-out Node baseline or the compiled modules in the rollback image.
 // Each reference and Rust pair starts from byte-identical SQLite files.
+// Align the reference process with the Rust child before SQLite groups local days.
+process.env.TZ = 'UTC';
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { DatabaseSync } = require('node:sqlite');
@@ -26,7 +28,13 @@ const schema = fs.readFileSync(
 function volume(t, prior) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ql-volume-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  for (const p of ['config/.rust-scheduler', 'db', 'static/dist', 'bin'])
+  for (const p of [
+    'config/.rust-scheduler',
+    'db',
+    'static/dist',
+    'shell/preload',
+    'bin',
+  ])
     fs.mkdirSync(path.join(dir, p), { recursive: true });
   fs.writeFileSync(path.join(dir, 'static/dist/index.html'), 'fixture');
   for (const tool of ['node', 'pm2', 'ts-node-transpile-only'])

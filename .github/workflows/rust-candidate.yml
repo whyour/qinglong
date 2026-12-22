@@ -140,6 +140,9 @@ jobs:
           python3 server/acceptance/verify-candidate.py candidate
           mkdir rollback
           python3 server/acceptance/verify-rollback.py candidate rollback
+          if [[ "$PLATFORM" == linux/amd64 ]]; then
+            bash server/acceptance/verify-migration.sh "$(jq -er .image rollback/image.json)"
+          fi
           gzip -1 <rollback.tar > rollback/image.tar.gz
           if [[ "$TARGET_NAME" == x64-musl ]]; then
             python3 server/acceptance/verify-crond.py rollback
