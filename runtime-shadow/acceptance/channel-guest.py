@@ -1,4 +1,5 @@
 """Run inside the disposable, disconnected candidate only. No URL overrides."""
+from contextlib import closing
 import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -118,6 +119,13 @@ def wait_job(job, expected):
     raise TimeoutError(job["id"])
 
 
+def receipts():
+    # The standalone entrypoint probes for other open SQLite handles before
+    # taking ownership. Never leave the observer connected across an exec.
+    return closing(sqlite3.connect("file:/ql/data/db/database.sqlite?mode=ro",
+                                   uri=True, isolation_level=None, timeout=10))
+
+
 def check_runtime(index, count):
     health = api("health")
     build = health["build"]
@@ -129,8 +137,9 @@ def check_runtime(index, count):
     api("crons/run", "PUT", [cron_id])
     for _ in range(240):
         time.sleep(0.25)
-        rows = db.execute("SELECT exit_code FROM CronTriggers WHERE cron_id=? AND finished_at IS NOT NULL",
-                          (cron_id,)).fetchall()
+        with receipts() as db:
+            rows = db.execute("SELECT exit_code FROM CronTriggers WHERE cron_id=? AND finished_at IS NOT NULL",
+                              (cron_id,)).fetchall()
         if len(rows) >= count:
             break
     assert rows == [(0,)] * count, rows
@@ -172,7 +181,6 @@ marker = Path("/ql/data/transition.log")
 cron = api("crons", "POST", dict(name="sentinel", command="echo live >> " + str(marker),
                                  schedule="0 0 29 2 *"))
 cron_id = (cron[0] if isinstance(cron, list) else cron)["id"]
-db = sqlite3.connect("/ql/data/db/database.sqlite", isolation_level=None, timeout=10)
 history = [check_runtime(indexes["current"], 1)]
 for count, label in enumerate(("prior", "current", "prior"), start=2):
     index = indexes[label]
@@ -196,9 +204,10 @@ for count, label in enumerate(("prior", "current", "prior"), start=2):
     after = check_runtime(index, count)
     assert after["instanceId"] != history[-1]["instanceId"]
     history.append(after)
-assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
-assert db.execute("PRAGMA foreign_key_check").fetchall() == []
-assert db.execute("SELECT count(*) FROM CronTriggers WHERE cron_id=?", (cron_id,)).fetchone() == (4,)
+with receipts() as db:
+    assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+    assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+    assert db.execute("SELECT count(*) FROM CronTriggers WHERE cron_id=?", (cron_id,)).fetchone() == (4,)
 server.shutdown()
 print(json.dumps(dict(target=target, branch=branch, isolated=True, history=history,
                       requests=requests, updateChecks=checks, executions=4, integrity="ok")))

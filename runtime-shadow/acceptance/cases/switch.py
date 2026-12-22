@@ -1,6 +1,11 @@
 # Executed after common.py by standalone.py in a fresh test container.
 
+from contextlib import closing
 import hashlib
+
+# common.py opens this handle for other cases. Do not impersonate a
+# competing panel while the new executable claims the data volume.
+db.close()
 
 res = dict(ok=False, tests=[])
 
@@ -70,7 +75,8 @@ try:
         assert call("system/config")["info"]["panelTitle"] == "persistent"
         assert call("user")["username"] == "isolated"
         rec["ok"] = True
-    res["integrity"] = db.execute("PRAGMA quick_check").fetchone()[0]
+    with closing(sqlite3.connect("file:" + str(db_path) + "?mode=ro", uri=True)) as check:
+        res["integrity"] = check.execute("PRAGMA quick_check").fetchone()[0]
     res["ok"] = res["integrity"] == "ok"
 except Exception as e:
     import traceback
