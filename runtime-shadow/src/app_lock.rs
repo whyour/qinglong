@@ -32,7 +32,44 @@ impl Lock {
         if !fs::symlink_metadata(dir)?.is_dir() {
             return Err(io::Error::other("invalid config directory"));
         }
-        Self::at(dir.join(".apps-state.lock"), 12, Duration::from_secs(3))
+        // The standalone panel holds Node's outer lock for its lifetime.
+        // Serialize token publication (including --system-token subprocesses)
+        // and application mutations separately inside that ownership epoch.
+        let marker = if crate::bootstrap::enabled() && Self::panel_owned(dir)? {
+            ".rust-apps-state.lock"
+        } else {
+            ".apps-state.lock"
+        };
+        Self::at(dir.join(marker), 12, Duration::from_secs(3))
+    }
+
+    fn panel_owned(dir: &Path) -> io::Result<bool> {
+        use std::{fs::TryLockError, os::unix::fs::OpenOptionsExt};
+        let path = dir.parent().ok_or_else(|| io::Error::other("missing volume"))?;
+        let file = match File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path.join(".rust-panel.lock"))
+        {
+            Ok(file) if file.metadata()?.is_file() => file,
+            Ok(_) => return Err(io::Error::other("invalid panel lock")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        match file.try_lock_shared() {
+            Ok(()) => Ok(false),
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(e)) => Err(e),
+        }
+    }
+
+    // develop initializes its system app under this lease before reconciling
+    // instances, recovering manual submissions or serving HTTP. The scheduler
+    // lock alone does not protect those startup actions.
+    pub(in crate::panel) fn standalone_apps(config: &Path) -> io::Result<Self> {
+        fs::create_dir_all(config)?;
+        let path = config.join(".apps-state.lock");
+        Self::standalone(config, path.clone(), || Self::at(path, 12, Duration::from_secs(3)))
     }
 
     pub(in crate::panel) fn subscription(data: &Path) -> io::Result<Self> {
@@ -63,12 +100,17 @@ impl Lock {
     }
     // Called only with the database's exclusive Rust timer lock held.
     pub(in crate::panel) fn standalone_scheduler(config: &Path) -> io::Result<Self> {
+        Self::standalone(config, config.join("crontab.list.scheduler.lock"), || {
+            Self::scheduler(config)
+        })
+    }
+
+    fn standalone(config: &Path, path: PathBuf, acquire: impl FnOnce() -> io::Result<Self>) -> io::Result<Self> {
         #[cfg(target_os = "linux")]
         {
             if !fs::symlink_metadata(config)?.is_dir() {
                 return Err(io::Error::other("invalid scheduler directory"));
             }
-            let path = config.join("crontab.list.scheduler.lock");
             if let Some(file) = standalone::open(&path)
                 && standalone::tagged(&file)
             {
@@ -85,7 +127,7 @@ impl Lock {
             }
             // The tag goes on the directory inode only after taking both locks.
             // Node can still rmdir the empty marker after its usual timeout.
-            let mut guard = Self::scheduler(config)?;
+            let mut guard = acquire()?;
             if let Some(file) = standalone::open(&guard.path)
                 && identity(&file.metadata()?) == guard.owner
                 && file.try_lock().is_ok()
@@ -97,7 +139,7 @@ impl Lock {
             Ok(guard)
         }
         #[cfg(not(target_os = "linux"))]
-        Self::scheduler(config)
+        acquire()
     }
 
     fn lease(

@@ -530,6 +530,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--supervise")) {
         return panel::native::supervisor::run().map_err(|e| e.to_string().into());
     }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--interrupted")) {
+        let args: Vec<_> = env::args_os().skip(2).collect();
+        let report = panel::receipts::interrupted_cli(&args).map_err(|e| e.to_string())?;
+        println!("{report}");
+        return Ok(());
+    }
     let standalone = bootstrap::enabled()
         && env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--http"));
     // The main block_on thread owns the scheduler's non-Send SQLite state.
@@ -552,7 +558,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let runtime = builder.enable_all().build()?;
     let result = runtime.block_on(run_panel());
-    if let Err(error) = &result {
+    if let Err(error) = &result && !panel::native::draining() {
         panel::operations::system::release::rollback(&error.to_string())
             .map_err(|e| e.to_string())?;
     }
@@ -637,12 +643,18 @@ async fn run_panel() -> Result<(), Box<dyn Error>> {
         }
     };
     let path = PathBuf::from(path);
+    let drain = panel::native::draining();
+    if drain {
+        panel::native::check_drain(&path, http_port.is_some()).map_err(|e| e.to_string())?;
+    }
     let mut maintenance = tokio::task::JoinSet::new();
     let _volume = if bootstrap::enabled() && http_port.is_some() {
         let guard =
             panel::operations::system::restore::acquire(&path).map_err(|e| e.to_string())?;
-        panel::operations::system::release::boot().map_err(|e| e.to_string())?;
-        bootstrap::prepare(&path, bootstrap::Target::Live)?;
+        if !drain {
+            panel::operations::system::release::boot().map_err(|e| e.to_string())?;
+            bootstrap::prepare(&path, bootstrap::Target::Live)?;
+        }
         maintenance.spawn(
             panel::maintain_system_token(&path)
                 .map_err(|_| "could not publish the system token")?,
@@ -674,7 +686,7 @@ async fn run_panel() -> Result<(), Box<dyn Error>> {
             }
             app = app.layer(axum::Extension(control.clone()));
         }
-        let bind: std::net::IpAddr = if bootstrap::enabled() {
+        let bind: std::net::IpAddr = if bootstrap::enabled() && !drain {
             env::var("BIND_HOST")
                 .unwrap_or_else(|_| "0.0.0.0".into())
                 .parse()?
@@ -692,6 +704,13 @@ async fn run_panel() -> Result<(), Box<dyn Error>> {
         if native {
             let selection = env::var("QL_RUST_CRON_IDS")?;
             let scheduler = panel::native::run(&path, &selection, Some(inbox));
+            if drain {
+                // Only the outgoing jobs' loopback callbacks need HTTP.
+                return tokio::select! {
+                    result = scheduler => result.map_err(|e| e.to_string().into()),
+                    _ = async { server.await } => Err("interrupted legacy drain".into()),
+                };
+            }
             tokio::try_join!(
                 async {
                     if !bootstrap::enabled() {

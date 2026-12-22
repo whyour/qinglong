@@ -36,6 +36,14 @@ pub(crate) struct Inbox {
 }
 
 impl Request {
+    pub(super) fn drain_report(self) -> Option<Self> {
+        if matches!(self.action, Action::Report(..)) {
+            return Some(self);
+        }
+        let _ = self.reply.send(Reply::unavailable());
+        None
+    }
+
     pub(super) fn single_submission(&self) -> Option<i64> {
         match &self.action {
             Action::Submit(_, ids) if ids.len() == 1 => ids.first().copied(),

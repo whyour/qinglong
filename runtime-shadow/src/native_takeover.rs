@@ -1,6 +1,9 @@
 //! Import accepted develop submissions during an explicitly offline cold start.
 //! The previous container must have been fenced by the operator. /proc cannot
 //! prove another PID namespace is gone. A local live identity still vetoes it.
+#[path = "preledger.rs"]
+mod preledger;
+
 use super::{Result, Task, manual, receipts};
 use rusqlite::{Transaction, params};
 
@@ -139,6 +142,7 @@ pub(super) fn adopt(tx: &Transaction<'_>, database: &std::path::Path) -> Result<
         .map(|(id, _)| id.as_str())
         .collect();
     receipts::check_unstarted(database, &queued_ids)?;
+    preledger::reconcile(tx, database)?;
     for (id, queued) in accepted {
         if queued {
             tx.execute(

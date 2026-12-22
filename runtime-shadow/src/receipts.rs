@@ -17,6 +17,7 @@ mod launch_recovery;
 pub(super) use launch_recovery::dead_owner;
 #[path = "settlement.rs"]
 mod settlement;
+pub(crate) use settlement::interrupted_cli;
 pub(in crate::panel) use settlement::{record_stats, shell_exit};
 
 pub(in crate::panel) fn script_sample(id: &str) -> Option<i64> {

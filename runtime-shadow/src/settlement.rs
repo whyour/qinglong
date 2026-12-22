@@ -1,5 +1,8 @@
 //! Reconcile one execution in the caller's transaction. The execution id
 //! (never the pid or log path) owns the statistic and any later correction.
+#[path = "resolve_exit.rs"]
+mod resolution;
+pub(crate) use resolution::interrupted_cli;
 use super::{Evidence, Exit};
 use rusqlite::{OptionalExtension, Result, Transaction, params};
 use std::collections::BTreeSet;

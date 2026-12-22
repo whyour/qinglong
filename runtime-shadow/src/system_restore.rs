@@ -15,7 +15,12 @@ fn sync(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn acquire(database: &Path) -> Result<File> {
+pub(crate) struct VolumeGuard {
+    _apps: crate::panel::applications::app_lock::Lock,
+    _volume: File,
+}
+
+pub(crate) fn acquire(database: &Path) -> Result<VolumeGuard> {
     let data = database
         .parent()
         .and_then(Path::parent)
@@ -31,9 +36,50 @@ pub(crate) fn acquire(database: &Path) -> Result<File> {
     owner
         .try_lock()
         .map_err(|_| "another standalone panel owns this volume")?;
+    #[cfg(target_os = "linux")]
+    check_database_idle(database)?;
     activate(data)?;
-    Ok(owner)
+    // Restore can replace config. Acquire the final inode before bootstrap.
+    let apps = crate::panel::applications::app_lock::Lock::standalone_apps(&data.join("config"))?;
+    #[cfg(target_os = "linux")]
+    check_database_idle(database)?;
+    Ok(VolumeGuard { _apps: apps, _volume: owner })
 }
+// A pre-Rust Node container holds no lifetime scheduler lock, but keeps its
+// SQLite file open. Probe *before* opening SQLite or activating a restore.
+// Linux checks conflicting opens across PID namespaces. Release immediately:
+// the normal Rust volume and scheduler guards still serialize actual writes.
+#[cfg(target_os = "linux")]
+fn check_database_idle(database: &Path) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(database)
+    {
+        Ok(file) if file.metadata()?.is_file() => file,
+        Ok(_) => return Err("invalid panel database".into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    // No lease is held after this descriptor is dropped.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK as libc::c_int) } < 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() == io::ErrorKind::WouldBlock {
+            return Err("panel database already open; stop the other panel before takeover".into());
+        }
+        // Some bind mounts do not support leases. Only an explicit offline
+        // takeover can substitute for the kernel check on those mounts.
+        if !matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP | libc::EPERM | libc::EACCES))
+            || std::env::var("QL_RUST_NODE_TAKEOVER").as_deref() != Ok("offline")
+        {
+            return Err(format!("cannot verify exclusive panel database access: {e}").into());
+        }
+    }
+    Ok(())
+}
+
 fn activate(data: &Path) -> Result<()> {
     let pending = data.join(PENDING);
     if !pending.try_exists()? {

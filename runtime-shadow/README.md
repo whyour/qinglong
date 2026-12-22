@@ -14,17 +14,80 @@ cargo build --release --locked --manifest-path runtime-shadow/Cargo.toml
 - `JWT_SECRET` 必须与原面板一致。复用 `QL_DIR`、`QL_DATA_DIR`、`BACK_PORT`、`QlBaseUrl` 和原时区。独立模式默认监听所有 IPv4 地址，实验设置 `BIND_HOST=127.0.0.1` 并使用隔离网络。在容器外设置重启策略，Rust 退出后由容器管理器重启。
 - 新空卷用 `panel_schema.sql` 创建 develop 的表及迁移记录。已有数据卷要求保留核心业务表、账户和 Keyv 快照，SQLite 使用回滚日志。独立面板和备份恢复共用迁移事务，按 develop 的清单补列、迁移退出冲突、修复历史统计和环境标签。对已清理的统计日期保留空缺。账户快照不一致、缺失、带过期时间，或已登记迁移却丢失关键执行记录表时回滚并拒绝启动。升级前仍需备份整卷，回退不会移除新增列或撤销已提交的数据修复。不支持从任意旧版本直接升级。
 - 独立模式下 Shell 优先读取现有令牌，失效时通过同一 Rust 二进制的 `--system-token` 重新发布，401 只重试一次。没有内核 UUID 文件时使用 `--execution-uuid`。显式回退仍用 Node，用户的 JS 和 TS 脚本仍需要对应解释器。
-- 沿用下文的系统计划接管与显式回退流程。回退先停止 Rust，删除环境中的 `QL_RUST_PANEL` 和 `QL_RUST_STARTUP`，保留原密钥、数据卷和二进制，使用本分支入口和编译后端设置 `QL_RUST_ROLLBACK=1`。确认交接完成后移除回退开关再正常重启。禁止手动删除所有权标记或并行启动第二个写入者。
+- 直接换回原版镜像的条件见下文。使用配套镜像显式回退时，先停止 Rust，删除环境中的 `QL_RUST_PANEL` 和 `QL_RUST_STARTUP`，保留原密钥、数据卷和二进制，使用本分支入口和编译后端设置 `QL_RUST_ROLLBACK=1`。确认交接完成后移除回退开关再正常重启。禁止手动删除所有权标记或并行启动第二个写入者。
 - Linux 独立面板通过自身的 `--supervise` 子进程监护任务。独立模式的退出报告也由 Rust 处理。非独立模式保留 Python 监护及 Node 报告器，用户脚本仍按原语言执行。已验证的案例不覆盖完整 UI 浏览器操作、多副本、物理掉电、全部更新与任务副作用。未实现的管理写入明确拒绝，禁止将该模式作为生产默认入口。
 
 ### Node 异常退出后的离线接管
 
-只在独立面板首次接管旧数据卷时使用。正常切换应排空任务。发现未结算的 Node 任务时，默认拒绝接管。共享卷、其他主机仍能写入、旧容器可能自动重启或外部调度器仍在运行时，禁止启用离线接管。进程标识只能在当前 PID 命名空间辅助检查，无法证明另一台机器已经停机。
+仅在独立面板离线接管原版 Node 数据卷时使用，包括回切后再次接管。正常切换应排空任务。发现未结算的 Node 任务时，默认拒绝接管。共享卷、其他主机仍能写入、旧容器可能自动重启或外部调度器仍在运行时，禁止启用离线接管。进程标识只能在当前 PID 命名空间辅助检查，无法证明另一台机器已经停机。
 
 1. 停止旧容器及其自动重启和外部调度源，确认数据卷独占，保存可恢复的一致副本。保留密钥、时区和原任务环境。仅在本次冷启动同时传入 `QL_RUST_PANEL=1` 和 `QL_RUST_NODE_TAKEOVER=offline`。
 2. 候选任务和接管记录在同一个 SQLite 事务中校验并转移。已受理的手动、开机、定时和补偿任务沿用触发 ID。排队任务需有匹配的提交快照或原计划时间，仍受单实例、停用及最大等待规则限制。遇到冲突、未识别的来源、停止请求、无法核验的进程身份或排队任务已有执行证据时，拒绝整批转移。
 3. 已运行的任务按退出回执结算。只有可信的未启动证明才能让它再次排队。命令可能已产生外部副作用却缺少退出证据时，保留 `unknown` 并按触发 ID 对账。不要自动补跑。核实调度和执行记录后移除接管开关。
-4. 回退前停止 Rust，使用本分支带回退适配器的 Node 后端和完整锁定依赖。确认同版 Rust 二进制在回退镜像内可以执行 `--upgrade-probe`。仅有可执行权限无法保证架构和 libc 兼容。按下文的显式回退步骤交还调度权，验证交接后才可启动原版 Node。无法确认原所有者已停机时保持隔离。不要手工清除所有权标记。
+4. 需要配套回退适配器时，停止 Rust，使用本分支的 Node 后端和完整锁定依赖。确认同版 Rust 二进制在回退镜像内可以执行 `--upgrade-probe`。仅有可执行权限无法保证架构和 libc 兼容。按下文的显式回退步骤交还调度权，验证交接后才可启动原版 Node。无法确认原所有者已停机时保持隔离。不要手工清除所有权标记。
+
+### 换回 2.23.0 或 2.24.0 原版镜像
+
+旧版会重置排队状态，不能直接消费 Rust 持久队列。正常切换先停止提交并等待执行结束。如果 Rust 已异常退出，使用以下离线交接流程。**先停止原容器及自动重启和其他调度源，确认数据卷独占，备份完整数据卷、配置和密钥。** 禁止在共享卷或滚动更新中使用。
+
+在 Docker 主机上从仓库根目录执行。此脚本用于已有的本地 Docker 命名卷，参数依次为含本轮修复的 Rust 镜像完整 ID、旧版镜像完整 ID、卷名、共用环境文件和未使用的容器名。两个镜像都须在本地。环境文件保留 JWT_SECRET、TZ、QL_SCHEDULER、端口配置和脚本所需环境，使用默认 /ql/data 路径，去掉 QL_RUST_* 实验开关。确保旧容器能读取本仓库的检查脚本。
+
+```sh
+QL_HANDOFF_NETWORK=none QL_HANDOFF_CPUS=1 QL_HANDOFF_MEMORY=1g \
+  bash runtime-shadow/legacy-handoff.sh "$RUST_ID" "$NODE_ID" "$VOLUME" "$ENV_FILE" "$NAME"
+```
+
+- 这是无网验收示例。实际排空会运行用户命令，必须保留其运行环境。脚本默认使用 bridge 网络，不发布端口。可用 QL_HANDOFF_NETWORK 指定已有网络、QL_HANDOFF_PUBLISH 指定旧面板端口映射。特殊挂载、网络或权限请在原部署编排中使用下面的两个阶段。不要把需要联网的任务放进断网环境执行。
+- 第一步只在原 Rust 镜像中设置 `QL_RUST_NODE_TAKEOVER=offline` 和 `QL_RUST_LEGACY_DRAIN=1`，使用原入口。调度器会先核对所有权和退出回执，按原触发 ID、并发、单实例和排队过期规则处理已受理的任务。只监听回环地址供脚本回调。不会启动 crond、创建新的开机或补跑任务。交接期间未受理的新时间点遵循停机语义。等待期间不要再提交任务。待处理的依赖、订阅、停止请求或不兼容的定时扩展需先用正常 Rust 环境处理。
+- 第二步在第一步成功退出后，原版镜像只读挂载 `runtime-shadow/legacy-node-entry.py` 到 `/opt/ql-legacy-gate.py`，入口为 `python3 -I /opt/ql-legacy-gate.py`。脚本核对调度权已交还、无未完成工作和租约，才会执行原版入口。检查只在启动前持锁，不能阻止其他主机稍后写入。切换脚本输出容器 ID，等待健康检查通过才返回成功。失败时先核对容器和日志，禁止直接并启 Rust。旧容器默认不自动重启。
+- 如果已经绕过检查，先停止旧版并独占卷，再用正常 Rust 离线接管。令牌和快照一致且无启动证据的已受理任务才可恢复。不能通过删除所有权标记或手工清空队列来解除拒绝。对没有新账本的旧版残留 PID，只有单实例运行记录唯一且匹配、进程已消失、无冲突时才释放占用并记为 `unknown/restart`。
+
+### 核对中断任务
+
+优先使用自动回执恢复。下列命令使用本轮 Rust 二进制在 Linux 上执行。第一条只读列出可供核对的 `unknown/restart` 记录，不包含命令或日志内容。第二条仅在确认原容器已停止、独占数据卷且已备份后使用。**必须有能对应到这次具体执行的独立退出证据。** 仅有开始日志、进程消失、观察到中断的时间或外部请求已发送，均不足以确定退出码。证据不足时保留未知状态，不重放命令。
+
+```sh
+"$QL_RUST_BIN" --interrupted "$DB"
+QL_RUST_NODE_TAKEOVER=offline "$QL_RUST_BIN" --interrupted "$DB" resolve \
+  "$TRIGGER_ID" "$INSTANCE_ID" "$START_MS" "$EXIT_CODE" "$END_MS" "$EVIDENCE_REF"
+```
+
+- DB 为面板 database.sqlite 绝对路径。前三个执行标识来自列表中的 trigger、instance 和 startedMs。退出码为 0 到 255。END_MS 为证据中的 Unix 毫秒时间，须在启动和观察到中断之间。EVIDENCE_REF 为可追溯的非敏感凭证编号，限 1 至 128 个字母、数字或 `-_.:/`。程序检查绑定关系和时间边界，无法代替操作者核实外部凭证的真实性。
+- 有未处理回执、停止请求、活跃所有者或矛盾证据时拒绝人工结算。通过后同一事务更新执行、实例和统计，在 RustCronResolutions 记录核对依据。相同决定重复执行不会重复计数。相反的决定会被拒绝。若后续收到冲突的可信回执，保留审计记录并按回执冲突逻辑撤销统计，重新核对。
+
+使用完整本地镜像 ID 在隔离 Docker 主机复测。脚本只使用新建的临时卷与无网容器。分别用两个历史版本替换 NODE_ID。
+
+```sh
+python3 runtime-shadow/acceptance/verify-handback.py "$NODE_ID" "$RUST_ID" node
+python3 runtime-shadow/acceptance/verify-handback.py "$NODE_ID" "$RUST_ID" system
+python3 runtime-shadow/acceptance/verify-interrupted.py "$RUST_ID"
+```
+
+### Alpine 系统定时任务跨分钟验收
+
+使用含本分支脚本的 Alpine Node 镜像。独立测试在临时目录启动 BusyBox crond，模拟首个请求阻塞 73 秒并拒绝第二次请求，检查两次提交、一次执行和原始退出码。实际执行仍由调度器检查全局并发和单实例。既有官方镜像内的脚本不随本分支改变。
+
+```sh
+docker run --rm --network=none --pull=never --entrypoint /bin/bash -i \
+  -e QL_ACCEPTANCE=ql-small-busybox "$PATCHED_NODE_ID" -s \
+  < runtime-shadow/acceptance/verify-busybox.sh
+```
+
+### 直接换回未修改的 develop 镜像（隔离验收）
+
+仅针对已验证的 develop 表结构和启动流程。先停旧实例、禁用自动重启，确认数据卷独占，再在同一个卷上启动另一镜像。两端保持相同的密钥、时区和调度模式。保留切换前的一致备份。正常切换优先排空任务。
+
+- 独立 Rust 在接收首个任务前安装 `cold_node.sql`。系统模式等待原 Node 确认最新系统计划，内置模式等待计划切换记录。原 Node 重新发布后，Rust 只接收能与当前数据库逐条匹配的托管命令。遇到手工改写的命令或未知外部条目，停止并核对计划。
+- 手动任务沿用提交快照。可由 BusyBox 执行的排队任务逐个保留原触发 ID 和任务版本，旧镜像领取并发名额时才绑定队列令牌。内置定时任务交给原版恢复流程。已受理的排队时间点与停机补跑策略分别处理，`catchup_seconds=0` 不丢弃已受理的工作。
+- 缺少可信退出回执的运行中任务保留 `unknown/restart`，释放对应占用，按触发 ID、日志及业务结果核对。不要自动重放。停止请求未完成、退出凭据待处理、扩展计划或依赖与订阅队列未清空时，先恢复 Rust 核对并排空。原版镜像无法识别全部 Rust 状态。
+- 独立面板持有数据卷锁、应用初始化锁和调度锁。Linux 文件租约用于探测已打开的数据库。仅支持单机独占卷。旧镜像可能仍在初始化，不能把健康检查失败当成对方已退出。禁止依赖锁来支持滚动更新、跨主机共享卷或并行写入。
+- 用两个镜像的完整本地 ID 在隔离 Docker 环境执行以下命令。脚本仅使用临时数据卷和无网容器。将 `system` 换为 `node` 可验证内置调度。`--direct` 在强杀 Rust 后直接启动旧版。`--backlog` 还在强杀前占满并发名额，跨两个真实分钟积压任务并核对回切前后的 ID、计划时间和脚本启动数。加测双实例时使用 `--overlap`，它会在本次合成卷上分别验证旧版先启动和 Rust 先启动的情形。
+
+```sh
+python3 runtime-shadow/acceptance/verify-legacy.py "$NODE_ID" "$RUST_ID" system --direct
+python3 runtime-shadow/acceptance/verify-legacy.py "$NODE_ID" "$RUST_ID" system --backlog
+python3 runtime-shadow/acceptance/verify-legacy.py "$NODE_ID" "$RUST_ID" system --overlap
+```
 
 新接管的卷默认保留 Node 手动执行 `@once` 后缀的行为。启用过 `QL_RUST_ONCE_AT=1` 或缺少模式记录的旧卷，仍会在有未消费的定时扩展时拒绝回退。
 

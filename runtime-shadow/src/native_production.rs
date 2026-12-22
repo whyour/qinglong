@@ -96,6 +96,30 @@ fn legacy_line(task: &Task) -> String {
     )
 }
 
+// 2.23/2.24 wrote the exact generated task command without the revision
+// or system-cron wrapper. Rebuild it from this transaction, never from the
+// text in crontab.list. Older panels cannot acknowledge an online transfer.
+fn known_plans(db: &Connection, offline: bool) -> Result<BTreeSet<String>> {
+    let mut known = BTreeSet::new();
+    for id in super::selection(db, "all", true)? {
+        if let Some(task) = Task::load(db, id)?
+            && super::spool::portable(&task)
+        {
+            known.insert(legacy_line(&task));
+            if offline {
+                let raw = task
+                    .command
+                    .strip_prefix(&format!("QL_CRON_REVISION={} ", task.revision))
+                    .unwrap_or(&task.command);
+                if !raw.contains(['\r', '\n']) {
+                    known.insert(format!("{} {raw}", task.rules[0]));
+                }
+            }
+        }
+    }
+    Ok(known)
+}
+
 // Compare whole lines, including command quoting and revision. Never parse or
 // execute the command in an old spool. Preserve external entries byte-for-byte.
 fn filter(text: &str, expected: &BTreeSet<String>, comment: bool) -> Result<String> {
@@ -159,12 +183,14 @@ fn install_fence(tx: &Transaction) -> Result<()> {
         AND NOT EXISTS(SELECT 1 FROM RustCronTransfer WHERE id=1 AND phase='legacy')
         BEGIN SELECT RAISE(IGNORE); END;",
     )?;
+    if !returning() && (cfg!(test) || crate::bootstrap::enabled()) {
+        tx.execute_batch(include_str!("cold_node.sql"))?;
+    }
     Ok(())
 }
 
-// Only a clean, idle shutdown can offer the volume to an unmodified
-// develop image. Keep the system trigger fenced until Node confirms a new
-// plan. A restart into Rust without that acknowledgement retains cursors.
+// Mark an orderly idle shutdown. A Rust restart without an intervening
+// Node acknowledgement retains its original cursors.
 pub(super) fn park(db: &mut Connection, check: impl FnOnce() -> Result<()>) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if tx.query_row(
@@ -183,15 +209,8 @@ pub(super) fn park(db: &mut Connection, check: impl FnOnce() -> Result<()>) -> R
     if tx.execute("UPDATE RustCronTransfer SET phase='parked' WHERE id=1 AND phase='active'", [])? != 1 {
         return Err("unexpected ownership phase at shutdown".into());
     }
-    // Install after the last Rust write. Failure leaves the original fence
-    // and phase intact. Staging a plan alone is not proof of installation.
-    tx.execute_batch(
-        "CREATE TRIGGER RustCronColdNode AFTER UPDATE OF confirmed ON CronSystemPlans
-         WHEN OLD.confirmed IS NULL AND NEW.confirmed IS NOT NULL
-         BEGIN
-           UPDATE RustCronTransfer SET phase='legacy' WHERE id=1 AND phase='parked';
-         END;",
-    )?;
+    // The registration witness was armed before the first dispatch. Never
+    // depend on reaching this shutdown hook to let an old image recover.
     check()?;
     tx.commit()?;
     Ok(())
@@ -200,22 +219,34 @@ pub(super) fn park(db: &mut Connection, check: impl FnOnce() -> Result<()>) -> R
 // Node republishes crontab.list under its scheduler lease. Only accept its
 // generated commands for current database rows. Never replay an old Rust
 // cursor through an interval already handled by the previous image.
-fn resume_cold(tx: &Transaction, path: &Path) -> Result<()> {
+fn resume_cold(tx: &Transaction, path: &Path, offline: bool) -> Result<()> {
     let phase: String = tx.query_row(
         "SELECT COALESCE((SELECT phase FROM RustCronTransfer WHERE id=1),'')",
         [],
         |r| r.get(0),
     )?;
-    if !matches!(phase.as_str(), "parked" | "legacy") {
+    // Earlier images write the list but no CronPlanSwitches or confirmation.
+    // An interrupted Rust cutover can also leave its own original list here.
+    let unconfirmed = offline && phase == "active" && !returning();
+    if !unconfirmed && !matches!(phase.as_str(), "parked" | "legacy") {
         return Ok(());
     }
-    tx.execute_batch("DROP TRIGGER IF EXISTS RustCronColdNode")?;
     let current = read(&config(path)?)?;
     let changed: bool = tx.query_row(
         "SELECT retired IS NOT ?1 FROM RustCronProduction WHERE id=1",
         [&current],
         |r| r.get(0),
     )?;
+    if unconfirmed
+        && (!changed
+            || tx.query_row(
+                "SELECT original_list IS ?1 FROM RustCronProduction WHERE id=1",
+                [&current],
+                |r| r.get::<_, bool>(0),
+            )?)
+    {
+        return Ok(());
+    }
     if phase == "legacy" && returning() {
         return Err("previous image already confirmed its plan".into());
     }
@@ -224,13 +255,13 @@ fn resume_cold(tx: &Transaction, path: &Path) -> Result<()> {
             return Err("unexpected plan during paired handback".into());
         }
         let text = current.as_deref().ok_or("missing Node plan")?;
-        let mut known = BTreeSet::new();
-        for id in super::selection(tx, "all", true)? {
-            if let Some(task) = Task::load(tx, id)?
-                && super::spool::portable(&task)
-            {
-                known.insert(legacy_line(&task));
-            }
+        let known = known_plans(tx, offline)?;
+        if unconfirmed
+            && !text.lines().any(|line| {
+                line.contains(" real_time=false no_tee=true ID=") && known.contains(line)
+            })
+        {
+            return Err("unconfirmed historical Node plan".into());
         }
         let other = filter(text, &known, false)?;
         if other.lines().any(|line| !line.trim().is_empty() && !line.starts_with('#')) {
@@ -292,7 +323,11 @@ pub(super) fn withdraw(
     // A legacy wrapper inserts a random ID *before* acquiring its permit.
     // Fence that insert in the same transaction that establishes our floor.
     install_fence(&tx)?;
-    resume_cold(&tx, path)?;
+    resume_cold(&tx, path, offline)?;
+    if offline {
+        // A *second* Node epoch may also have left work behind.
+        super::takeover::adopt(&tx, path)?;
+    }
     if tx.query_row("SELECT EXISTS(SELECT 1 FROM RustCronProduction)", [], |r| {
         r.get::<_, bool>(0)
     })? {
@@ -304,14 +339,7 @@ pub(super) fn withdraw(
             return Err("changed production crond directory".into());
         }
     } else {
-        let mut known = BTreeSet::new();
-        for id in super::selection(&tx, "all", true)? {
-            if let Some(task) = Task::load(&tx, id)?
-                && super::spool::portable(&task)
-            {
-                known.insert(legacy_line(&task));
-            }
-        }
+        let known = known_plans(&tx, offline)?;
         let original = match spool {
             Some(s) => s.read()?,
             None => None,
@@ -324,9 +352,6 @@ pub(super) fn withdraw(
             .transpose()?;
         if external.contains(super::spool::MARKER) {
             return Err("untracked managed spool".into());
-        }
-        if offline {
-            super::takeover::adopt(&tx, path)?;
         }
         if tx.query_row("SELECT EXISTS(SELECT 1 FROM CronTriggers WHERE state IN ('queued','running') AND owner IS NOT 'rust-timer')",[],|r|r.get::<_,bool>(0))?{
             return Err("legacy jobs still draining".into())
@@ -349,6 +374,16 @@ pub(super) fn withdraw(
     // opt-in unset must not silently discard pending timed submissions.
     if !returning() && env::var("QL_RUST_ONCE_AT").as_deref() == Ok("1") {
         tx.execute("DELETE FROM RustCronSpecial WHERE kind='once-mode'", [])?;
+    }
+    if returning() {
+        // The paired launcher already has its own acknowledged RPC handback.
+        tx.execute_batch("DROP TRIGGER IF EXISTS RustCronColdNode;
+                          DROP TRIGGER IF EXISTS RustCronNodeTimers;
+                          DROP TRIGGER IF EXISTS RustCronRecover;
+                          DROP TRIGGER IF EXISTS RustCronSameMinute;
+                          DROP TRIGGER IF EXISTS RustCronNodePermit;
+                          DROP TRIGGER IF EXISTS RustCronNodeClaim;
+                          DROP TRIGGER IF EXISTS RustCronRetireSlot;")?;
     }
     durable::withdrawing(&tx)?;
     check()?;
@@ -449,13 +484,12 @@ mod cold_tests {
 
     fn database() -> Result<Connection> {
         let mut db = Connection::open_in_memory()?;
+        db.execute_batch(include_str!("panel_schema.sql"))?;
         db.execute_batch(
-            "CREATE TABLE CronTriggers(source TEXT,owner TEXT,state TEXT,resume_pending,exit_pending);
-             CREATE TABLE RustDependencyQueue(id);
+            "CREATE TABLE RustDependencyQueue(id);
              CREATE TABLE RustSubscriptionQueue(id);
              CREATE TABLE RustCronTransfer(id INTEGER PRIMARY KEY,phase TEXT,since INTEGER);
              CREATE TABLE RustCronSpecial(kind TEXT,epoch TEXT);
-             CREATE TABLE CronSystemPlans(id INTEGER PRIMARY KEY,confirmed INTEGER);
              INSERT INTO RustCronTransfer VALUES(1,'active',1);
              INSERT INTO RustCronSpecial VALUES('once-mode','manual');
              CREATE TRIGGER RustCronFence BEFORE INSERT ON CronTriggers
@@ -469,16 +503,36 @@ mod cold_tests {
         Ok(db)
     }
 
-    const LEGACY: &str = "INSERT INTO CronTriggers(source,owner) VALUES('system','legacy')";
+    const LEGACY: &str = "INSERT INTO CronTriggers(id,cron_id,source,owner,state,observed_at) VALUES(hex(randomblob(16)),1,'system','legacy','queued',1)";
+
+    #[test]
+    fn pre_wrapper_plan_requires_offline_and_exact_current_command() -> Result<()> {
+        let db = database()?;
+        db.execute(
+            "INSERT INTO Crontabs(id,name,command,schedule,recovery_from,createdAt,updatedAt)
+             VALUES(7,'old','task check.sh','* * * * *',456,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+            [],
+        )?;
+        let old = "* * * * * real_time=false no_tee=true ID=7 task check.sh\n";
+        assert!(filter(old, &known_plans(&db, false)?, false).is_err());
+        let known = known_plans(&db, true)?;
+        assert_eq!(filter(old, &known, false)?, "");
+        assert!(filter(&old.replace("check", "other"), &known, false).is_err());
+        assert!(filter(&old.replace("ID=7", "ID=8"), &known, false).is_err());
+        assert!(filter(&old.replace("* * * * *", "0 * * * *"), &known, false).is_err());
+        Ok(())
+    }
 
     #[test]
     fn only_confirmed_node_plans_can_dispatch_after_clean_stop() -> Result<()> {
         let mut db = database()?;
-        db.execute("INSERT INTO CronSystemPlans VALUES(1,NULL)", [])?;
-        db.execute("UPDATE CronSystemPlans SET confirmed=1", [])?;
+        db.execute("INSERT INTO CronSystemPlans(id,staged,zone,rules) VALUES(1,1,'UTC','[]')", [])?;
+        // Staging is not an acknowledgement, including after a crash.
         assert_eq!(db.execute(LEGACY, [])?, 0);
         park(&mut db, || Ok(()))?;
-        db.execute("INSERT INTO CronSystemPlans VALUES(2,NULL)", [])?;
+        db.execute("INSERT INTO CronSystemPlans(id,staged,zone,rules) VALUES(2,2,'UTC','[]')", [])?;
+        assert_eq!(db.execute(LEGACY, [])?, 0);
+        db.execute("UPDATE CronSystemPlans SET confirmed=2 WHERE id=1", [])?;
         assert_eq!(db.execute(LEGACY, [])?, 0);
         db.execute("UPDATE CronSystemPlans SET confirmed=2 WHERE id=2", [])?;
         assert_eq!(db.execute(LEGACY, [])?, 1);
@@ -492,8 +546,8 @@ mod cold_tests {
         let mut db = database()?;
         assert!(park(&mut db, || Err("lost lease".into())).is_err());
         for pending in [
-            "INSERT INTO CronTriggers(state) VALUES('running')",
-            "INSERT INTO CronTriggers(resume_pending) VALUES(1)",
+            "INSERT INTO CronTriggers(id,cron_id,state,source,observed_at) VALUES('run',1,'running','manual',1)",
+            "INSERT INTO CronTriggers(id,cron_id,state,source,observed_at,resume_pending) VALUES('run',1,'skipped','node',1,1)",
             "INSERT INTO RustSubscriptionQueue VALUES(1)",
             "INSERT INTO RustDependencyQueue VALUES(1)",
             "DELETE FROM RustCronSpecial",
@@ -501,11 +555,71 @@ mod cold_tests {
             let mut db = database()?;
             db.execute(pending, [])?;
             park(&mut db, || Ok(()))?;
-            db.execute("INSERT INTO CronSystemPlans VALUES(1,NULL)", [])?;
-            db.execute("UPDATE CronSystemPlans SET confirmed=1", [])?;
+            db.execute("INSERT INTO CronSystemPlans(id,staged,zone,rules) VALUES(1,1,'UTC','[]')", [])?;
+            // Staging is not an acknowledgement, including after a crash.
             assert_eq!(db.execute(LEGACY, [])?, 0);
             assert_eq!(db.query_row("SELECT phase FROM RustCronTransfer", [], |r| r.get::<_, String>(0))?, "active");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_permits_before_and_after_confirmation_are_distinct() -> Result<()> {
+        let db = database()?;
+        db.execute_batch(
+            "INSERT INTO Crontabs(id,status,createdAt,updatedAt) VALUES(1,1,1,1);
+             INSERT INTO CronTriggers(id,cron_id,source,owner,state,scheduled_at,observed_at)
+                VALUES('a',1,'system','rust-timer','queued',60000,1),
+                      ('b',1,'system','rust-timer','queued',120000,2),
+                      ('c',1,'system','rust-timer','queued',180000,3);
+             INSERT INTO CronManualSubmissions SELECT id,'rust-slot:'||id,'{}' FROM CronTriggers;
+             UPDATE CronTriggers SET state='running',started_at=180001 WHERE id='c';
+             INSERT INTO CronConcurrencyLeases VALUES('a','key','node',NULL);
+             UPDATE CronTriggers SET state='running',started_at=190001 WHERE id='a';
+             INSERT INTO CronSystemPlans(id,staged,zone,rules) VALUES(1,1,'UTC','[]');
+             UPDATE CronSystemPlans SET confirmed=2 WHERE id=1;",
+        )?;
+        let token = || db.query_row("SELECT queued_token FROM Crontabs", [], |r| r.get::<_, String>(0));
+        assert_eq!(token()?, "rust-slot:a");
+        assert_eq!(db.query_row("SELECT count(*) FROM CronManualSubmissions", [], |r| r.get::<_, i64>(0))?, 2);
+        assert_eq!(db.query_row("SELECT owner||state FROM CronTriggers WHERE id='a'", [], |r| r.get::<_, String>(0))?, "httprunning");
+        assert_eq!(db.query_row("SELECT state FROM CronTriggers WHERE id='c'", [], |r| r.get::<_, String>(0))?, "unknown");
+        db.execute_batch(
+            "UPDATE Crontabs SET status=1,queued_token=NULL;
+             INSERT INTO CronConcurrencyLeases VALUES('b','key2','node',NULL);",
+        )?;
+        assert_eq!(token()?, "rust-slot:b");
+        let dispatch = "INSERT INTO CronTriggers(id,cron_id,source,owner,state,observed_at,system_dispatch_at)
+                        VALUES('busybox',1,'system','legacy','queued',1,?1)";
+        assert_eq!(db.execute(dispatch, [60010])?, 0);
+        assert_eq!(db.execute(dispatch, [120020])?, 0);
+        // Old Node first reserves a random trigger and only then UPSERTs
+        // the same ID with its BusyBox dispatch timestamp.
+        db.execute_batch(
+            "INSERT INTO CronTriggers(id,cron_id,source,state,owner,observed_at)
+             VALUES('late',1,'system','queued','crond:old',190001);
+             INSERT INTO CronConcurrencyLeases VALUES('late','late-key','crond:old','original');",
+        )?;
+        let claim = "INSERT INTO CronTriggers(id,cron_id,source,state,owner,observed_at,
+                     system_dispatch_at,command_identity)
+                     VALUES('late',1,'system','queued','crond:old',190001,60010,?1)
+                     ON CONFLICT(id) DO UPDATE SET command_identity=excluded.command_identity";
+        let pending = || db.query_row(
+            "SELECT count(*) FROM CronConcurrencyLeases WHERE trigger_id='late'",
+            [],
+            |r| r.get::<_, i64>(0),
+        );
+        assert_eq!(db.execute(claim, ["wrong"])?, 0);
+        assert_eq!(pending()?, 1);
+        assert_eq!(db.execute(claim, ["original"])?, 0);
+        assert_eq!(pending()?, 0);
+        assert!(db.query_row(
+            "SELECT state='skipped' AND reason='overlap' AND started_at IS NULL
+             FROM CronTriggers WHERE id='late'",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?);
+        assert_eq!(db.execute(dispatch, [240030])?, 1);
         Ok(())
     }
 }

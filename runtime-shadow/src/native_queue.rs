@@ -90,8 +90,33 @@ pub(super) fn publish(
     if count >= 6 {
         return skip(tx, id, "capacity");
     }
+    if super::production::enabled()
+        && crate::bootstrap::enabled()
+        && !super::production::returning()
+        && std::env::var_os("QL_RUST_CROND_DIR").is_some()
+        && super::spool::portable(task)
+    {
+        offer_system_slot(tx, id, task)?;
+    }
     register(tx, id, owner)
 }
+
+// BusyBox has no persistent queue. Supply the old panel's recoverQueued
+// reader with the original, unstarted slot. Its token and revision checks
+// must still apply, and a real user submission always takes precedence.
+fn offer_system_slot(tx: &Transaction, id: &str, task: &Task) -> Result<()> {
+    let token = format!("rust-slot:{id}");
+    tx.prepare_cached(
+        "INSERT INTO CronManualSubmissions(trigger_id,token,snapshot)
+         SELECT ?1,?2,json_object('id',id,'command',command,'name',name,
+             'recovery_from',recovery_from,'isDisabled',isDisabled,
+             'allow_multiple_instances',allow_multiple_instances)
+         FROM Crontabs WHERE id=?3 AND isDisabled IS NOT 1 AND coalesce(recovery_from,0)=?4
+         ON CONFLICT(trigger_id) DO NOTHING",
+    )?.execute(params![id, token, task.id, task.revision])?;
+    Ok(())
+}
+
 pub(super) fn register(tx: &Transaction, id: &str, owner: &str) -> Result<()> {
     tx.execute(
         "INSERT OR IGNORE INTO CronConcurrencyWaiters(trigger_id,token,owner) VALUES(?1,?2,?3)",
@@ -170,7 +195,9 @@ pub(super) fn restore(
 pub(super) fn shutdown(db: &mut Connection, owner: &str) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute("UPDATE CronTriggers SET state='skipped',reason='restart',finished_at=?2,resume_pending=1,queue_live_context=NULL
- WHERE state='queued' AND owner='rust-timer' AND source IN ('node','recovery','system') AND id IN(SELECT trigger_id FROM CronConcurrencyWaiters WHERE owner=?1)",params![owner,now()])?;
+ WHERE state='queued' AND owner='rust-timer' AND source IN ('node','recovery','system')
+ AND NOT EXISTS(SELECT 1 FROM CronManualSubmissions m WHERE m.trigger_id=CronTriggers.id)
+ AND id IN(SELECT trigger_id FROM CronConcurrencyWaiters WHERE owner=?1)",params![owner,now()])?;
     tx.execute("DELETE FROM CronConcurrencyWaiters WHERE owner=?1", [owner])?;
     tx.commit()?;
     Ok(())

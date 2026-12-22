@@ -7,6 +7,9 @@ pub(in crate::panel) mod diagnostics;
 pub(in crate::panel) use control::execution_id;
 #[path = "native_control.rs"]
 mod control;
+#[path = "native_drain.rs"]
+mod legacy_drain;
+pub(crate) use legacy_drain::{check_drain, draining};
 #[path = "native_durable.rs"]
 mod durable;
 #[path = "native_execution.rs"]
@@ -500,6 +503,14 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
     let mut daemon: Option<production::Daemon> = None;
     let mut scope = selection(&db, spec, all)?;
     let mut inherited = execution::settle(path, &mut db, &scope, &owner).await?;
+    if draining() {
+        let guard = handoff.as_ref().ok_or("missing offline scheduler lease")?;
+        let inbox = control.as_mut().ok_or("missing local report channel")?;
+        if !standalone || !all || !inherited.is_empty() {
+            return Err("legacy drain requires an exclusive, stopped source".into());
+        }
+        return legacy_drain::drain(&mut db, scope, &owner, &paths, guard, inbox).await;
+    }
     let mut timers = Timers::load(&mut db, &scope, &owner, &Timers::default(), all)?;
     manual::restore(&mut db, &scope, &owner)?;
     let mut subscriptions = crate::panel::operations::subscriptions::Worker::start(&mut db, path)?;

@@ -9,7 +9,11 @@ import time
 
 if not __debug__:
     raise SystemExit("Run with Python assertions enabled")
-original, native, scheduler = sys.argv[1:]
+original, native, scheduler, *options = sys.argv[1:]
+assert options in ([], ["--direct"], ["--backlog"], ["--overlap"])
+overlap = options == ["--overlap"]
+backlog = overlap or options == ["--backlog"]
+direct = bool(options)
 assert scheduler in ("system", "node") and original != native
 assert all(re.fullmatch(r"sha256:[a-f0-9]{64}", i) for i in (original, native))
 label = "ql-small-" + secrets.token_hex(16)
@@ -56,11 +60,56 @@ def start(image):
     raise TimeoutError("Panel not healthy")
 
 
+
+def competing_start(primary, image, queued):
+    # Exercise the unmodified entrypoint. An unhealthy Node may still serve
+    # HTTP and take work, so inspect the original IDs and real budget as well.
+    assert volume and primary in containers
+    assert inspect(primary)["State"]["Running"]
+    assert docker("ps", "--no-trunc", "-q", "--filter", "volume=" + volume) == primary
+    rival = docker("create", *env, "-v", volume + ":/ql/data", image)
+    containers.append(rival)
+    spec = inspect(rival)
+    assert spec["Image"] == image and spec["HostConfig"]["NetworkMode"] == "none"
+    mount, = spec["Mounts"]
+    assert mount["Name"] == volume and mount["Destination"] == "/ql/data"
+    docker("start", rival)
+    for _ in range(40):
+        state = inspect(rival)["State"]
+        assert not state["OOMKilled"] and state["Health"]["Status"] != "healthy"
+        if not state["Running"]:
+            assert state["ExitCode"] != 0
+            break
+        time.sleep(1)
+    if image == native:
+        assert not state["Running"] and state["ExitCode"] == 1
+    elif state["Running"]:
+        docker("exec", "-i", rival, "python3", "-I", "-", script="""
+import socket
+with socket.socket() as s:
+    s.settimeout(2)
+    assert s.connect_ex(('127.0.0.1', 5700)) != 0
+""")
+        docker("kill", rival)
+    assert not inspect(rival)["State"]["Running"]
+    assert inspect(primary)["State"]["Health"]["Status"] == "healthy"
+    if queued:
+        docker("exec", "-i", primary, "python3", "-I", "-", *(row[0] for row in queued), script="""
+import sqlite3, sys
+db = sqlite3.connect('file:/ql/data/db/database.sqlite?mode=ro', uri=True)
+assert db.execute('SELECT phase FROM RustCronTransfer').fetchone() == ('active',)
+assert db.execute('SELECT count(*) FROM CronConcurrencyLeases').fetchone() == (1,)
+for ident in sys.argv[1:]:
+    assert db.execute('SELECT state, started_at FROM CronTriggers WHERE id=?', (ident,)).fetchone() == ('queued', None)
+    assert db.execute('SELECT count(*) FROM CronConcurrencyWaiters WHERE trigger_id=?', (ident,)).fetchone() == (1,)
+""")
+
 common = (Path(__file__).parent / "cases/common.py").read_text()
 login = common[:common.index("assert not call(\"system\")")] + common[common.index("token = call("):]
 probe = r"""
 import subprocess
 system = sys.argv[2] == 'system'
+backlog = sys.argv[3:] in (['--backlog'], ['--overlap'])
 rust = mode in ('first', 'recovery', 'again')
 if mode == 'seed':
     assert not Path('/ql/bin/qinglong-runtime-shadow').exists()
@@ -87,6 +136,13 @@ if mode == 'first':
 if mode == 'return':
     assert not Path('/ql/bin/qinglong-runtime-shadow').exists()
     call('envs', [dict(name='BACK_VALUE', value='returned')], 'POST')
+    # A newly published managed plan must remain eligible for Rust re-entry.
+    call('scripts', dict(filename='changed.sh', path='', content='#!/bin/bash\nexit 0\n'), 'POST')
+    call('crons', dict(name='changed', schedule='0 0 29 2 *', command='task changed.sh'), 'POST')
+if mode == 'again':
+    added = db.execute("SELECT id FROM Crontabs WHERE name='changed'").fetchall()
+    assert len(added) == 1 and call('crons/' + str(added[0][0]))['command'] == 'task changed.sh'
+
 count = 1 if mode == 'seed' else 3 if mode in ('return', 'again') else 2
 for key, expected in [('LEGACY_VALUE','original'), ('RUST_VALUE','new'), ('BACK_VALUE','returned')][:count]:
     ident, = db.execute('SELECT id FROM Envs WHERE name=?', (key,)).fetchall()
@@ -100,8 +156,30 @@ if mode != 'seed':
     res['phase'] = phase()
     if rust:
         assert res['phase'] == 'active', res
-    if system and not rust:
+    if not rust:
         assert res['phase'] == 'legacy', res
+if backlog and mode == 'first':
+    # Hold the only permit across two real minute boundaries.
+    call('system/config/cron-concurrency', {'cronConcurrency': 1}, 'PUT')
+    assert call('system/config')['effectiveCronConcurrency'] == 1
+    call('scripts', dict(filename='busy.sh', path='', content='#!/bin/bash\necho started >>/ql/data/busy\nsleep 190\n'), 'POST')
+    call('crons', dict(name='busy', command='task busy.sh', schedule='0 0 29 2 *'), 'POST')
+    busy, = db.execute("SELECT id FROM Crontabs WHERE name='busy'").fetchone()
+    target = (int(time.time()+8)//60+1)*60
+    time.sleep(max(0, target-7-time.time()))
+    call('crons/run', [busy], 'PUT')
+    for _ in range(75):
+        if (root/'busy').exists():
+            break
+        time.sleep(.05)
+    assert (root/'busy').read_text().splitlines() == ['started']
+    time.sleep(max(0, target+66-time.time()))
+    pending = db.execute("SELECT id,scheduled_at FROM CronTriggers WHERE cron_id=? AND state='queued' AND started_at IS NULL ORDER BY scheduled_at", (ident,)).fetchall()
+    assert [s for _, s in pending] == [target*1000,(target+60)*1000], pending
+    res['queued'] = pending
+if backlog and mode in ('return', 'again'):
+    assert (root/'busy').read_text().splitlines() == ['started']
+    assert db.execute("SELECT t.state,t.reason FROM CronTriggers t JOIN Crontabs c ON t.cron_id=c.id WHERE c.name='busy'").fetchall() == [('unknown','restart')]
 if mode != 'first':
     slot = (int(time.time()+4)//60+1)*60
     time.sleep(max(0, slot+1-time.time()))
@@ -113,9 +191,17 @@ if mode != 'first':
         time.sleep(.1)
     else:
         raise AssertionError((mode, slot, minutes, rows))
-    assert len(rows) == len(set(minutes)) == len(minutes), (rows, minutes)
+    # Different slots may legitimately drain in the same wall minute.
+    assert len(rows) == len(minutes), (rows, minutes)
+    if backlog:
+        planned = db.execute('SELECT id,coalesce(scheduled_at,system_dispatch_at,observed_at)/60000 FROM CronTriggers WHERE cron_id=? ORDER BY rowid', (ident,)).fetchall()
+        assert len(planned) == len(set(m for _, m in planned)) == len(rows), planned
+        assert slot//60 in [m for _, m in planned], planned
+        res['planned'] = planned
+    else:
+        assert len(rows) == len(set(minutes)), (rows, minutes)
     if system:
-        assert rows[-1][0] == 'system'
+        assert rows[-1][0] == 'system', (mode, slot, minutes, rows)
         assert rows[-1][3] == 'rust-timer' if rust else rows[-1][3].startswith('crond:')
     res.update(slot=slot//60, minutes=minutes, source=rows[-1][0], receipts=len(rows))
 assert db.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
@@ -125,10 +211,19 @@ res['schema'] = {t:[r[1] for r in db.execute('SELECT * FROM pragma_table_info(?)
 print(json.dumps(res))
 """
 try:
-    for mode in ("seed", "first", "recovery", "return", "again"):
+    modes = ["seed", "first", "return", "again"]
+    if not direct:
+        modes.insert(2, "recovery")
+    for mode in modes:
         cid, volume = start(original if mode in ("seed", "return") else native)
         source = common if mode == "seed" else login
-        result = json.loads(docker("exec", "-i", cid, "python3", "-I", "-", mode, scheduler, script=source + "\n" + probe))
+        result = json.loads(docker("exec", "-i", cid, "python3", "-I", "-", mode, scheduler, *options, script=source + "\n" + probe))
+        if backlog and mode in ("return", "again"):
+            for trigger, at in steps[1]["queued"]:
+                assert [trigger, at // 60000] in result["planned"], result
+        if overlap and mode in ("seed", "first"):
+            competing_start(cid, native if mode == "seed" else original, result.get("queued"))
+            result["competingStartBlocked"] = True
         schema = result.pop("schema")
         if not steps:
             baseline = schema
@@ -145,6 +240,8 @@ try:
         result["exit"] = state["ExitCode"]
         if mode in ("recovery", "again"):
             assert state["ExitCode"] == 0, state["ExitCode"]
+        if mode == "first":
+            assert state["ExitCode"] == 137, state["ExitCode"]
         steps.append(result)
         print(json.dumps(result), file=sys.stderr, flush=True)
 finally:
@@ -152,4 +249,4 @@ finally:
         inspect(cid)
         docker("rm", "-fv", cid)
 assert volume not in docker("volume", "ls", "-q").splitlines()
-print(json.dumps(dict(original=original, native=native, scheduler=scheduler, steps=steps, cleaned=True)))
+print(json.dumps(dict(original=original, native=native, scheduler=scheduler, direct=direct, backlog=backlog, overlap=overlap, steps=steps, cleaned=True)))
