@@ -49,13 +49,25 @@ def launch(ref, *opts):
     assert set(mounted) == {"/ql/data", "/etc/crontabs"}
     assert not volumes or mounted == volumes
     volumes.update(mounted)
-    for _ in range(62):
+    # PM2 can report HTTP health before the entrypoint reaches crond -f.
+    # Do not seed the schedule until its single consumer is also ready.
+    deadline = time.monotonic() + 62
+    seen = []
+    while time.monotonic() < deadline:
         state = container(cid)["State"]
         assert state["Running"], state["ExitCode"]
         if state["Health"]["Status"] == "healthy":
-            return cid
+            rows = docker("top", cid, "-eo", "pid,stat,comm").splitlines()[1:]
+            daemons = [row.split() for row in rows if row.split()[-1] == "crond"]
+            if not seen or seen[-1] != daemons:
+                seen.append(daemons)
+                print("healthy", ref, "crond", daemons, flush=True)
+            assert len(daemons) <= 1, (ref, seen)
+            if daemons:
+                assert not daemons[0][1].startswith("Z"), (ref, seen)
+                return cid
         time.sleep(1)
-    raise TimeoutError("crond image did not become healthy")
+    raise TimeoutError(f"HTTP and crond not ready together for {ref}: {seen}")
 
 
 # The initial volume is anonymous. Use only the live API to add a managed rule.
@@ -93,7 +105,7 @@ for f in Path('/proc').glob('[0-9]*/comm'):
         daemons += f.read_text().strip() == 'crond'
     except FileNotFoundError:
         pass
-assert daemons == 1
+assert daemons == 1, (sys.argv[1], daemons)
 slot = (int(time.time()+3)//60+1)*60
 time.sleep(max(0,slot+1-time.time()))
 for _ in range(160):
