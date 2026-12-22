@@ -108,25 +108,46 @@ for f in Path('/proc').glob('[0-9]*/comm'):
 assert daemons == 1, (sys.argv[1], daemons)
 slot = (int(time.time()+3)//60+1)*60
 time.sleep(max(0,slot+1-time.time()))
-for _ in range(160):
-    rows = db.execute("SELECT source,state,exit_code,owner FROM CronTriggers WHERE cron_id=(SELECT id FROM Crontabs WHERE name='minute')").fetchall()
-    if rows and all(r[:3]==('system','finished',0) for r in rows) and (root/'minutes').exists():
-        minutes = [int(t)//60 for t in (root/'minutes').read_text().split()]
-        if slot//60 in minutes:
-            break
+# Observe the two independent effects before looking for the receipt. An
+# early reader can contend with the Node writer at the minute boundary.
+# Keep the original 16s observation budget, including any SQLite busy time.
+deadline = time.monotonic() + 16
+db.execute('PRAGMA busy_timeout=0')
+minutes, outside, rows = [], [], []
+busy = 0
+while time.monotonic() < deadline:
     time.sleep(.1)
+    if not (root/'minutes').exists() or not (root/'external').exists():
+        continue
+    minutes = [int(t)//60 for t in (root/'minutes').read_text().split()]
+    outside = [int(t)//60 for t in (root/'external').read_text().split()]
+    if slot//60 not in minutes or slot//60 not in outside:
+        continue
+    try:
+        db.execute("BEGIN")
+        rows = db.execute("SELECT source,state,exit_code,owner FROM CronTriggers WHERE cron_id=(SELECT id FROM Crontabs WHERE name='minute') ORDER BY rowid").fetchall()
+    except sqlite3.OperationalError as exc:
+        db.rollback()
+        if getattr(exc, 'sqlite_errorname', None) != 'SQLITE_BUSY' and str(exc) != 'database is locked':
+            raise
+        busy += 1
+        continue
+    if len(rows) == len(minutes) and all(r[:3]==('system','finished',0) for r in rows):
+        break
+    db.rollback()
 else:
-    raise TimeoutError('No settled system trigger for this minute')
-outside = [int(t)//60 for t in (root/'external').read_text().split()]
+    raise TimeoutError((sys.argv[1], slot, minutes, outside, rows, busy))
+# Check ownership and integrity against the same completed snapshot.
 assert len(rows) == len(set(minutes)) == len(minutes)
 assert len(set(outside)) == len(outside) and slot//60 in outside
 assert db.execute('PRAGMA integrity_check').fetchall()==[('ok',)]
 assert not db.execute('PRAGMA foreign_key_check').fetchall()
-owner, = db.execute("SELECT owner FROM CronTriggers WHERE cron_id=(SELECT id FROM Crontabs WHERE name='minute') ORDER BY rowid DESC LIMIT 1").fetchone()
+db.close()
+owner = rows[-1][3]
 assert (owner == 'rust-timer') if native else owner.startswith('crond:')
 if native:
     assert any(int(p.stat().st_mtime)//60 == slot//60 for p in spool.glob('.pulse-*'))
-print(json.dumps(dict(slot=slot, managed=minutes, external=outside, native=native)))
+print(json.dumps(dict(slot=slot, managed=minutes, external=outside, native=native, busy=busy)))
 """
 try:
     for mode, image, flag in [
