@@ -607,7 +607,7 @@ jobs:
             export PATH="$RUNNER_TEMP/zig/ziglang:$PATH"
           fi
           export CARGO_TARGET_DIR="$RUNNER_TEMP/rust-target" QL_MATRIX_WORK="$RUNNER_TEMP/matrix" QL_MATRIX_PROFILE=release
-          python3 runtime-shadow/check-linux-targets.py --export "$RUNNER_TEMP/native" "$RUST_TARGET" || {
+          python3 server/tools/check-linux-targets.py --export "$RUNNER_TEMP/native" "$RUST_TARGET" || {
             tail -100 "$QL_MATRIX_WORK/$RUST_TARGET/build.log" || true
             exit 1
           }

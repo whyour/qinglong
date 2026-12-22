@@ -41,7 +41,7 @@ COPY cli/src/internal/maintenance/ cli/src/internal/maintenance/
 COPY back/shared/managedExit.cjs back/shared/
 COPY back/cron/settlement/exitReceipt.cjs back/cron/settlement/
 COPY tsconfig.json version.yaml package.json pnpm-lock.yaml LICENSE ./
-COPY --from=rustbin --chmod=0755 /qinglong-runtime-shadow bin/qinglong-runtime-shadow
+COPY --from=rustbin --chmod=0755 /qinglong-server bin/qinglong-server
 ARG SOURCE_COMMIT
 ARG PANEL_HOME
 ARG PANEL_USER
@@ -50,12 +50,13 @@ ENV QL_DIR=/ql QL_BRANCH=develop QL_CONTAINER=true NODE_ENV=production \
     QL_USER=$PANEL_USER QL_HOME=$PANEL_HOME HOME=$PANEL_HOME LANG=C.UTF-8 SHELL=/bin/bash \
     PNPM_HOME=/ql/data/dep_cache/node PYTHON_HOME=/ql/data/dep_cache/python3 \
     PYTHONUSERBASE=/ql/data/dep_cache/python3 NODE_PATH=/usr/local/bin:/usr/local/lib/node_modules \
-    QL_RUST_PANEL=1 QL_SCHEDULER=node QL_RUST_BIN=/ql/bin/qinglong-runtime-shadow \
+    QL_RUST_PANEL=1 QL_SCHEDULER=node QL_RUST_BIN=/ql/bin/qinglong-server \
     QL_EXPERIMENTAL_SCRIPT_TASK=/usr/local/bin/task
 ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PNPM_HOME:$PYTHON_HOME/bin:$HOME/bin \
     PIP_CACHE_DIR=$PYTHON_HOME/pip \
     PYTHONPATH=$PYTHON_HOME:$PYTHON_HOME/lib/python3.11:$PYTHON_HOME/lib/python3.11/site-packages:/ql/python-base/lib/python3.11/site-packages
 RUN --network=none set -eu; chmod +x shell/*.sh; \
+    ln -s qinglong-server /ql/bin/qinglong-runtime-shadow; \
     test -x /usr/local/bin/task; test -x /usr/local/bin/ql; \
     test ! -e /ql/static/build; ! command -v pm2; \
     node -e "require('./sample/notify.js'); require('nodemailer')"; \
@@ -64,5 +65,5 @@ RUN --network=none set -eu; chmod +x shell/*.sh; \
 VOLUME ["/ql/data"]
 EXPOSE 5700
 HEALTHCHECK --start-period=15s --start-interval=5s --interval=30s --timeout=2s --retries=3 \
-    CMD ["/ql/bin/qinglong-runtime-shadow", "--healthcheck"]
+    CMD ["/ql/bin/qinglong-server", "--healthcheck"]
 ENTRYPOINT ["/bin/bash", "/ql/docker/docker-entrypoint.sh"]

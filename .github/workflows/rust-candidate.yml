@@ -26,7 +26,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
-      - run: cargo test --manifest-path runtime-shadow/Cargo.toml --locked --release
+      - run: cargo test --manifest-path server/Cargo.toml --locked --release
 
   static:
     runs-on: ubuntu-latest
@@ -113,7 +113,7 @@ jobs:
             export PATH="$RUNNER_TEMP/zig/ziglang:$PATH"
           fi
           export CARGO_TARGET_DIR="$RUNNER_TEMP/rust-target" QL_MATRIX_WORK="$RUNNER_TEMP/matrix" QL_MATRIX_PROFILE=release
-          python3 runtime-shadow/check-linux-targets.py --export "$RUNNER_TEMP/native" "$RUST_TARGET" || {
+          python3 server/tools/check-linux-targets.py --export "$RUNNER_TEMP/native" "$RUST_TARGET" || {
             tail -100 "$QL_MATRIX_WORK/$RUST_TARGET/build.log" || true
             exit 1
           }
@@ -125,8 +125,8 @@ jobs:
         run: |
           export NATIVE_DIR=./.tmp/candidate-native
           mkdir -p "$NATIVE_DIR"
-          install -m755 "$RUNNER_TEMP/native/qinglong-runtime-shadow" "$NATIVE_DIR/"
-          cmp "$NATIVE_DIR/qinglong-runtime-shadow" "$RUNNER_TEMP/native/qinglong-runtime-shadow"
+          install -m755 "$RUNNER_TEMP/native/qinglong-server" "$NATIVE_DIR/"
+          cmp "$NATIVE_DIR/qinglong-server" "$RUNNER_TEMP/native/qinglong-server"
           # Under ARMv7 emulation, running the two image probes alongside
           # the archive worker can exhaust the SQLite probe's 30s budget.
           if [[ "$TARGET_NAME" == armv7-musl ]]; then
@@ -137,19 +137,19 @@ jobs:
           fi
           docker load -i candidate.tar
           docker load -i rollback.tar
-          python3 runtime-shadow/acceptance/verify-candidate.py candidate
+          python3 server/acceptance/verify-candidate.py candidate
           mkdir rollback
-          python3 runtime-shadow/acceptance/verify-rollback.py candidate rollback
+          python3 server/acceptance/verify-rollback.py candidate rollback
           gzip -1 <rollback.tar > rollback/image.tar.gz
           if [[ "$TARGET_NAME" == x64-musl ]]; then
-            python3 runtime-shadow/acceptance/verify-crond.py rollback
+            python3 server/acceptance/verify-crond.py rollback
             # Verify recovery from a missing exit receipt on the exact image we export.
-            python3 runtime-shadow/acceptance/verify-interrupted.py "$(jq -er .image candidate/image.json)"
+            python3 server/acceptance/verify-interrupted.py "$(jq -er .image candidate/image.json)"
             # Keep the first permit pending over the next minute. Both ticks
             # must reach the wrapper, but only the admitted body may execute.
             docker run --rm -i --network=none --pull=never --cpus=1 --memory=1g --memory-swap=1g \
               --entrypoint /bin/bash -e QL_ACCEPTANCE=ql-small-busybox \
-              "$(jq -er .image rollback/image.json)" -s < runtime-shadow/acceptance/verify-busybox.sh
+              "$(jq -er .image rollback/image.json)" -s < server/acceptance/verify-busybox.sh
           fi
           (cd rollback && sha256sum image.tar.gz *.json > SHA256SUMS)
           gzip -1 <candidate.tar > candidate/image.tar.gz
@@ -255,8 +255,8 @@ jobs:
           OLD_SHA: ${{ needs.baseline.outputs.sha }}
           OLD_BUILD: ${{ needs.baseline.outputs.build }}
         run: |
-          node runtime-shadow/acceptance/channel-index.cjs prior indexes/prior "$OLD_SHA" "$OLD_BUILD" installer.cjs
-          node runtime-shadow/acceptance/channel-index.cjs current indexes/current "$GITHUB_SHA" "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" installer.cjs
+          node server/acceptance/channel-index.cjs prior indexes/prior "$OLD_SHA" "$OLD_BUILD" installer.cjs
+          node server/acceptance/channel-index.cjs current indexes/current "$GITHUB_SHA" "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" installer.cjs
       - uses: actions/upload-artifact@v6
         with:
           name: indexes-${{ github.sha }}
@@ -298,7 +298,7 @@ jobs:
         run: |
           for d in prior current; do (cd "$d" && sha256sum -c SHA256SUMS); done
           docker load -i current/image.tar.gz
-          python3 runtime-shadow/acceptance/rehearse-channel.py current prior indexes result
+          python3 server/acceptance/rehearse-channel.py current prior indexes result
       - uses: actions/upload-artifact@v6
         with:
           name: transition-${{ matrix.name }}-${{ github.sha }}

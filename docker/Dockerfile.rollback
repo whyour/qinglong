@@ -4,9 +4,10 @@ FROM panel
 ARG SOURCE_COMMIT
 ARG TARGET_NAME
 ARG LIBC
-ENV QL_SCHEDULER=node QL_RUST_BIN=/ql/bin/qinglong-runtime-shadow
-COPY --from=rustbin --chmod=0755 /qinglong-runtime-shadow /ql/bin/qinglong-runtime-shadow
+ENV QL_SCHEDULER=node QL_RUST_BIN=/ql/bin/qinglong-server
+COPY --from=rustbin --chmod=0755 /qinglong-server /ql/bin/qinglong-server
 RUN --network=none set -eu; \
+    ln -s qinglong-server /ql/bin/qinglong-runtime-shadow; \
     case "$LIBC" in \
       musl) test -f /etc/alpine-release; command -v crond; command -v crontab ;; \
       glibc) test -f /etc/debian_version ;; \
