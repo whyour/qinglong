@@ -166,6 +166,7 @@ jobs:
           retention-days: 1
 
   baseline:
+    needs: static
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -179,6 +180,7 @@ jobs:
         id: baseline
         env:
           GH_TOKEN: ${{ github.token }}
+          TARGETS: ${{ needs.static.outputs.matrix }}
         run: |
           set -euo pipefail
           gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/rust-candidate.yml/runs" \
@@ -199,8 +201,14 @@ jobs:
             }
           fi
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts?per_page=100" > assets.json
-          jq -e --arg sha "$sha" '[.artifacts[] | select(.name | endswith("-"+$sha)) | select(.expired == false)] | length > 0' assets.json || {
-            echo "::error::Previous candidate expired. Build a fresh baseline before verifying rollback."
+          # Transition reports and indexes outlive the one-day image archives.
+          # A partial set cannot serve as the prior side of the full matrix.
+          jq -e --arg sha "$sha" --argjson targets "$TARGETS" '
+            [$targets.include[] | "rust-" + .name + "-" + $sha] as $required |
+            [.artifacts[] | select(.expired == false and .size_in_bytes > 0) | .name] as $live |
+            ($required | length) > 0 and ($required - $live | length) == 0
+          ' assets.json || {
+            echo "::error::Previous candidate images incomplete or expired. Build a fresh baseline before verifying rollback."
             exit 1
           }
           printf 'run=%s\nsha=%s\nbuild=%s-%s\n' "$run" "$sha" "$run" "$attempt" >> "$GITHUB_OUTPUT"
