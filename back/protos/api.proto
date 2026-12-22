@@ -154,6 +154,7 @@ enum NotificationMode {
   wxPusherSpt = 21;
   wpush = 22;
   opush = 23;
+  meowpush = 24;
 }
 
 message NotificationInfo {
@@ -258,6 +259,10 @@ message NotificationInfo {
   optional string opushGroup = 75;
   optional string opushLevel = 76;
   optional string opushUrl = 77;
+  optional string meowpushKey = 78;
+  optional string meowpushGroup = 79;
+  optional string meowpushLevel = 80;
+  optional string meowpushUrl = 81;
 }
 
 message SystemNotifyRequest {

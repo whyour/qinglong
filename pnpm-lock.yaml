@@ -171,6 +171,9 @@ devDependencies:
   '@ant-design/pro-components':
     specifier: 3.1.16-1
     version: 3.1.16-1(antd@6.7.3)(react-dom@18.3.1)(react@18.3.1)
+  '@azurdream/meowpush-app-connect':
+    specifier: ~0.2.0
+    version: 0.2.0
   '@codemirror/lint':
     specifier: 6.9.5
     version: 6.9.5
@@ -1226,6 +1229,10 @@ packages:
       d3-time: 3.1.0
       d3-timer: 3.0.1
     dev: false
+
+  /@azurdream/meowpush-app-connect@0.2.0:
+    resolution: {integrity: sha512-UVqOYH/F/GyL2j7vKa7RaIVEubmmt8c50otiOy+vMV1oN77OC8sLdJy0kwXzieEhymnmJ4uyxphjODmOqYspXA==}
+    dev: true
 
   /@babel/code-frame@7.22.5:
     resolution: {integrity: sha512-Xmwn266vad+6DAqEB2A6V/CcZVp62BbwVmcOJc2RPuwih1kw02TjQvWVWlcKGbBPd+8/0V5DEkOcizRGYsspYQ==}

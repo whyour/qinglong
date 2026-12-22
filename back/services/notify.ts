@@ -61,6 +61,7 @@ export default class NotificationService {
     ['openiLink', this.openiLink],
     ['wpush', this.wpush],
     ['opush', this.opush],
+    ['meowpush', this.meowpush],
   ]);
 
   private title = '';
@@ -1008,6 +1009,68 @@ export default class NotificationService {
       }
     } catch (error: any) {
       throw new Error(error.response ? error.response.body : error);
+    }
+  }
+
+  private async meowpush() {
+    const key = this.params.meowpushKey?.trim();
+    const {
+      meowpushGroup = '',
+      meowpushLevel = '',
+      meowpushUrl = '',
+    } = this.params;
+    if (
+      ![meowpushGroup, meowpushLevel, meowpushUrl].every(
+        (value) => typeof value === 'string',
+      )
+    )
+      return false;
+    const group = meowpushGroup.trim();
+    const level = meowpushLevel.trim();
+    const url = meowpushUrl.trim();
+    if (Array.from(group).length > 64) return false;
+    if (level && !['passive', 'active', 'time-sensitive'].includes(level))
+      return false;
+    if (url && (Array.from(url).length > 2048 || /\s/u.test(url))) return false;
+    const body = this.content?.trim() || this.title?.trim();
+    if (!key || !/^mpap[0-9a-hjkmnp-tv-z]{26}$/.test(key) || !body)
+      return false;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.gotOption.timeout);
+    try {
+      // Validate without rewriting custom-scheme links or treating them as send endpoints.
+      if (url) new URL(url);
+      const response = await httpClient.request('https://send.meowpush.com/', {
+        method: 'POST',
+        signal: controller.signal,
+        json: {
+          key,
+          title:
+            Array.from(this.title || '')
+              .slice(0, 256)
+              .join('') || undefined,
+          body: Array.from(body).slice(0, 4000).join(''),
+          ...(group ? { group } : {}),
+          ...(level ? { level } : {}),
+          ...(url ? { url } : {}),
+        },
+      });
+      const result = (await response.body.json()) as {
+        accepted: number;
+        failed: number;
+      };
+      // The response may contain target keys. Never include it in logs or errors.
+      return (
+        response.statusCode >= 200 &&
+        response.statusCode < 300 &&
+        Number.isInteger(result?.accepted) &&
+        result.accepted > 0 &&
+        result.failed === 0
+      );
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
     }
   }
 

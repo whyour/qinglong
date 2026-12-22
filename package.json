@@ -186,6 +186,7 @@
   "devDependencies": {
     "@ant-design/icons": "6.3.4",
     "@ant-design/pro-components": "3.1.16-1",
+    "@azurdream/meowpush-app-connect": "~0.2.0",
     "@codemirror/lint": "6.9.5",
     "@codemirror/state": "6.5.4",
     "@codemirror/view": "6.39.16",

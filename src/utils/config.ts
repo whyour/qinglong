@@ -124,6 +124,7 @@ export default {
     { value: 'openiLink', label: 'OpeniLink' },
     { value: 'wpush', label: 'WPUSH' },
     { value: 'opush', label: 'Opush' },
+    { value: 'meowpush', label: intl.get('喵Push') },
     { value: 'chat', label: intl.get('群晖chat') },
     { value: 'email', label: intl.get('邮箱') },
     { value: 'lark', label: intl.get('飞书机器人') },
@@ -439,6 +440,63 @@ export default {
         tip: intl.get(
           '可选，Topic 广播编码；填写后按 Topic 推送，参考 https://wpush.cn/docs',
         ),
+      },
+    ],
+    meowpush: [
+      {
+        label: 'meowpushKey',
+        title: intl.get('推送密钥'),
+        tip: intl.get('喵Push 使用说明'),
+        required: true,
+      },
+      {
+        label: 'meowpushGroup',
+        title: intl.get('通知分组'),
+        tip: intl.get('可选，最多 64 个字符。留空则不设置分组。'),
+        rules: [
+          {
+            transform: (value?: string) => value?.trim(),
+            pattern: /^.{0,64}$/su,
+            message: intl.get('通知分组不得超过 64 个字符'),
+          },
+        ],
+      },
+      {
+        label: 'meowpushLevel',
+        title: intl.get('通知级别'),
+        placeholder: intl.get('默认（active）'),
+        allowClear: true,
+        items: [
+          { value: 'passive' },
+          { value: 'active' },
+          { value: 'time-sensitive' },
+        ],
+        tip: intl.get('可选，清空后使用默认级别。'),
+      },
+      {
+        label: 'meowpushUrl',
+        title: intl.get('跳转 URL'),
+        placeholder: 'https://panel.example.com/',
+        tip: intl.get(
+          '可选，点击通知时打开。支持自定义协议，最多 2048 个字符。',
+        ),
+        rules: [
+          {
+            validator: async (_: unknown, value?: string) => {
+              const url = value?.trim();
+              if (!url) return;
+              try {
+                if (Array.from(url).length <= 2048 && !/\s/u.test(url)) {
+                  new URL(url);
+                  return;
+                }
+              } catch {
+                // Surface the localized message below, without echoing a private link.
+              }
+              throw new Error(intl.get('请输入不超过 2048 个字符的完整链接'));
+            },
+          },
+        ],
       },
     ],
     opush: [

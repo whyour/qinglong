@@ -173,6 +173,10 @@ const push_config = {
   OPUSH_GROUP: '', // 推送消息的分组，可选
   OPUSH_LEVEL: '', // 推送消息的级别：active、timeSensitive、passive、critical
   OPUSH_URL: '', // 点击通知跳转的 URL，可选
+  MEOWPUSH_KEY: '', // 喵Push 应用推送密钥：https://docs.meowpush.com/zh/developer/connect/
+  MEOWPUSH_GROUP: '', // 可选，通知分组，最多 64 个字符
+  MEOWPUSH_LEVEL: '', // 可选，passive、active（默认）或 time-sensitive
+  MEOWPUSH_URL: '', // 可选，点击通知打开的完整链接，支持自定义协议
 };
 
 for (const key in push_config) {
@@ -1702,6 +1706,60 @@ function wpushNotify(text, desp) {
   });
 }
 
+async function meowpushNotify(text, desp) {
+  const key = push_config.MEOWPUSH_KEY?.trim();
+  if (!key) return;
+  const group = push_config.MEOWPUSH_GROUP.trim();
+  const level = push_config.MEOWPUSH_LEVEL.trim();
+  const url = push_config.MEOWPUSH_URL.trim();
+  if (Array.from(group).length > 64) {
+    console.log('喵Push 通知分组不得超过 64 个字符');
+    return false;
+  }
+  if (level && !['passive', 'active', 'time-sensitive'].includes(level)) {
+    console.log('喵Push 通知级别无效');
+    return false;
+  }
+  if (url && (Array.from(url).length > 2048 || /\s/u.test(url))) return false;
+  const body = desp?.trim() || text?.trim();
+  if (!/^mpap[0-9a-hjkmnp-tv-z]{26}$/.test(key) || !body) {
+    console.log('喵Push 应用推送密钥无效或正文为空');
+    return false;
+  }
+  try {
+    if (url) new URL(url);
+    const response = await httpClient.post('https://send.meowpush.com/', {
+      signal: AbortSignal.timeout(timeout),
+      json: {
+        key,
+        title:
+          Array.from(text || '')
+            .slice(0, 256)
+            .join('') || undefined,
+        body: Array.from(body).slice(0, 4000).join(''),
+        ...(group ? { group } : {}),
+        ...(level ? { level } : {}),
+        ...(url ? { url } : {}),
+      },
+    });
+    const result = await response.body.json();
+    if (
+      response.statusCode >= 200 &&
+      response.statusCode < 300 &&
+      Number.isInteger(result?.accepted) &&
+      result.accepted > 0 &&
+      result.failed === 0
+    ) {
+      console.log('喵Push 通知已受理');
+      return true;
+    }
+  } catch {
+    // Do not print credentials or retry an ambiguous send.
+  }
+  console.log('喵Push 通知未能全部受理');
+  return false;
+}
+
 function opushNotify(text, desp) {
   let auditSucceeded = false;
   let auditFailed = false;
@@ -1988,6 +2046,7 @@ async function sendNotify(text, desp, params = {}) {
     ), // OpeniLink
     auditNotification('wpush', text, desp, () => wpushNotify(text, desp)), // WPUSH
     auditNotification('opush', text, desp, () => opushNotify(text, desp)), // Opush
+    auditNotification('meowpush', text, desp, () => meowpushNotify(text, desp)),
   ]);
 }
 

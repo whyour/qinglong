@@ -298,3 +298,14 @@ export OPUSH_LEVEL=""
 ## 点击通知跳转的 URL，可选
 export OPUSH_URL=""
 
+## 25. 喵Push / MeowPush
+## 填写单个应用推送密钥（mpap 开头）。可在青龙的通知设置中连接喵Push，或按指南申请应用授权。
+## https://docs.meowpush.com/zh/developer/connect/#local-or-server-authorization
+export MEOWPUSH_KEY=""
+## 可选的通知分组，如 Qinglong QA。去除首尾空白后最多 64 个字符，留空不发送分组。
+export MEOWPUSH_GROUP=""
+## 可选，通知级别为 passive、active 或 time-sensitive，留空使用默认级别 active。
+export MEOWPUSH_LEVEL=""
+## 可选，点击通知打开的完整链接，最多 2048 个字符，支持自定义协议，如 myapp://tasks。
+export MEOWPUSH_URL=""
+
