@@ -1,6 +1,7 @@
 import express, { Request, Response, NextFunction, Application } from 'express';
 import bodyParser from 'body-parser';
 import cors from 'cors';
+import { rateLimit } from 'express-rate-limit';
 import routes from '../api';
 import config from '../config';
 import { UnauthorizedError, expressjwt } from 'express-jwt';
@@ -200,7 +201,21 @@ export default ({ app }: { app: Application }) => {
   });
 
   if (rustSocket) {
-    app.use(rustPanelReads(rustSocket, nodeAuth, config.apiWhiteList));
+    // Limit repeated authentication failures only on the optional bridge.
+    // Successful polling and static assets must not consume the failure budget.
+    app.use(
+      rateLimit({
+        windowMs: 60_000,
+        limit: 600,
+        legacyHeaders: false,
+        skip: (req) => !/^\/(api|open)\//.test(req.path),
+        skipSuccessfulRequests: true,
+        requestWasSuccessful: (_req, res) =>
+          res.statusCode !== 401 && res.statusCode !== 403,
+        message: { code: 429, message: 'Too many requests' },
+      }),
+      rustPanelReads(rustSocket, nodeAuth, config.apiWhiteList),
+    );
   }
 
   app.use(async (req, res, next) => {

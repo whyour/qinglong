@@ -164,7 +164,8 @@ for label in ("prior", "current"):
     routes[url.path] = file
     indexes[label] = index
 assert indexes["prior"]["sourceCommit"] != indexes["current"]["sourceCommit"]
-tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+tls.minimum_version = ssl.TLSVersion.TLSv1_2
 tls.load_cert_chain(root / "cert.pem", root / "key.pem")
 server = ThreadingHTTPServer(("127.0.0.1", 443), Mirror)
 server.socket = tls.wrap_socket(server.socket, server_side=True)

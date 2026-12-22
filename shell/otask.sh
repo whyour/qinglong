@@ -211,7 +211,9 @@ run_concurrent() {
       export "${env_param}=${array[$i - 1]}"
       clear_non_sh_env
     fi
-    envParam="${env_param}" numParam="${i}" run_task_command ${which_program:+"$which_program"} "$file_param" "${script_params[@]}" &>"$single_log_path" &
+    # Without an explicit redirect Bash gives background jobs /dev/null.
+    # Share the caller's input stream just like the CLI runner.
+    envParam="${env_param}" numParam="${i}" run_task_command ${which_program:+"$which_program"} "$file_param" "${script_params[@]}" <&0 &>"$single_log_path" &
   done
 
   wait
