@@ -10,7 +10,7 @@ use std::{
     process::Command,
 };
 
-const SHELL_DIGEST: &str = "d4049de2305b66ec028ffccd015de979d076409d499fa81f227e3ce1d5202123";
+const SHELL_DIGEST: &str = "17d7ef50d2e62af18678fd1a47a3cb31fccee3e926ec10231c975ffbc3792215";
 const SHELL: &[&str] = &[
     "/ql/shell/task.sh",
     "/ql/shell/share.sh",
