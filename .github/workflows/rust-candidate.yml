@@ -145,6 +145,11 @@ jobs:
             python3 runtime-shadow/acceptance/verify-crond.py rollback
             # Verify recovery from a missing exit receipt on the exact image we export.
             python3 runtime-shadow/acceptance/verify-interrupted.py "$(jq -er .image candidate/image.json)"
+            # Keep the first permit pending over the next minute. Both ticks
+            # must reach the wrapper, but only the admitted body may execute.
+            docker run --rm -i --network=none --pull=never --cpus=1 --memory=1g --memory-swap=1g \
+              --entrypoint /bin/bash -e QL_ACCEPTANCE=ql-small-busybox \
+              "$(jq -er .image rollback/image.json)" -s < runtime-shadow/acceptance/verify-busybox.sh
           fi
           (cd rollback && sha256sum image.tar.gz *.json > SHA256SUMS)
           gzip -1 <candidate.tar > candidate/image.tar.gz
