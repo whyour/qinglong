@@ -28,8 +28,14 @@ function MeowPushKeyField({
 
 function deploymentWebsiteUrl() {
   try {
-    const { protocol, origin } = new URL(window.location.origin);
-    if (protocol === 'https:' || protocol === 'http:') return origin;
+    const { protocol, hostname, origin } = new URL(window.location.origin);
+    if (
+      (protocol === 'https:' || protocol === 'http:') &&
+      hostname !== '127.0.0.1' &&
+      hostname !== 'localhost'
+    ) {
+      return origin;
+    }
   } catch {
     // An opaque origin cannot identify the panel's website.
   }
