@@ -53,6 +53,16 @@ def offline(body):
                              "-I", "-", body=inspect_db + body))
 
 
+def retire(cid):
+    # Wait for Docker to detach this panel before checking for other volume users.
+    exit_code = int(docker("wait", cid))
+    state = inspect(cid)
+    assert state["Status"] == "exited" and not state["Running"] and not state["OOMKilled"], state
+    assert state["ExitCode"] == exit_code
+    docker("rm", cid)
+    ids.remove(cid)
+
+
 def resolve(*options, reject=False, offline=True):
     cmd = ["docker", "run", "--rm", *args, "--entrypoint", "/ql/bin/qinglong-runtime-shadow"]
     if offline:
@@ -135,6 +145,7 @@ try:
         docker("kill", cid)
     finally:
         proc.wait(timeout=45)
+    retire(cid)
     evidence = offline(remove)
     print(json.dumps({"captured":evidence}), flush=True)
     cid = start()
@@ -150,6 +161,7 @@ try:
     first = decisions[0]
     print(resolve(*first, reject=True), flush=True)
     docker("stop","-t","14",cid)
+    retire(cid)
     print(resolve(*first, reject=True, offline=False))
     for index, value in [(2,first[2]+10),(3,first[3]+1),(5,first[3]-1)]:
         wrong = first.copy()
@@ -170,6 +182,7 @@ try:
                           totals=[3,2,1],audit=[["fixture-lost",17],["fixture-success",0]])
     cid = start()
     docker("stop","-t","14",cid)
+    retire(cid)
     assert offline(read) == result
     print("restart stable")
 finally:
