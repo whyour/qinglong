@@ -181,7 +181,7 @@ jobs:
 
   verify-release:
     needs: images
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v6
         with:
@@ -197,7 +197,7 @@ jobs:
       - name: Verify both Python image matrices and native upgrade checksums
         run: |
           bash docker/check-release.sh artifacts
-          bash docker/release-images.sh check artifacts develop
+          bash docker/release-images.sh load artifacts develop
           bash docker/release-images.sh check artifacts master
       - uses: actions/upload-artifact@v6
         with:

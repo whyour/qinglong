@@ -91,3 +91,18 @@ test('only a successful official channel push can promote tested artifacts', () 
       jobs.transition.needs.includes('channels'),
   );
 });
+
+test('rehearse loading verified archives on the promotion runner without pushing', () => {
+  const jobs = yaml.load(
+    fs.readFileSync('.github/workflows/rust-candidate.yml', 'utf8'),
+  ).jobs;
+  const rehearsal = jobs['verify-release'];
+  assert.equal(
+    rehearsal['runs-on'],
+    workflow.jobs['promote-images']['runs-on'],
+  );
+  assert.equal(rehearsal['runs-on'], 'ubuntu-22.04');
+  const steps = JSON.stringify(rehearsal.steps);
+  assert.match(steps, /release-images\.sh load artifacts develop/);
+  assert.doesNotMatch(steps, /login-action|release-images\.sh publish/);
+});

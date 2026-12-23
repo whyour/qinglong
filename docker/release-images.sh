@@ -2,10 +2,10 @@
 # Promote only the exact Docker archives that passed CI. The check path has no
 # registry or Docker access, and resolves both release tag sets during CI.
 set -euo pipefail
-mode=${1:?check or publish}
+mode=${1:?check, load or publish}
 root=${2:?verified artifact directory}
 branch=${3:?develop or master}
-[[ $mode == check || $mode == publish ]]
+[[ $mode == check || $mode == load || $mode == publish ]]
 [[ $branch == develop || $branch == master ]]
 [[ $GITHUB_SHA =~ ^[a-f0-9]{40}$ ]]
 version=$(jq -er '.version' package.json)
@@ -47,7 +47,7 @@ for role in rust python311; do
   done
 done
 [[ $(cat "$work"/*.plan | wc -l) -eq 22 ]]
-[[ $mode == publish ]] || exit 0
+[[ $mode != check ]] || exit 0
 
 # Stage by revision in both registries before moving any rolling tag.
 repos=(docker.io/whyour/qinglong ghcr.io/whyour/qinglong)
@@ -55,11 +55,21 @@ for plan in "$work"/*.plan; do
   group=$(basename "$plan" .plan)
   while read -r target platform image ref archive; do
     docker image load --input "$archive"
-    [[ $(docker image inspect --format '{{.Id}}' "$ref") == "$image" ]]
+    actual=$(docker image inspect "$ref" | jq -er '.[0].Id')
+    if [[ "$actual" != "$image" ]]; then
+      echo "::error::Image ID mismatch for $ref: expected $image, loaded $actual" >&2
+      exit 1
+    fi
+    if [[ $mode == load ]]; then
+      docker image rm --no-prune "$ref"
+      continue
+    fi
     for repo in "${repos[@]}"; do
       stage="$repo:build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$group-$target"
       docker tag "$ref" "$stage"
-      docker push --platform "$platform" "$stage" | tee "$work/push"
+      # Each archive contains one platform. The remote config digest must
+      # still match the tested image before any rolling tag is updated.
+      docker push "$stage" | tee "$work/push"
       digest=$(awk '/digest: sha256:/ {for(i=1;i<=NF;i++) if ($i=="digest:") print $(i+1)}' "$work/push")
       [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
       docker buildx imagetools inspect --raw "$repo@$digest" >"$work/manifest"
@@ -74,6 +84,7 @@ for plan in "$work"/*.plan; do
     docker image rm --no-prune "$ref" "${repos[0]}:${stage##*:}" "${repos[1]}:${stage##*:}"
   done <"$plan"
 done
+[[ $mode == publish ]] || exit 0
 for plan in "$work"/*.plan; do
   group=$(basename "$plan" .plan)
   for repo in "${repos[@]}"; do
