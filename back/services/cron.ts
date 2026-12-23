@@ -50,7 +50,7 @@ import pickBy from 'lodash/pickBy';
 import { writeFileWithLock } from '../shared/utils';
 import { t } from '../shared/i18n';
 import { asError } from '../shared/childProcess';
-import { isEmpty } from 'lodash';
+import { flattenDeep, isEmpty } from 'lodash';
 import {
   CronLogReader,
   CronLogOptions,
@@ -82,6 +82,19 @@ function statusFilter(
   return disabled
     ? { [Op.or]: [matches, { isDisabled: 1 }] }
     : { [Op.and]: [matches, { isDisabled: 0 }] };
+}
+
+// Labels are stored as a JSON array. Looking for the quoted label matches it as a
+// whole. Older views can hold a nested value such as [["label"]].
+function labelFilter(value: unknown, exclude: boolean) {
+  const found = flattenDeep([value]).map((label) =>
+    where(
+      fn('instr', fn('coalesce', colFn('labels'), ''), JSON.stringify(label)),
+      exclude ? { [Op.eq]: 0 } : { [Op.gt]: 0 },
+    ),
+  );
+  if (exclude) return { [Op.and]: found };
+  return found.length ? { [Op.or]: found } : literal('1 = 0');
 }
 
 @Service()
@@ -483,6 +496,13 @@ export default class CronService {
               forDisplay,
             ),
           );
+          continue;
+        }
+        if (
+          property === 'labels' &&
+          (operation === 'In' || operation === 'Nin')
+        ) {
+          query[primaryOperate].push(labelFilter(value, operation === 'Nin'));
           continue;
         }
         switch (operation) {
