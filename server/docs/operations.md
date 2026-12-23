@@ -6,6 +6,14 @@
 cargo build --release --locked --manifest-path server/Cargo.toml
 ```
 
+## 构建、升级与迁移
+
+- 默认 Alpine 开发镜像为 `whyour/qinglong:develop`，Debian 为 `debian-dev`。正式通道使用 `latest` 和 `debian`，并保留版本号标签。两种系统默认带 Python 3.12，对应标签加 `-311` 使用 Python 3.11，例如 `develop-311`、`debian-dev-311`。发布目标为 Docker Hub 和 GHCR。这是发布配置，首次上线前请以实际仓库摘要为准。
+- 应用升级不切换 Python。保留原 3.11 依赖时选用兼容镜像。3.12 使用 `dep_cache/python3.12`，3.11 使用 `dep_cache/python3`。跨小版本需按清单重新安装依赖，尤其是二进制扩展。Node.js 和 pnpm 继续用于用户脚本。
+- 旧版 Node 安装迁移到 Rust 需要更换镜像并核对数据卷。Rust 的 GitHub 升级指针为 `upgrade-rust-develop/latest.json` 和 `upgrade-rust-master/latest.json`，正式版本包在 `upgrade-rust-v<版本>`。单独的静态快照分支为 `rust-develop` 和 `rust-master`。保留原 Node 索引、静态分支、仓库安装入口及已发布的 npm 包，不向旧客户端投递原生包。远程 CLI 独立打包。
+- PR 与候选分支只读验证。官方仓库的 develop 和 master 分支 push 在全部测试成功后，复核来源提交与 22 张镜像的清单，按摘要组装各平台镜像，再发布静态快照和 11 个原生包。只有上传校验通过且分支头仍相同才能推进相应索引。手动工作流支持只验证或单独同步已有静态分支，不会推进镜像标签。
+- 跨版本验证优先选同一分支成功的 push，其次检查 develop 和 master。生产分支不自动选取任意实验分支。首轮允许固定的已验收运行 51280562593。仅接受本仓库其他提交且 11 个目标完整的基线，短期镜像过期后优先使用最长保留 90 天的精简基线。若全部过期，维护者可以通过仓库变量 `QL_BASELINE_RUN` 指定已独立验收、有完整工件的成功构建号。基线缺失时中止发布，不得用当前提交与自身对照。
+
 ## 独立容器入口
 
 本分支镜像由 Rust 直接启动。没有混合运行或切回 Node 的环境开关。仓库中的旧脚本和旧实验记录仅供历史对照。

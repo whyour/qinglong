@@ -10,10 +10,14 @@ test('the new panel cannot overwrite legacy Node static snapshots', () => {
   const workflow = require('js-yaml').load(
     fs.readFileSync('.github/workflows/build-docker-image.yml', 'utf8'),
   );
-  assert.doesNotMatch(
-    JSON.stringify(workflow),
-    /publish-static|publish-upgrade-info/,
-  );
+  const writers = Object.values(workflow.jobs)
+    .flatMap((job) => job.steps || [])
+    .filter((step) => step.run?.includes('publish-static.sh'));
+  assert.equal(writers.length, 1);
+  assert.match(writers[0].run, /node docker\/verify-ui\.cjs/);
+  assert.ok(writers[0].run.trim().endsWith('"rust-$GITHUB_REF_NAME" branch'));
+  assert.equal(workflow.jobs['rust-static'].needs, 'promote-images');
+  assert.doesNotMatch(JSON.stringify(workflow), /publish-upgrade-info/);
 });
 
 test('static mirror receives complete orphan snapshots of each requested branch and reports rejection', (t) => {

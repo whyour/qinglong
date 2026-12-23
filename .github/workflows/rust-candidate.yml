@@ -3,18 +3,18 @@ name: Rust candidate images
 on:
   workflow_call:
   push:
-    branches: [codex/rust-panel-http]
+    branches: ['codex/rust-*']
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: rust-candidate-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref == 'refs/heads/codex/rust-panel-http' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   regression:
-    if: github.ref == 'refs/heads/codex/rust-panel-http'
     uses: ./.github/workflows/validate.yml
 
   rust:
@@ -166,6 +166,19 @@ jobs:
           if-no-files-found: error
           retention-days: 2
 
+      - name: Retain only the upgrade archive and its verification records for future transitions
+        run: |
+          mkdir baseline
+          cp -r candidate/{upgrade,image.json,build.json} baseline/
+          (cd baseline && sha256sum image.json build.json upgrade/* > SHA256SUMS)
+      - uses: actions/upload-artifact@v6
+        with:
+          name: baseline-${{ matrix.name }}-${{ github.sha }}
+          path: baseline/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 90
+
   verify-release:
     needs: images
     runs-on: ubuntu-latest
@@ -175,10 +188,17 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v7
         with:
-          pattern: '*-*-${{ github.sha }}'
+          pattern: rust-*-${{ github.sha }}
+          path: artifacts
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: python311-*-${{ github.sha }}
           path: artifacts
       - name: Verify both Python image matrices and native upgrade checksums
-        run: bash docker/check-release.sh artifacts
+        run: |
+          bash docker/check-release.sh artifacts
+          bash docker/release-images.sh check artifacts develop
+          bash docker/release-images.sh check artifacts master
       - uses: actions/upload-artifact@v6
         with:
           name: release-inventory-${{ github.sha }}
@@ -186,7 +206,6 @@ jobs:
           if-no-files-found: error
 
   baseline:
-    if: github.ref == 'refs/heads/codex/rust-panel-http'
     needs: static
     runs-on: ubuntu-latest
     permissions:
@@ -196,43 +215,18 @@ jobs:
       run: ${{ steps.baseline.outputs.run }}
       sha: ${{ steps.baseline.outputs.sha }}
       build: ${{ steps.baseline.outputs.build }}
+      prefix: ${{ steps.baseline.outputs.prefix }}
     steps:
-      - name: Pin the previous verified image build on this branch
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Select an earlier verified release or complete candidate
         id: baseline
         env:
           GH_TOKEN: ${{ github.token }}
           TARGETS: ${{ needs.static.outputs.matrix }}
-        run: |
-          set -euo pipefail
-          gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/rust-candidate.yml/runs" \
-            -f branch="$GITHUB_REF_NAME" -f event=push -f status=completed -F per_page=30 > runs.json
-          read -r run sha attempt < <(jq -r --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" --argjson id "$GITHUB_RUN_ID" '
-            [.workflow_runs[] | select(.head_sha != $sha and .id < $id and .head_repository.full_name == $repo and (.conclusion == "success" or .conclusion == "failure"))]
-              | first | [.id,.head_sha,.run_attempt] | @tsv' runs.json)
-          [[ "$run" =~ ^[0-9]+$ && "$sha" =~ ^[0-9a-f]{40}$ && "$attempt" =~ ^[0-9]+$ ]]
-          # After artifact expiry the first run produces a new baseline but cannot prove
-          # a transition. Only accept such a run if baseline was the sole failure.
-          if [[ $(jq -r --argjson id "$run" '.workflow_runs[] | select(.id == $id) | .conclusion' runs.json) != success ]]; then
-            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" > jobs.json
-            jq -e '[.jobs[] | select(.conclusion == "failure") | .name] == ["baseline"]' jobs.json || {
-              read -r run sha attempt < <(jq -r --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" --argjson id "$GITHUB_RUN_ID" '
-                [.workflow_runs[] | select(.conclusion == "success" and .head_sha != $sha and .id < $id and .head_repository.full_name == $repo)]
-                  | first | [.id,.head_sha,.run_attempt] | @tsv' runs.json)
-              [[ "$run" =~ ^[0-9]+$ && "$sha" =~ ^[0-9a-f]{40}$ && "$attempt" =~ ^[0-9]+$ ]]
-            }
-          fi
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts?per_page=100" > assets.json
-          # Transition reports and indexes outlive the image archives.
-          # A partial set cannot serve as the prior side of the full matrix.
-          jq -e --arg sha "$sha" --argjson targets "$TARGETS" '
-            [$targets.include[] | "rust-" + .name + "-" + $sha] as $required |
-            [.artifacts[] | select(.expired == false and .size_in_bytes > 0) | .name] as $live |
-            ($required | length) > 0 and ($required - $live | length) == 0
-          ' assets.json || {
-            echo "::error::Previous candidate images incomplete or expired. Build a fresh baseline before verifying rollback."
-            exit 1
-          }
-          printf 'run=%s\nsha=%s\nbuild=%s-%s\n' "$run" "$sha" "$run" "$attempt" >> "$GITHUB_OUTPUT"
+          QL_BASELINE_RUN: ${{ vars.QL_BASELINE_RUN }}
+        run: bash docker/select-baseline.sh
 
   channels:
     needs: [baseline, images]
@@ -256,7 +250,7 @@ jobs:
       - run: node scripts/build-bundle-installer.cjs installer.cjs
       - uses: actions/download-artifact@v7
         with:
-          pattern: rust-*-${{ needs.baseline.outputs.sha }}
+          pattern: ${{ needs.baseline.outputs.prefix }}-*-${{ needs.baseline.outputs.sha }}
           path: prior
           run-id: ${{ needs.baseline.outputs.run }}
           github-token: ${{ github.token }}
@@ -269,8 +263,24 @@ jobs:
           OLD_SHA: ${{ needs.baseline.outputs.sha }}
           OLD_BUILD: ${{ needs.baseline.outputs.build }}
         run: |
+          for item in prior/*; do
+            if [[ $item == prior/rust-static-* ]]; then continue; fi
+            (cd "$item" && sha256sum -c SHA256SUMS)
+            name=$(basename "$item")
+            if [[ $name == baseline-* ]]; then mv "$item" "prior/rust-${name#baseline-}"; fi
+          done
           node server/acceptance/channel-index.cjs prior indexes/prior "$OLD_SHA" "$OLD_BUILD" installer.cjs
           node server/acceptance/channel-index.cjs current indexes/current "$GITHUB_SHA" "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" installer.cjs
+          for branch in develop master; do
+            node docker/verify-release-index.cjs current/verified indexes/current "$branch"
+          done
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-upgrades-${{ github.sha }}
+          path: current/verified/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 2
       - uses: actions/upload-artifact@v6
         with:
           name: indexes-${{ github.sha }}
@@ -296,7 +306,7 @@ jobs:
         if: matrix.platform != 'linux/amd64' && matrix.platform != 'linux/arm64'
       - uses: actions/download-artifact@v7
         with:
-          name: rust-${{ matrix.name }}-${{ needs.baseline.outputs.sha }}
+          name: ${{ needs.baseline.outputs.prefix }}-${{ matrix.name }}-${{ needs.baseline.outputs.sha }}
           path: prior
           run-id: ${{ needs.baseline.outputs.run }}
           github-token: ${{ github.token }}

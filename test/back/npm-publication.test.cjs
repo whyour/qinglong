@@ -8,7 +8,7 @@ const yaml = require('js-yaml');
 const workflow = yaml.load(
   fs.readFileSync('.github/workflows/build-docker-image.yml', 'utf8'),
 );
-test('the image release workflow has no registry, npm or tag writer', () => {
+test('the candidate and reusable build have no registry, npm or tag writer', () => {
   assert.equal(
     workflow.jobs.build.uses,
     './.github/workflows/rust-candidate.yml',
@@ -41,4 +41,53 @@ test('a legacy installation does not get packed into the standalone image', () =
   ])
     assert.ok(ignore.includes(name));
   assert.match(docker, /COPY docker\/runtime\/ shell\//);
+});
+
+test('only a successful official channel push can promote tested artifacts', () => {
+  const promote = workflow.jobs['promote-images'];
+  assert.equal(promote.needs, 'build');
+  assert.equal(promote.permissions.packages, 'write');
+  assert.deepEqual(workflow.permissions, { contents: 'read', actions: 'read' });
+  const vm = require('node:vm');
+  for (const ref of [
+    'refs/heads/develop',
+    'refs/heads/master',
+    'refs/heads/experiment',
+    'refs/tags/v2.25.0',
+  ]) {
+    for (const event_name of ['push', 'pull_request', 'workflow_dispatch']) {
+      for (const repository of ['whyour/qinglong', 'fork/qinglong']) {
+        for (const deleted of [false, true]) {
+          const github = { event_name, repository, ref, event: { deleted } };
+          const allowed =
+            !deleted &&
+            repository === 'whyour/qinglong' &&
+            event_name === 'push' &&
+            ['refs/heads/develop', 'refs/heads/master'].includes(ref);
+          assert.equal(
+            vm.runInNewContext(promote.if, { github }),
+            allowed,
+            JSON.stringify(github),
+          );
+        }
+      }
+    }
+  }
+  const release = workflow.jobs['publish-upgrade-bundles'];
+  assert.deepEqual(release.needs, ['promote-images', 'rust-static']);
+  assert.match(release.steps.at(-2).run, /verify-release-index/);
+  assert.match(release.steps.at(-1).run, /publish-upgrade-bundles/);
+  assert.doesNotMatch(
+    JSON.stringify(workflow),
+    /npm publish|docker\/build-push-action/,
+  );
+  const { jobs } = yaml.load(
+    fs.readFileSync('.github/workflows/rust-candidate.yml', 'utf8'),
+  );
+  for (const name of ['regression', 'baseline', 'channels', 'transition'])
+    assert.equal(jobs[name].if, undefined);
+  assert.ok(
+    jobs.transition.needs.includes('baseline') &&
+      jobs.transition.needs.includes('channels'),
+  );
 });

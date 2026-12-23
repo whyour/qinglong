@@ -149,7 +149,8 @@ def check_runtime(index, count):
     return build
 
 
-index_path = "/whyour/qinglong/releases/download/upgrade-" + branch + "/latest.json"
+index_path = "/whyour/qinglong/releases/download/upgrade-rust-" + branch + "/latest.json"
+legacy_path = "/whyour/qinglong/releases/download/upgrade-" + branch + "/latest.json"
 routes = {}
 indexes = {}
 for label in ("prior", "current"):
@@ -158,6 +159,7 @@ for label in ("prior", "current"):
     entry = index["packages"][target]
     url = urlsplit(entry["url"])
     assert url.scheme == "https" and url.netloc == "github.com" and not url.query
+    assert url.path.startswith("/whyour/qinglong/releases/download/upgrade-rust-")
     file = root / (label + ".tar.gz")
     assert entry["size"] == file.stat().st_size and entry["sha256"] == digest(file)
     assert url.path not in routes
@@ -187,9 +189,15 @@ for count, label in enumerate(("prior", "current", "prior"), start=2):
     index = indexes[label]
     entry = index["packages"][target]
     routes[index_path] = root / (label + ".json")
+    # Only an earlier experimental binary can request the pre-split URL.
+    # The mirror is local to the disconnected test container.
+    routes.pop(legacy_path, None)
+    if label == "current":
+        routes[legacy_path] = routes[index_path]
     start = len(requests)
     ready = wait_job(api("system/update", "PUT", {}), "ready")
-    assert requests[start:] == [index_path, urlsplit(entry["url"]).path]
+    allowed = (index_path, legacy_path) if label == "current" else (index_path,)
+    assert requests[start] in allowed and requests[start+1:] == [urlsplit(entry["url"]).path]
     assert ready["nativeSha256"] == entry["rustUpgrade"]["backendSha256"]
     assert ready["downloadedBytes"] == entry["size"]
     if label == "current":

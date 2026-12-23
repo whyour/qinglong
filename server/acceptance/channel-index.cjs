@@ -31,6 +31,7 @@ for (const target of platforms) {
 }
 for (const branch of ['develop', 'master']) {
   const { index } = buildChannelIndex({
+    rustChannel: true,
     directory,
     commit,
     repository: 'whyour/qinglong',

@@ -1,4 +1,4 @@
-name: Verify release images and native upgrades
+name: Verify and publish Rust images and native upgrades
 
 on:
   push:
@@ -92,3 +92,146 @@ jobs:
           QL_MIRROR_INCLUDE_VERSION_BRANCH: 'true'
         run: |
           bash scripts/wait-for-mirror.sh https://github.com/whyour/qinglong-static.git https://gitee.com/whyour/qinglong-static.git "$MIRROR_REF" "$MIRROR_REF_TYPE"
+
+  # Candidate jobs never see publication credentials. Only this caller can
+  # promote a fully verified run from the current head of an official branch.
+  promote-images:
+    needs: build
+    if: github.repository == 'whyour/qinglong' && github.event_name == 'push' && !github.event.deleted && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master')
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: rust-*-${{ github.sha }}
+          path: artifacts
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: python311-*-${{ github.sha }}
+          path: artifacts
+      - uses: actions/download-artifact@v7
+        with:
+          name: release-inventory-${{ github.sha }}
+          path: verified
+      - name: Check the same-run inventory before logging in
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$GITHUB_REF_NAME" --jq .object.sha)" = "$GITHUB_SHA"
+          bash docker/check-release.sh artifacts
+          cmp release-inventory.json verified/release-inventory.json
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Promote the verified Alpine and Debian archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash docker/release-images.sh publish artifacts "$GITHUB_REF_NAME"
+
+  rust-static:
+    needs: promote-images
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: rust-static-${{ github.sha }}
+          path: static/
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: '.nvmrc'
+      - name: Verify UI and update the dedicated Rust snapshot
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATIC_TOKEN: ${{ secrets.API_TOKEN }}
+          SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          : "${STATIC_TOKEN:?Missing static repository token}"
+          node docker/verify-ui.cjs
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$GITHUB_REF_NAME" --jq .object.sha)" = "$GITHUB_SHA"
+          bash scripts/publish-static.sh "https://x-access-token:${STATIC_TOKEN}@github.com/whyour/qinglong-static.git" "rust-$GITHUB_REF_NAME" branch
+
+  rust-static-gitlab:
+    needs: rust-static
+    runs-on: ubuntu-latest
+    concurrency:
+      group: static-gitlab-rust-${{ github.ref_name }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Mirror the Rust snapshot
+        env:
+          MIRROR_SSH_KEY: ${{ secrets.GITLAB_SSH_PK }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          printf '%s\n' "$MIRROR_SSH_KEY" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          ssh-keyscan -T 10 gitlab.com >> ~/.ssh/known_hosts
+          bash scripts/sync-static.sh git@gitlab.com:whyour/qinglong-static.git "rust-$GITHUB_REF_NAME" branch
+
+  rust-static-gitee:
+    needs: rust-static
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify the Rust static mirror
+        env:
+          GH_TOKEN: ${{ secrets.API_TOKEN }}
+          QL_MIRROR_NOTIFY_REPO: whyour/qinglong-static
+        run: bash scripts/wait-for-mirror.sh https://github.com/whyour/qinglong-static.git https://gitee.com/whyour/qinglong-static.git "rust-$GITHUB_REF_NAME" branch
+
+  publish-upgrade-bundles:
+    needs: [promote-images, rust-static]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+        with:
+          version: '8.3.1'
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: '.nvmrc'
+      - run: pnpm install --prod --frozen-lockfile --ignore-scripts
+      - uses: actions/download-artifact@v7
+        with:
+          name: release-upgrades-${{ github.sha }}
+          path: upgrades
+      - uses: actions/download-artifact@v7
+        with:
+          name: indexes-${{ github.sha }}
+          path: indexes
+      - name: Require the exact installer and 11 packages from the transition tests
+        run: node docker/verify-release-index.cjs upgrades indexes/current "$GITHUB_REF_NAME"
+      - name: Update the Rust channel after verified uploads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/publish-upgrade-bundles.cjs upgrades "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME"

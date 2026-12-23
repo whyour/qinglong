@@ -176,7 +176,7 @@ fn expected(index: &Value, target: &str) -> Result<Expected> {
 }
 
 fn channel(branch: &str) -> String {
-    format!("https://github.com/whyour/qinglong/releases/download/upgrade-{branch}/latest.json")
+    format!("https://github.com/whyour/qinglong/releases/download/upgrade-rust-{branch}/latest.json")
 }
 
 fn candidate(index: &Value, target: &str, official: bool) -> Result<Expected> {

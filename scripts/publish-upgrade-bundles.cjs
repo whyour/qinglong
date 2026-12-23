@@ -115,6 +115,7 @@ function buildChannelIndex({
   branch,
   version,
   buildId,
+  rustChannel = false,
 }) {
   if (!['master', 'develop'].includes(branch))
     throw new Error('Only master or develop images publish bundles');
@@ -126,7 +127,8 @@ function buildChannelIndex({
   // unchanged. Only the version/channel pointer is overwritten, never bytes
   // that an in-flight download has already selected by hash.
   const development = branch === 'develop';
-  const tag = development ? 'upgrade-develop' : `upgrade-v${version}`;
+  const prefix = rustChannel ? 'upgrade-rust' : 'upgrade';
+  const tag = development ? `${prefix}-develop` : `${prefix}-v${version}`;
   const index = {
     ...releaseIndex(directory, commit, repository, {
       version,
@@ -155,6 +157,7 @@ function publishBundles({
   branch,
   version,
   buildId,
+  rustChannel = false,
   gh = (...args) =>
     execFileSync('gh', args, {
       encoding: 'utf8',
@@ -168,6 +171,7 @@ function publishBundles({
     branch,
     version,
     buildId,
+    rustChannel,
   });
   fs.writeFileSync(
     path.join(directory, 'latest.json'),
@@ -267,7 +271,10 @@ function publishBundles({
     // Each channel serializes its image builds and pointer writes as one release.
     // A rerun of an earlier workflow is allowed to replace the same
     // version/commit; an obsolete source commit must never advance either alias.
-    const aliases = development ? ['upgrade-develop'] : [tag, 'upgrade-master'];
+    const rolling = rustChannel
+      ? `upgrade-rust-${branch}`
+      : `upgrade-${branch}`;
+    const aliases = development ? [tag] : [tag, rolling];
     for (const ref of aliases) {
       if (!currentSource()) {
         console.log(
@@ -277,7 +284,7 @@ function publishBundles({
       }
       ensureRelease(
         ref,
-        ref === `upgrade-${branch}`
+        ref === rolling
           ? `Upgrade channel ${branch}`
           : `Platform upgrade v${version}`,
       );
@@ -320,6 +327,8 @@ function publishBundles({
           );
         }
       }
+      // Historical Node releases and their live download pointers are separate.
+      if (rustChannel) return true;
       const pages = JSON.parse(
         gh(
           'api',
@@ -365,6 +374,7 @@ if (require.main === module) {
   )
     throw new Error('Package and image release versions differ');
   publishBundles({
+    rustChannel: true,
     directory,
     commit,
     repository,

@@ -634,3 +634,34 @@ test('only verified native bundles can advance an official channel', (t) => {
     original.rustUpgrade,
   );
 });
+
+test('Rust publication keeps legacy Node indexes and assets untouched', (t) => {
+  const f = fixture(t);
+  for (const branch of ['master', 'develop']) {
+    const commit = branch === 'master' ? f.state.head : f.state.developHead;
+    f.write(commit);
+    f.publish({ branch, commit });
+  }
+  const before = JSON.stringify(
+    Array.from(f.state.releases, ([tag, assets]) => [tag, [...assets]]),
+  );
+  const existing = [...f.state.releases.keys()];
+  for (const branch of ['master', 'develop']) {
+    const commit = branch === 'master' ? f.state.head : f.state.developHead;
+    f.write(commit);
+    assert.equal(f.publish({ branch, commit, rustChannel: true }), true);
+    const index = f.index('upgrade-rust-' + branch);
+    const tag =
+      branch === 'master' ? 'upgrade-rust-v2.24.0' : 'upgrade-rust-develop';
+    assert.deepEqual(f.index(tag), index);
+    for (const asset of [...Object.values(index.packages), index.installer]) {
+      assert.ok(asset.url.includes('/releases/download/' + tag + '/'));
+    }
+  }
+  assert.equal(
+    JSON.stringify(
+      existing.map((tag) => [tag, [...f.state.releases.get(tag)]]),
+    ),
+    before,
+  );
+});
