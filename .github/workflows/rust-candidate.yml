@@ -2,8 +2,6 @@ name: Rust candidate images
 
 on:
   workflow_call:
-  push:
-    branches: ['codex/rust-*']
 
 permissions:
   contents: read
@@ -108,7 +106,14 @@ jobs:
             rustup target add "$RUST_TARGET"
           fi
           if [ "$RUST_TARGET" != x86_64-unknown-linux-gnu ]; then
-            python3 -m pip install --only-binary=:all: --no-deps --target "$RUNNER_TEMP/zig" ziglang==0.14.1
+            # Older runner pip versions cannot resume an interrupted wheel.
+            for attempt in 1 2 3; do
+              if python3 -m pip install --only-binary=:all: --no-deps --target "$RUNNER_TEMP/zig" ziglang==0.14.1; then
+                break
+              fi
+              test "$attempt" -lt 3 || exit 1
+              sleep "$((attempt * 4))"
+            done
             export PATH="$RUNNER_TEMP/zig/ziglang:$PATH"
           fi
           export CARGO_TARGET_DIR="$RUNNER_TEMP/rust-target" QL_MATRIX_WORK="$RUNNER_TEMP/matrix" QL_MATRIX_PROFILE=release
@@ -182,7 +187,22 @@ jobs:
   verify-release:
     needs: images
     runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    services:
+      registry:
+        image: registry:2.8.3
+        ports:
+          - '127.0.0.1:5000:5000'
+          - '127.0.0.1:5001:5000'
     steps:
+      - uses: docker/setup-buildx-action@v4
+        with:
+          driver-opts: network=host
+          buildkitd-config-inline: |
+            [registry."127.0.0.1:5000"]
+              http = true
+            [registry."127.0.0.1:5001"]
+              http = true
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
@@ -197,7 +217,7 @@ jobs:
       - name: Verify both Python image matrices and native upgrade checksums
         run: |
           bash docker/check-release.sh artifacts
-          bash docker/release-images.sh load artifacts develop
+          bash docker/release-images.sh rehearse artifacts develop
           bash docker/release-images.sh check artifacts master
       - uses: actions/upload-artifact@v6
         with:

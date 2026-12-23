@@ -243,7 +243,11 @@ test('manual Gitee verification remains independent of Rust builds', () => {
     'whyour/qinglong-static',
   );
   assert.equal(verifyExisting.env.QL_MIRROR_INCLUDE_VERSION_BRANCH, 'true');
-  assert.deepEqual(workflow.on.push.branches, ['master', 'develop']);
+  assert.deepEqual(workflow.on.push.branches, [
+    'master',
+    'develop',
+    'codex/rust-*',
+  ]);
   assert.doesNotMatch(
     JSON.stringify(backfill),
     /GITEE_TOKEN|git@gitee|sync-static|ssh-keyscan/,

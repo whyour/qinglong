@@ -13,11 +13,12 @@ elif [[ $GITHUB_REF_NAME == master ]]; then
   branches=(master develop)
 fi
 for branch in "${branches[@]}"; do
-  workflow=build-docker-image.yml
-  if [[ $branch != master && $branch != develop ]]; then workflow=rust-candidate.yml; fi
   gh api -X GET "$api/runs" -f branch="$branch" -f event=push -f status=success -F per_page=60 >"$scratch/list"
-  jq -r --arg path ".github/workflows/$workflow" --arg branch "$branch" '
-    .workflow_runs[] | select(.path == $path and .head_branch == $branch) | .id
+  jq -r --arg branch "$branch" '
+    .workflow_runs[] | select(.head_branch == $branch and (
+      .path == ".github/workflows/build-docker-image.yml" or
+      (($branch | startswith("codex/rust-")) and .path == ".github/workflows/rust-candidate.yml")
+    )) | .id
   ' "$scratch/list" >>"$scratch/ids"
 done
 # Initial cutover before either production branch has ever built Rust.

@@ -53,6 +53,7 @@ test('only a successful official channel push can promote tested artifacts', () 
     'refs/heads/develop',
     'refs/heads/master',
     'refs/heads/experiment',
+    'refs/heads/codex/rust-promotion',
     'refs/tags/v2.25.0',
   ]) {
     for (const event_name of ['push', 'pull_request', 'workflow_dispatch']) {
@@ -92,7 +93,7 @@ test('only a successful official channel push can promote tested artifacts', () 
   );
 });
 
-test('rehearse loading verified archives on the promotion runner without pushing', () => {
+test('rehearse both registries with verified archives and no public credentials', () => {
   const jobs = yaml.load(
     fs.readFileSync('.github/workflows/rust-candidate.yml', 'utf8'),
   ).jobs;
@@ -102,7 +103,13 @@ test('rehearse loading verified archives on the promotion runner without pushing
     workflow.jobs['promote-images']['runs-on'],
   );
   assert.equal(rehearsal['runs-on'], 'ubuntu-22.04');
+  assert.deepEqual(rehearsal.services.registry.ports, [
+    '127.0.0.1:5000:5000',
+    '127.0.0.1:5001:5000',
+  ]);
+  assert.ok(workflow.on.push.branches.includes('codex/rust-*'));
+  assert.match(workflow.jobs.build.if, /refs\/heads\/codex\/rust-/);
   const steps = JSON.stringify(rehearsal.steps);
-  assert.match(steps, /release-images\.sh load artifacts develop/);
+  assert.match(steps, /release-images\.sh rehearse artifacts develop/);
   assert.doesNotMatch(steps, /login-action|release-images\.sh publish/);
 });

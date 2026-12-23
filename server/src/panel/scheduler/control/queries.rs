@@ -179,6 +179,19 @@ impl Query {
         if !matches!(op, "In" | "Nin") {
             return None;
         }
+        if col == "labels" {
+            // A saved view may contain a scalar, an array or legacy nested arrays.
+            // Compare decoded strings exactly, even for quotes and LIKE wildcards.
+            let arg = self.bind(value.to_string());
+            let negate = if op == "Nin" { "NOT " } else { "" };
+            return Some(format!(
+                "{negate}EXISTS (SELECT 1 FROM json_each(
+                    CASE WHEN json_valid(labels) AND substr(ltrim(labels),1,1)='['
+                         THEN labels ELSE '[]' END
+                 ) AS label WHERE label.type='text' AND label.value IN
+                    (SELECT atom FROM json_tree({arg}) WHERE type='text'))"
+            ));
+        }
         let values = if value.is_array() {
             value.clone()
         } else {
@@ -723,6 +736,67 @@ mod tests {
             assert_eq!(row["extra_schedules"], expected);
             assert!(row["nextRunTime"].is_null());
         }
+    }
+
+    #[test]
+    fn saved_views_compare_whole_labels_and_include_unlabelled_tasks() -> rusqlite::Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch(include_str!("../../../db/sql/panel_schema.sql"))?;
+        for (id, labels) in [
+            (1, Some(json!(["已封号"]))),
+            (2, Some(json!(["已封号", "工具"]))),
+            (3, Some(json!(["未已封号", "VIP"]))),
+            (4, Some(json!(["a\"b", "50%", "vip"]))),
+            (5, Some(json!([]))),
+            (6, None),
+        ] {
+            db.execute(
+                "INSERT INTO Crontabs(id,name,command,labels,status,saved,isPinned,isDisabled,createdAt,updatedAt)
+                 VALUES(?1,'job'||?1,'true',?2,1,0,0,0,'2026-01-01','2026-01-01')",
+                rusqlite::params![id, labels.map(|v| v.to_string())],
+            )?;
+        }
+        let mut check = |view: Value, expected: Vec<i64>| -> rusqlite::Result<()> {
+            let args = BTreeMap::from([("queryString".into(), view.to_string())]);
+            let result = Query::build(&args).unwrap().read(&mut db, 1, 10)?;
+            let mut ids: Vec<_> = result["data"]["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["id"].as_i64().unwrap())
+                .collect();
+            ids.sort_unstable();
+            assert_eq!(ids, expected, "{view}");
+            assert_eq!(result["data"]["total"], ids.len());
+            Ok(())
+        };
+        for (value, matches) in [
+            (json!(["已封号"]), vec![1, 2]),
+            (json!("已封号"), vec![1, 2]),
+            (json!([["已封号"]]), vec![1, 2]),
+            (json!(["工具", "VIP"]), vec![2, 3]),
+            (json!(["a\"b"]), vec![4]),
+            (json!(["50%"]), vec![4]),
+            (json!(["%"]), vec![]),
+            (json!([]), vec![]),
+        ] {
+            for op in ["In", "Nin"] {
+                let view = json!({"filters":[{"property":"labels","operation":op,"value":value}]});
+                let expected = (1..=6)
+                    .filter(|id| matches.contains(id) == (op == "In"))
+                    .collect();
+                check(view, expected)?;
+            }
+        }
+        let filters = json!([
+            {"property":"labels","operation":"In","value":["已封号"]},
+            {"property":"labels","operation":"Nin","value":["工具"]}
+        ]);
+        check(json!({"filters":filters}), vec![1])?;
+        check(
+            json!({"filters":filters,"filterRelation":"or"}),
+            (1..=6).collect(),
+        )
     }
 
     #[test]

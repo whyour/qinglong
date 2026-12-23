@@ -2,10 +2,10 @@
 # Promote only the exact Docker archives that passed CI. The check path has no
 # registry or Docker access, and resolves both release tag sets during CI.
 set -euo pipefail
-mode=${1:?check, load or publish}
+mode=${1:?check, rehearse or publish}
 root=${2:?verified artifact directory}
 branch=${3:?develop or master}
-[[ $mode == check || $mode == load || $mode == publish ]]
+[[ $mode == check || $mode == rehearse || $mode == publish ]]
 [[ $branch == develop || $branch == master ]]
 [[ $GITHUB_SHA =~ ^[a-f0-9]{40}$ ]]
 version=$(jq -er '.version' package.json)
@@ -50,7 +50,13 @@ done
 [[ $mode != check ]] || exit 0
 
 # Stage by revision in both registries before moving any rolling tag.
-repos=(docker.io/whyour/qinglong ghcr.io/whyour/qinglong)
+if [[ $mode == rehearse ]]; then
+  # The same two-destination path, confined to this runner. No registry
+  # secrets or externally configurable destinations enter this job.
+  repos=(127.0.0.1:5000/test/hub 127.0.0.1:5001/test/ghcr)
+else
+  repos=(docker.io/whyour/qinglong ghcr.io/whyour/qinglong)
+fi
 for plan in "$work"/*.plan; do
   group=$(basename "$plan" .plan)
   while read -r target platform image ref archive; do
@@ -59,10 +65,6 @@ for plan in "$work"/*.plan; do
     if [[ "$actual" != "$image" ]]; then
       echo "::error::Image ID mismatch for $ref: expected $image, loaded $actual" >&2
       exit 1
-    fi
-    if [[ $mode == load ]]; then
-      docker image rm --no-prune "$ref"
-      continue
     fi
     for repo in "${repos[@]}"; do
       stage="$repo:build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$group-$target"
@@ -84,7 +86,6 @@ for plan in "$work"/*.plan; do
     docker image rm --no-prune "$ref" "${repos[0]}:${stage##*:}" "${repos[1]}:${stage##*:}"
   done <"$plan"
 done
-[[ $mode == publish ]] || exit 0
 for plan in "$work"/*.plan; do
   group=$(basename "$plan" .plan)
   for repo in "${repos[@]}"; do
@@ -93,7 +94,9 @@ for plan in "$work"/*.plan; do
     for file in "${descriptors[@]}"; do args+=(--file "$file"); done
     jq -s 'map({digest,platform})|sort_by(.digest)' "${descriptors[@]}" >"$work/expected"
     while read -r alias; do
-      [[ $(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$branch" --jq .object.sha) == "$GITHUB_SHA" ]]
+      if [[ $mode == publish ]]; then
+        [[ $(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$branch" --jq .object.sha) == "$GITHUB_SHA" ]]
+      fi
       docker buildx imagetools create "${args[@]}" --tag "$repo:$alias"
       docker buildx imagetools inspect --raw "$repo:$alias" |
         jq -e --slurpfile expected "$work/expected" '(.manifests|map({digest,platform})|sort_by(.digest))==$expected[0]'
