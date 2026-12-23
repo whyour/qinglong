@@ -164,7 +164,7 @@ push_config = {
     'OPUSH_GROUP': '',                  # Opush 推送消息的分组，可选
     'OPUSH_LEVEL': '',                  # Opush 推送消息的级别：active、timeSensitive、passive、critical
     'OPUSH_URL': '',                    # Opush 点击通知跳转的 URL，可选
-    'MEOWPUSH_KEY': '',                 # 喵Push 应用推送密钥：https://docs.meowpush.com/zh/developer/connect/
+    'MEOWPUSH_KEY': '',                 # 喵Push 推送密钥：https://docs.meowpush.com/zh/developer/connect/
     'MEOWPUSH_GROUP': '',               # 可选，通知分组，最多 64 个字符
     'MEOWPUSH_LEVEL': '',               # 可选，passive、active（默认）或 time-sensitive
     'MEOWPUSH_URL': '',                 # 可选，点击通知打开的完整链接，支持自定义协议
@@ -1156,13 +1156,13 @@ def wpush(title: str, content: str) -> Optional[bool]:
 
 
 def meowpush(title: str, content: str) -> Optional[bool]:
-    """使用喵Push 应用推送密钥发送通知。"""
+    """使用喵Push 推送密钥发送通知。"""
     key = (push_config.get("MEOWPUSH_KEY") or "").strip()
     if not key:
         return None
     body = content.strip() or title.strip()
-    if not re.fullmatch(r"mpap[0-9a-hjkmnp-tv-z]{26}", key) or not body:
-        print("喵Push 应用推送密钥无效或正文为空")
+    if not key.startswith("mp") or not body:
+        print("喵Push 推送密钥未以 mp 开头或正文为空")
         return False
     data = {"key": key, "body": body[:4000]}
     fields = [push_config.get(k, "") for k in ("MEOWPUSH_GROUP", "MEOWPUSH_LEVEL", "MEOWPUSH_URL")]

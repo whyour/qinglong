@@ -299,7 +299,7 @@ export OPUSH_LEVEL=""
 export OPUSH_URL=""
 
 ## 25. 喵Push / MeowPush
-## 填写单个应用推送密钥（mpap 开头）。可在青龙的通知设置中连接喵Push，或按指南申请应用授权。
+## 填写单个以 mp 开头的推送密钥。可在青龙的通知设置中连接喵Push，或按指南申请应用授权。
 ## https://docs.meowpush.com/zh/developer/connect/#local-or-server-authorization
 export MEOWPUSH_KEY=""
 ## 可选的通知分组，如 Qinglong QA。去除首尾空白后最多 64 个字符，留空不发送分组。

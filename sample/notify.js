@@ -173,7 +173,7 @@ const push_config = {
   OPUSH_GROUP: '', // 推送消息的分组，可选
   OPUSH_LEVEL: '', // 推送消息的级别：active、timeSensitive、passive、critical
   OPUSH_URL: '', // 点击通知跳转的 URL，可选
-  MEOWPUSH_KEY: '', // 喵Push 应用推送密钥：https://docs.meowpush.com/zh/developer/connect/
+  MEOWPUSH_KEY: '', // 喵Push 推送密钥：https://docs.meowpush.com/zh/developer/connect/
   MEOWPUSH_GROUP: '', // 可选，通知分组，最多 64 个字符
   MEOWPUSH_LEVEL: '', // 可选，passive、active（默认）或 time-sensitive
   MEOWPUSH_URL: '', // 可选，点击通知打开的完整链接，支持自定义协议
@@ -1722,8 +1722,8 @@ async function meowpushNotify(text, desp) {
   }
   if (url && (Array.from(url).length > 2048 || /\s/u.test(url))) return false;
   const body = desp?.trim() || text?.trim();
-  if (!/^mpap[0-9a-hjkmnp-tv-z]{26}$/.test(key) || !body) {
-    console.log('喵Push 应用推送密钥无效或正文为空');
+  if (!key.startsWith('mp') || !body) {
+    console.log('喵Push 推送密钥未以 mp 开头或正文为空');
     return false;
   }
   try {

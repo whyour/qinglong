@@ -1033,8 +1033,7 @@ export default class NotificationService {
       return false;
     if (url && (Array.from(url).length > 2048 || /\s/u.test(url))) return false;
     const body = this.content?.trim() || this.title?.trim();
-    if (!key || !/^mpap[0-9a-hjkmnp-tv-z]{26}$/.test(key) || !body)
-      return false;
+    if (!key?.startsWith('mp') || !body) return false;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.gotOption.timeout);
     try {

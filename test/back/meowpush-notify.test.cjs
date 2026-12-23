@@ -5,7 +5,7 @@ const test = require('node:test');
 const vm = require('node:vm');
 const load = require('../helpers/load-security-module.cjs');
 
-const key = 'mpap' + '0'.repeat(26);
+const key = 'mpdv' + '0'.repeat(16);
 const url = 'https://send.meowpush.com/';
 const accepted = { accepted: 2, failed: 0 };
 const cases = [
@@ -192,7 +192,7 @@ test('panel tests and saved notifications check HTTP and all device outcomes', a
   const options = { type: 'meowpush', meowpushKey: key };
   assert.equal(
     await service.testNotify(
-      { ...options, meowpushKey: 'mpdv' + '0'.repeat(16) },
+      { ...options, meowpushKey: 'invalid' },
       'test',
       'body',
     ),
@@ -223,6 +223,7 @@ test('JS helper only audits configured sends and keeps errors private', async ()
   for (const [code, result, success, fields = {}, expected = {}] of [
     ...cases,
     [200, accepted, undefined],
+    [200, accepted, false, { key: 'invalid' }, null],
     ...optionalFields.map(([input, expected]) => [
       200,
       accepted,
@@ -299,10 +300,12 @@ def post(url, **options):
 sys.modules["requests"] = types.SimpleNamespace(post=post)
 import notify
 notify.report_notifications = lambda results, *_: logs.extend(results)
-key = "mpap" + "0" * 26
+key = ${JSON.stringify(key)}
 notify.send("标题", "正文", True, HITOKOTO=False)
 assert not logs and not calls
 status, result = 200, {"accepted":1, "failed":0}
+notify.send("标题", "正文", True, HITOKOTO=False, MEOWPUSH_KEY="invalid")
+assert logs.pop() == ("meowpush", False) and not calls
 for fields, expected in json.loads(${JSON.stringify(
     JSON.stringify(optionalFields),
   )}):
