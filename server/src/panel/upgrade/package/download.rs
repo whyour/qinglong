@@ -1,7 +1,7 @@
 //! One supervised worker per download. The HTTP process keeps serving during
 //! network I/O, archive verification and the optional Node compatibility probes.
 use super::{
-    BACKEND, Entry, Inventory, JOB, NATIVE, Result, Stage, bundle, check_payload, digest, lock,
+    Entry, Inventory, JOB, NATIVE, Result, Stage, bundle, check_payload, digest, lock,
     read_json, unpack, write,
 };
 use crate::panel::account::uuid;
@@ -290,7 +290,7 @@ fn stage(job: &mut Job, dir: &Path, branch: &str, name: &str) -> Result<Value> {
     write(&dir.join("ready.json"), &ready)?;
     Ok(
         json!({"phase":"ready","status":"ready","stageDirectory":name,"version":selected.meta["version"],
-        "sourceCommit":build["sourceCommit"],"backendSha256":build["files"][BACKEND],
+        "sourceCommit":build["sourceCommit"],"backendSha256":super::backend_digest(&build),
         "nativeSha256":build["files"][NATIVE]}),
     )
 }

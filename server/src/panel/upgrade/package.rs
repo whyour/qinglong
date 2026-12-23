@@ -18,6 +18,22 @@ mod unpack;
 const NATIVE: &str = "build/qinglong-runtime-shadow";
 const BACKEND: &str = "build/app.js";
 
+// Old staged jobs bind backendSha256 to app.js and nativeSha256 to the ELF.
+// A standalone bundle has one entry, so both digests must identify the ELF.
+fn backend_digest(build: &Value) -> &Value {
+    &build["files"][if build["panel"] == "rust" { NATIVE } else { BACKEND }]
+}
+
+#[test]
+fn standalone_job_binds_the_executable() {
+    let mut build = json!({"files":{(BACKEND):"old",(NATIVE):"elf"}});
+    assert_eq!(backend_digest(&build), "old");
+    build["panel"] = json!("rust");
+    assert_eq!(backend_digest(&build), "elf");
+    build["files"].as_object_mut().unwrap().remove(NATIVE);
+    assert!(backend_digest(&build).is_null());
+}
+
 fn regular(path: &Path) -> Result<fs::File> {
     let file = fs::OpenOptions::new()
         .read(true)
@@ -119,7 +135,11 @@ impl Stage {
             || build["dirty"] != false
             || !hex(&build["sourceCommit"], 40)
             || !hex(&build["lockfileSha256"], 64)
-            || [BACKEND, NATIVE, "dist/index.html"]
+            || !hex(backend_digest(&build), 64)
+            || (build["panel"] == "rust"
+                && (ready["bundle"] != true || build["rustUpgrade"]["format"] != 1
+                    || files.get(BACKEND).is_some()))
+            || [NATIVE, "dist/index.html"]
                 .iter()
                 .any(|name| !hex(&files[*name], 64))
             || env::var("QL_RUST_RELEASE_SHA256").is_ok_and(|v| !v.is_empty() && v != files[NATIVE])
@@ -165,7 +185,7 @@ fn select_for_apply(root: &Path, mut current: Value) -> Result<Stage> {
                 .iter()
                 .any(|k| current[*k] != stage.meta[*k])
                 // Node and older Rust stagers only bound the JS entry here.
-                || current["backendSha256"] != stage.build["files"][BACKEND]
+                || &current["backendSha256"] != backend_digest(&stage.build)
                 || current.get("nativeSha256").is_some_and(|sha|sha!=&stage.meta["backendSha256"]))
         {
             return Err("prepared package changed".into());
@@ -374,14 +394,32 @@ fn check_payload(
         "pnpm-lock.yaml",
         "sample/config.sample.sh",
         "shell/cron-command.py",
-        "back/shared/managedExit.cjs",
-        "cli/src/internal/maintenance/panelUpgrade.cjs",
-        "cli/src/internal/maintenance/upgradeArtifacts.cjs",
+        "shell/task.sh",
+        "shell/otask.sh",
     ] {
         regular(&dest.join(name))?;
     }
-    if stage.ready["bundle"] == true {
-        regular(&dest.join("node_modules/sqlite3/package.json"))?;
+    if stage.build["panel"] == "rust" {
+        for name in [
+            "shell/preload/script-api.cjs",
+            "node_modules/nodemailer/package.json",
+            "node_modules/undici/package.json",
+            "node_modules/ip2region/data/ip2region.db",
+            "node_modules/ip2region/data/ipv6wry.db",
+        ] {
+            regular(&dest.join(name))?;
+        }
+    } else {
+        for name in [
+            "back/shared/managedExit.cjs",
+            "cli/src/internal/maintenance/panelUpgrade.cjs",
+            "cli/src/internal/maintenance/upgradeArtifacts.cjs",
+        ] {
+            regular(&dest.join(name))?;
+        }
+        if stage.ready["bundle"] == true {
+            regular(&dest.join("node_modules/sqlite3/package.json"))?;
+        }
     }
     Ok(())
 }
