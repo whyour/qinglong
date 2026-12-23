@@ -1,6 +1,27 @@
 # crond's supervisor survives the command to publish its actual exit code.
 system_receipt_cli="$QL_DIR/static/build/bootstrap/systemCron.js"
 if (( ${#BASH_SOURCE[@]} == 1 )); then
+  # BusyBox remembers the PID of each foreground entry and suppresses its
+  # next tick while it waits for a permit. Detach only that dispatch, never
+  # a CLI invocation. The new Bash is still the receipt owner, and its child
+  # still has to claim the global permit and pass the single-instance check.
+  if [[ ${1:-} == --crond-worker ]]; then
+    shift
+  elif [[ ${QL_TRIGGER_SOURCE:-} == system && -n ${QL_SYSTEM_DISPATCHED:-} &&
+          ${1:-} == --command-octal && -e /bin/busybox ]]; then
+    dispatcher=$PPID
+    # Depending on the login shell, crond's sh -c may not have exec'd Bash.
+    if IFS= read -r parent < "/proc/$dispatcher/comm" && [[ $parent == sh || $parent == ash || $parent == bash ]]; then
+      while read -r key value _; do
+        if [[ $key == PPid: ]]; then dispatcher=$value; break; fi
+      done < "/proc/$dispatcher/status"
+    fi
+    if [[ /proc/$dispatcher/exe -ef /bin/busybox ]] &&
+       IFS= read -r parent < "/proc/$dispatcher/comm" && [[ $parent == crond ]]; then
+      /bin/bash "${BASH_SOURCE[0]}" --crond-worker "$@" </dev/null &
+      exit $?
+    fi
+  fi
   if [[ ${1:-} == --command-octal || ${1:-} == --command-escaped ]]; then
     (( $# >= 2 )) || exit 2
     printf -v system_cron_command '%b' "$2"

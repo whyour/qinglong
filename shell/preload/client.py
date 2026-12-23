@@ -281,3 +281,27 @@ class Client:
     @error_handler
     def deleteCrons(self, data: DeleteCronsParams) -> Response:
         return self._execute_node("deleteCrons", data)
+
+    @error_handler
+    def getCrons(self, params: Dict = None) -> Dict:
+        return self._execute_node("getCrons", params)
+
+    @error_handler
+    def getCronById(self, data: Dict) -> CronResponse:
+        return self._execute_node("getCronById", data)
+
+    @error_handler
+    def enableCrons(self, data: Dict) -> Response:
+        return self._execute_node("enableCrons", data)
+
+    @error_handler
+    def disableCrons(self, data: Dict) -> Response:
+        return self._execute_node("disableCrons", data)
+
+    @error_handler
+    def runCrons(self, data: Dict) -> Response:
+        return self._execute_node("runCrons", data)
+
+    @error_handler
+    def recordNotifyLog(self, data: Dict) -> Response:
+        return self._execute_node("recordNotifyLog", data)

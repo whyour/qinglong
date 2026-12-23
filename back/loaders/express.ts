@@ -1,6 +1,7 @@
 import express, { Request, Response, NextFunction, Application } from 'express';
 import bodyParser from 'body-parser';
 import cors from 'cors';
+import { rateLimit } from 'express-rate-limit';
 import routes from '../api';
 import config from '../config';
 import { UnauthorizedError, expressjwt } from 'express-jwt';
@@ -18,6 +19,7 @@ import uniqueConstraintError from '../middlewares/uniqueConstraintError';
 import protectedPathCase from '../middlewares/protectedPathCase';
 import Logger from './logger';
 import { requestJwtOptions } from '../shared/requestJwt';
+import { rustPanelReads } from '../middlewares/rustPanelReads';
 import { frontendStatic } from '../shared/frontendStatic';
 
 function resolveTrustProxy(value = process.env.QL_TRUST_PROXY) {
@@ -79,13 +81,18 @@ export default ({ app }: { app: Application }) => {
   const frontendPath = path.join(config.rootPath, 'static/dist');
   app.use(frontendStatic(frontendPath, [config.api.prefix, '/open']));
 
-  app.use(
+  const rustSocket =
+    !config.isDevelopment && process.env.QL_EXPERIMENTAL_RUST_HTTP_SOCKET;
+  const nodeAuth = rustSocket
+    ? express.Router({ caseSensitive: true, strict: true })
+    : app;
+  nodeAuth.use(
     expressjwt(requestJwtOptions(config.jwt.secret)).unless({
       path: [...config.apiWhiteList, /^(\/(?!api\/).*)$/i],
     }),
   );
 
-  app.use((req: Request, res, next) => {
+  nodeAuth.use((req: Request, res, next) => {
     if (!req.headers) {
       req.platform = 'desktop';
     } else {
@@ -95,7 +102,7 @@ export default ({ app }: { app: Application }) => {
     return next();
   });
 
-  app.use(async (req: Request, res, next) => {
+  nodeAuth.use(async (req: Request, res, next) => {
     const pathLower = req.path.toLowerCase();
     if (!['/open/', '/api/'].some((x) => pathLower.startsWith(x))) {
       return next();
@@ -192,6 +199,24 @@ export default ({ app }: { app: Application }) => {
     const err = new UnauthorizedError(errorCode, { message: errorMessage });
     next(err);
   });
+
+  if (rustSocket) {
+    // Limit repeated authentication failures only on the optional bridge.
+    // Successful polling and static assets must not consume the failure budget.
+    app.use(
+      rateLimit({
+        windowMs: 60_000,
+        limit: 600,
+        legacyHeaders: false,
+        skip: (req) => !/^\/(api|open)\//.test(req.path),
+        skipSuccessfulRequests: true,
+        requestWasSuccessful: (_req, res) =>
+          res.statusCode !== 401 && res.statusCode !== 403,
+        message: { code: 429, message: 'Too many requests' },
+      }),
+      rustPanelReads(rustSocket, nodeAuth, config.apiWhiteList),
+    );
+  }
 
   app.use(async (req, res, next) => {
     const pathLower = req.path.toLowerCase();

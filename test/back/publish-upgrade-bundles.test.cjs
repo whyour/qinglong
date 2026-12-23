@@ -50,6 +50,15 @@ function fixture(t) {
           filename,
           size: bytes.length,
           sha256: sha256(bytes),
+          rustUpgrade: {
+            format: 1,
+            sourceCommit: commit,
+            target,
+            backendSha256: sha256(bytes),
+            node: 'v24.24.0',
+            napi: 10,
+            nodeSha256: sha256(Buffer.from('node')),
+          },
         }),
       );
     }
@@ -591,5 +600,68 @@ test('a newer development commit during upload preserves the published channel a
   assert.ok(f.state.releases.get('upgrade-develop').has(oldAsset));
   assert.ok(
     !f.state.calls.some((a) => a[0] === 'release' && a[1] === 'delete'),
+  );
+});
+
+test('only verified native bundles can advance an official channel', (t) => {
+  const f = fixture(t);
+  const target = platforms[0];
+  const pathName = path.join(
+    f.directory,
+    `qinglong-${f.options.commit}-${target}.tar.gz.json`,
+  );
+  const original = JSON.parse(fs.readFileSync(pathName));
+  for (const stamp of [
+    undefined,
+    null,
+    { ...original.rustUpgrade, sourceCommit: 'b'.repeat(40) },
+    { ...original.rustUpgrade, target: platforms[1] },
+    { ...original.rustUpgrade, backendSha256: 'wrong' },
+    { ...original.rustUpgrade, nodeSha256: '' },
+    { ...original.rustUpgrade, napi: 1 },
+  ]) {
+    fs.writeFileSync(
+      pathName,
+      JSON.stringify({ ...original, rustUpgrade: stamp }),
+    );
+    assert.throws(() => f.publish(), /Unverified native platform/);
+    assert.equal(f.state.calls.length, 0);
+  }
+  fs.writeFileSync(pathName, JSON.stringify(original));
+  assert.equal(f.publish(), true);
+  assert.deepEqual(
+    f.index().packages[target].rustUpgrade,
+    original.rustUpgrade,
+  );
+});
+
+test('Rust publication keeps legacy Node indexes and assets untouched', (t) => {
+  const f = fixture(t);
+  for (const branch of ['master', 'develop']) {
+    const commit = branch === 'master' ? f.state.head : f.state.developHead;
+    f.write(commit);
+    f.publish({ branch, commit });
+  }
+  const before = JSON.stringify(
+    Array.from(f.state.releases, ([tag, assets]) => [tag, [...assets]]),
+  );
+  const existing = [...f.state.releases.keys()];
+  for (const branch of ['master', 'develop']) {
+    const commit = branch === 'master' ? f.state.head : f.state.developHead;
+    f.write(commit);
+    assert.equal(f.publish({ branch, commit, rustChannel: true }), true);
+    const index = f.index('upgrade-rust-' + branch);
+    const tag =
+      branch === 'master' ? 'upgrade-rust-v2.24.0' : 'upgrade-rust-develop';
+    assert.deepEqual(f.index(tag), index);
+    for (const asset of [...Object.values(index.packages), index.installer]) {
+      assert.ok(asset.url.includes('/releases/download/' + tag + '/'));
+    }
+  }
+  assert.equal(
+    JSON.stringify(
+      existing.map((tag) => [tag, [...f.state.releases.get(tag)]]),
+    ),
+    before,
   );
 });

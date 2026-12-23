@@ -281,3 +281,56 @@ test('compile cache respects explicit settings, coverage, and unsafe destination
     17,
   );
 });
+
+test('mixed-case npm config and Node options select independent cache entries', (t) => {
+  const f = fixture(t);
+  for (const env of [
+    {},
+    { Npm_Config_Global_Dir: '/custom' },
+    { Npm_Config_Global_Dir: '/second' },
+    { NODE_OPTIONS: '--jitless' },
+    {},
+  ]) {
+    assert.equal(f.run(env).stdout.trim(), '/test/global/node_modules');
+  }
+  assert.equal(f.count(), 4);
+});
+
+test('automatic JS preload does not run while discovering pnpm paths', (t) => {
+  const f = fixture(t);
+  const source = fs.readFileSync(path.resolve('shell/otask.sh'), 'utf8');
+  const check = ['append_node_dependency_path', 'check_file']
+    .map((name) => {
+      const start = source.indexOf(name + '() {');
+      return source.slice(start, source.indexOf('\n}', start) + 2);
+    })
+    .join('\n');
+  const preload = path.join(f.root, 'pre load.js');
+  const file = path.join(f.root, 'env.sh');
+  fs.writeFileSync(file, 'export npm_config_global_dir=/custom\n');
+  fs.writeFileSync(
+    path.join(f.bin, 'pnpm'),
+    '#!/bin/bash\nprintf "%s\\n" "$NODE_OPTIONS" >> "$CALLS"\necho /globals\n',
+  );
+  const r = f.run(
+    {
+      file_preload_js: preload,
+      file_env: file,
+      dir_shell: path.dirname(helper),
+      dir_dep: '/deps',
+      NODE_PATH: '/existing',
+      NODE_OPTIONS: '--jitless',
+      PYTHONPATH: '/python',
+    },
+    check +
+      '\nget_env_array() { :; }; check_file test.js; printf "%s\\n" "$NODE_PATH" "$NODE_OPTIONS" "$QL_NODE_GLOBAL_PATH" "$PREV_NODE_OPTIONS"',
+  );
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(fs.readFileSync(f.env.CALLS, 'utf8'), '--jitless\n');
+  assert.deepEqual(r.stdout.trim().split('\n'), [
+    '/existing:/deps:/globals',
+    `-r "${preload}" --jitless`,
+    '/globals',
+    '--jitless',
+  ]);
+});

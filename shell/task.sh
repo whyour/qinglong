@@ -135,12 +135,15 @@ handle_log_path() {
   else
     log_dir="$log_name"
   fi
-  local run_suffix=""
-  [[ ${QL_TRIGGER_ID:-} =~ ^[a-z0-9-]{1,120}$ ]] && run_suffix="-$QL_TRIGGER_ID"
-  log_path="$log_dir/$log_time$run_suffix.log"
-
   if [[ ${real_log_path:=} ]]; then
     log_path="$real_log_path"
+  else
+    local run_suffix=""
+    # A large bounded repeat makes Bash retain the compiled regex workspace.
+    if [[ -n ${QL_TRIGGER_ID:-} && ${#QL_TRIGGER_ID} -le 120 && $QL_TRIGGER_ID =~ ^[a-z0-9-]+$ ]]; then
+      run_suffix="-$QL_TRIGGER_ID"
+    fi
+    log_path="$log_dir/$log_time$run_suffix.log"
   fi
 
   printf -v cmd '2>&1 | tee -a %q' "$dir_log/$log_path"
@@ -221,7 +224,12 @@ handle_log_path "${task_shell_params[@]}"
 if [[ -n $ID && -z ${QL_TRIGGER_ID:-} ]]; then init_execution_id || exit 1; fi
 init_begin_time
 
-eval '. "$dir_shell/otask.sh"' "$cmd" '; task_status=${PIPESTATUS[0]}'
+if [[ -z $cmd ]]; then
+  . "$dir_shell/otask.sh"
+  task_status=$?
+else
+  eval '. "$dir_shell/otask.sh"' "$cmd" '; task_status=${PIPESTATUS[0]}'
+fi
 if [[ -n ${QL_TRIGGER_ID:-} || ${QL_TRIGGER_SOURCE:-} == system ]]; then
   exit "$task_status"
 fi

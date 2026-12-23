@@ -94,3 +94,14 @@ test('large configuration preserves order and duplicate names', (t) => {
     Array.from({ length: 5000 }, (_, i) => 'V' + (i % 1000)),
   );
 });
+
+test('empty generated environment resets names without spawning awk', (t) => {
+  const f = fixture(t, '');
+  f.run(`
+awk() { touch "$FIXTURE_ROOT/parser"; }
+exported_variables=(OLD)
+get_env_array
+[[ \${#exported_variables[@]} == 0 ]]
+`);
+  assert.equal(fs.existsSync(path.join(f.root, 'parser')), false);
+});

@@ -5,7 +5,10 @@ const { execFileSync } = require('node:child_process');
 const { collectBuildFiles } = require('../docker/build-manifest.cjs');
 
 const root = process.cwd();
-for (const output of ['static/build/app.js', 'static/dist/index.html']) {
+const ui = process.argv.includes('--ui');
+for (const output of ui
+  ? ['static/dist/index.html']
+  : ['static/build/app.js', 'static/dist/index.html']) {
   if (!fs.existsSync(path.join(root, output)))
     throw new Error(`Missing build output: ${output}`);
 }

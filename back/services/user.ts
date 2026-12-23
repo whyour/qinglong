@@ -2,7 +2,13 @@ import { Service, Inject } from 'typedi';
 import winston from 'winston';
 import { createRandomString } from '../config/util';
 import config from '../config';
-import jwt from 'jsonwebtoken';
+import {
+  PanelLoginThrottle,
+  issuePanelToken,
+  panelCredentialSocket,
+  selectPanelRevocations,
+  verifyPanelTotp,
+} from '../middlewares/rustPanelCredentials';
 import { authenticator } from '@otplib/preset-default';
 import {
   AuthDataType,
@@ -27,17 +33,13 @@ import { shareStore } from '../shared/store';
 import { t, tf } from '../shared/i18n';
 import { getClientIp, normalizeClientIp } from '../shared/clientIp';
 import { isDefaultAuthInfo } from '../shared/auth';
-import {
-  hashPassword,
-  isPasswordHash,
-  verifyPassword,
-} from '../shared/password';
+import { hashPassword, isPasswordHash } from '../shared/password';
+import { verifyPanelPassword } from '../middlewares/rustPanelPassword';
 import { serializeAuthMutation } from '../shared/authMutation';
-import { LoginThrottle } from '../shared/loginThrottle';
 
 @Service()
 export default class UserService {
-  private loginThrottle = new LoginThrottle();
+  private loginThrottle = new PanelLoginThrottle();
   @Inject((type) => NotificationService)
   private notificationService!: NotificationService;
 
@@ -62,10 +64,18 @@ export default class UserService {
     },
     req: Request,
     needTwoFactor = true,
+    completedStep?: number,
   ): Promise<any> {
     let { username, password } = payloads;
     const content = await this.getAuthInfo();
+    const stepPatch =
+      completedStep === undefined ? {} : { lastTwoFactorStep: completedStep };
+    const recordDeniedStep = async () => {
+      if (completedStep !== undefined)
+        await this.updateAuthInfo(content, stepPatch);
+    };
     if (isDefaultAuthInfo(content)) {
+      await recordDeniedStep();
       return { code: 450, message: t('请先初始化') };
     }
     const timestamp = Date.now();
@@ -94,6 +104,7 @@ export default class UserService {
       ip &&
       blockedIps.some((blockedIp) => normalizeClientIp(blockedIp) === ip)
     ) {
+      await recordDeniedStep();
       await this.insertDb({
         type: AuthDataType.loginLog,
         info: {
@@ -108,8 +119,9 @@ export default class UserService {
       return { code: 403, message: t('该 IP 已被列入黑名单') };
     }
 
-    const waitTime = this.loginThrottle.retryAfter(ip, timestamp);
+    const waitTime = await this.loginThrottle.retryAfter(ip, timestamp);
     if (waitTime > 0) {
+      await recordDeniedStep();
       return {
         code: 410,
         message: tf('失败次数过多，请%s秒后重试', waitTime),
@@ -118,7 +130,8 @@ export default class UserService {
     }
 
     const passwordMatches =
-      username === cUsername && (await verifyPassword(password, cPassword));
+      username === cUsername &&
+      (await verifyPanelPassword(password, cPassword));
 
     if (passwordMatches && twoFactorActivated && needTwoFactor) {
       await this.updateAuthInfo(content, {
@@ -132,14 +145,14 @@ export default class UserService {
     }
 
     if (passwordMatches) {
-      this.loginThrottle.reset(ip);
       const data = createRandomString(50, 100);
       const expiration = twoFactorActivated ? '60d' : '20d';
-      let token = jwt.sign({ data }, config.jwt.secret, {
-        expiresIn: config.jwt.expiresIn || expiration,
-        algorithm: 'HS384',
-      });
+      const token = await issuePanelToken(
+        data,
+        config.jwt.expiresIn || expiration,
+      );
 
+      await this.loginThrottle.reset(ip);
       const tokenInfo: TokenInfo = {
         value: token,
         timestamp,
@@ -155,6 +168,7 @@ export default class UserService {
       );
 
       await this.updateAuthInfo(content, {
+        ...stepPatch,
         password: isPasswordHash(cPassword)
           ? cPassword
           : await hashPassword(password),
@@ -206,8 +220,9 @@ export default class UserService {
         },
       };
     } else {
-      const failures = this.loginThrottle.fail(ip, timestamp);
+      const failures = await this.loginThrottle.fail(ip, timestamp);
       await this.updateAuthInfo(content, {
+        ...stepPatch,
         retries: failures,
         lastlogon: timestamp,
         lastip: ip,
@@ -241,7 +256,7 @@ export default class UserService {
       });
       this.getLoginLog();
       if (failures > 3) {
-        const waitTime = this.loginThrottle.retryAfter(ip, timestamp);
+        const waitTime = await this.loginThrottle.retryAfter(ip, timestamp);
         return {
           code: 410,
           message: tf('失败次数过多，请%s秒后重试', waitTime),
@@ -262,29 +277,23 @@ export default class UserService {
 
     const authInfo = await this.getAuthInfo();
 
-    // Verify the token exists before attempting to remove it
-    const tokenExists = this.findTokenInList(
-      authInfo.tokens,
-      platform,
+    const tokens = this.normalizeTokens(authInfo.tokens);
+    const device = tokens[platform];
+    const { clearLegacy, remove } = await selectPanelRevocations(
+      authInfo.token,
+      (device || []).map((t) => t.value),
       tokenValue,
     );
-    if (!tokenExists && authInfo.token !== tokenValue) {
-      // Token not found, but don't throw error - user may have already logged out
+    if (!clearLegacy && !remove.size) {
       this.logger.info(
         `Logout attempted for non-existent token on platform: ${platform}`,
       );
       return;
     }
-
-    const updatedTokens = this.removeTokenFromList(
-      authInfo.tokens,
-      platform,
-      tokenValue,
-    );
-
+    if (device) tokens[platform] = device.filter((_, i) => !remove.has(i));
     await this.updateAuthInfo(authInfo, {
-      token: authInfo.token === tokenValue ? '' : authInfo.token,
-      tokens: updatedTokens,
+      token: clearLegacy ? '' : authInfo.token,
+      tokens,
     });
   }
 
@@ -412,10 +421,7 @@ export default class UserService {
   @serializeAuthMutation
   public async activeTwoFactor(code: string) {
     const authInfo = await this.getAuthInfo();
-    const isValid = authenticator.verify({
-      token: code,
-      secret: authInfo.twoFactorSecret,
-    });
+    const isValid = await verifyPanelTotp(code, authInfo.twoFactorSecret);
     if (isValid) {
       await this.updateAuthInfo(authInfo, {
         twoFactorActivated: true,
@@ -441,7 +447,7 @@ export default class UserService {
     const { isTwoFactorChecking, twoFactorSecret } = authInfo;
     const now = Date.now();
     const source = getClientIp(req);
-    if (this.loginThrottle.retryAfter(source, now) > 0) {
+    if ((await this.loginThrottle.retryAfter(source, now)) > 0) {
       return { code: 410, message: t('失败次数过多，请稍后重试') };
     }
     if (
@@ -455,10 +461,15 @@ export default class UserService {
     const step = Math.floor(now / 30000);
     const isValid =
       username === authInfo.username &&
-      (await verifyPassword(password, authInfo.password)) &&
+      (await verifyPanelPassword(password, authInfo.password)) &&
       authInfo.lastTwoFactorStep !== step &&
-      authenticator.verify({ token: code, secret: twoFactorSecret });
+      (await verifyPanelTotp(code, twoFactorSecret));
     if (isValid) {
+      if (panelCredentialSocket()) {
+        // Commit replay protection with the issued session. A failed IPC call leaves
+        // the challenge usable, while the account mutation queue serializes retries.
+        return this.authenticate({ username, password }, req, false, step);
+      }
       await this.updateAuthInfo(authInfo, { lastTwoFactorStep: step });
       return this.authenticate({ username, password }, req, false);
     } else {
@@ -473,7 +484,7 @@ export default class UserService {
           .join(' ');
       }
       await this.updateAuthInfo(authInfo, {
-        retries: this.loginThrottle.fail(source, now),
+        retries: await this.loginThrottle.fail(source, now),
         lastlogon: now,
         lastip: ip,
         lastaddr: address,
@@ -627,36 +638,6 @@ export default class UserService {
     return normalized;
   }
 
-  private removeTokenFromList(
-    tokens: Record<string, string | TokenInfo[]>,
-    platform: string,
-    tokenValue: string,
-  ): Record<string, TokenInfo[]> {
-    const normalized = this.normalizeTokens(tokens);
-
-    if (normalized[platform]) {
-      normalized[platform] = normalized[platform].filter(
-        (t) => t.value !== tokenValue,
-      );
-    }
-
-    return normalized;
-  }
-
-  private findTokenInList(
-    tokens: Record<string, string | TokenInfo[]>,
-    platform: string,
-    tokenValue: string,
-  ): TokenInfo | undefined {
-    const normalized = this.normalizeTokens(tokens);
-
-    if (normalized[platform]) {
-      return normalized[platform].find((t) => t.value === tokenValue);
-    }
-
-    return undefined;
-  }
-
   @serializeAuthMutation
   public async resetAuthInfo(info: Partial<AuthInfo>) {
     const { retries, twoFactorActivated, password, username } = info;
@@ -689,9 +670,12 @@ export default class UserService {
         twoFactorExpiresAt: 0,
       });
     }
+    const clearThrottle =
+      retries === 0 || password !== undefined || username !== undefined;
+    const remoteThrottle = clearThrottle && panelCredentialSocket();
+    // A broken IPC link must not report a failed reset after committing new credentials.
+    if (remoteThrottle) await this.loginThrottle.clear();
     await this.updateAuthInfo(authInfo, payload);
-    if (retries === 0 || password !== undefined || username !== undefined) {
-      this.loginThrottle.clear();
-    }
+    if (clearThrottle && !remoteThrottle) await this.loginThrottle.clear();
   }
 }

@@ -45,34 +45,64 @@ test('release images receive the same-run artifact and verify it before use', ()
   const workflow = yaml.load(
     fs.readFileSync('.github/workflows/build-docker-image.yml', 'utf8'),
   );
-  assert.equal(workflow.jobs['build-static'].needs, 'validate');
-  const upload = workflow.jobs['build-static'].steps.find((step) =>
-    step.uses?.startsWith('actions/upload-artifact@'),
+  assert.equal(
+    workflow.jobs.build.uses,
+    './.github/workflows/rust-candidate.yml',
   );
+  const { jobs } = yaml.load(
+    fs.readFileSync('.github/workflows/rust-candidate.yml', 'utf8'),
+  );
+  const upload = jobs.static.steps.find((s) =>
+    s.uses?.startsWith('actions/upload-artifact@'),
+  );
+  const download = jobs.images.steps.find((s) =>
+    s.uses?.startsWith('actions/download-artifact@'),
+  );
+  assert.equal(upload.with.name, download.with.name);
   assert.equal(upload.with['include-hidden-files'], true);
-  for (const name of ['build-alpine', 'build-debian']) {
-    const job = workflow.jobs[name];
-    assert.equal(job.needs, 'build-static');
-    const download = job.steps.find((step) =>
-      step.uses?.startsWith('actions/download-artifact@'),
+  assert.equal(jobs.images.needs, 'static');
+  assert.equal(jobs.images.env.SOURCE_COMMIT, '${{ github.sha }}');
+  const recipe = fs.readFileSync('docker/Dockerfile', 'utf8');
+  assert.match(recipe, /RUN --network=none node verify-ui.cjs/);
+  assert.doesNotMatch(recipe, /git clone|git fetch|pnpm build:back/);
+});
+
+test('web-only provenance rejects a dirty build and unlisted or stale files', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ql-web-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, 'static/dist'), { recursive: true });
+  const hash = (s) =>
+    require('node:crypto').createHash('sha256').update(s).digest('hex');
+  const sourceCommit = '1'.repeat(40);
+  fs.writeFileSync(path.join(dir, 'pnpm-lock.yaml'), 'deps');
+  fs.writeFileSync(path.join(dir, 'static/dist/index.html'), 'hello');
+  const manifest = {
+    sourceCommit,
+    version: 1,
+    dirty: false,
+    lockfileSha256: hash('deps'),
+    files: { 'dist/index.html': hash('hello') },
+  };
+  const check = (patch) => {
+    fs.writeFileSync(
+      path.join(dir, 'static/build-info.json'),
+      JSON.stringify({ ...manifest, ...patch }),
     );
-    assert.equal(download.with.name, 'qinglong-static-${{ github.sha }}');
-    assert.equal(download.with.path, 'static/');
-    const build = job.steps.find((step) =>
-      step.uses?.startsWith('docker/build-push-action@'),
-    );
-    assert.match(
-      build.with['build-args'],
-      /SOURCE_COMMIT=\$\{\{ github.sha \}\}/,
-    );
-    const dockerfile = fs.readFileSync(build.with.file, 'utf8');
-    assert.doesNotMatch(dockerfile, /git clone.*qinglong-static/);
-    assert.match(
-      dockerfile,
-      /git fetch --depth=1 origin "\$\{SOURCE_COMMIT\}"/,
-    );
-    assert.match(dockerfile, /node \/tmp\/verify-build.cjs/);
-  }
+    return spawnSync(process.execPath, [path.resolve('docker/verify-ui.cjs')], {
+      cwd: dir,
+      env: { ...process.env, SOURCE_COMMIT: sourceCommit },
+    }).status;
+  };
+  assert.equal(check({}), 0);
+  for (const patch of [
+    { dirty: true },
+    { sourceCommit: '2'.repeat(40) },
+    { lockfileSha256: hash('other') },
+    { files: {} },
+  ])
+    assert.notEqual(check(patch), 0);
+  fs.writeFileSync(path.join(dir, 'static/untracked'), '');
+  assert.notEqual(check({}), 0);
 });
 
 test('complete artifact manifests reject changed, missing, extra files and untracked build inputs', (t) => {

@@ -1,0 +1,465 @@
+//! The authenticated HTTP listener sends commands to the only owner of the
+//! timer lock. There is no second listener or unauthenticated IPC endpoint.
+mod history;
+mod plans;
+mod queries;
+mod status;
+pub(in crate::panel) use status::execution_id;
+mod views;
+use super::{Result, Selection, execution::Paths, manual, stop};
+use crate::{
+    Database, PanelJson,
+    panel::{account::Input, data::Writer},
+};
+use axum::{
+    Extension, Router,
+    extract::Path,
+    http::{HeaderMap, StatusCode, Uri},
+    response::{IntoResponse, Response},
+    routing::{post, put},
+};
+use rusqlite::{Connection, TransactionBehavior};
+use serde_json::{Value, json};
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
+
+#[derive(Clone)]
+pub(crate) struct Control(mpsc::Sender<Request>);
+pub(crate) struct Inbox {
+    rx: mpsc::Receiver<Request>,
+    pending: Option<Request>,
+}
+
+impl Request {
+    pub(super) fn drain_report(self) -> Option<Self> {
+        if matches!(self.action, Action::Report(..)) {
+            return Some(self);
+        }
+        let _ = self.reply.send(Reply::unavailable());
+        None
+    }
+
+    pub(super) fn single_submission(&self) -> Option<i64> {
+        match &self.action {
+            Action::Submit(_, ids) if ids.len() == 1 => ids.first().copied(),
+            _ => None,
+        }
+    }
+}
+
+impl Inbox {
+    // Only take a distinct manual submission already waiting at the front.
+    // A duplicate must see the first job's normal overlap/queue decision.
+    pub(super) fn next_submission(&mut self, seen: &mut Selection) -> Option<Request> {
+        let request = self.pending.take().or_else(|| self.rx.try_recv().ok())?;
+        if request
+            .single_submission()
+            .is_some_and(|id| seen.insert(id))
+        {
+            return Some(request);
+        }
+        self.pending = Some(request);
+        None
+    }
+
+    pub(super) async fn recv(&mut self) -> Option<Request> {
+        match self.pending.take() {
+            Some(r) => Some(r),
+            None => self.rx.recv().await,
+        }
+    }
+
+    // Only service consecutive probes at the head of the FIFO. Do not move
+    // mutations across scheduler phases or let a flood of probes stall jobs.
+    pub(super) fn probes(
+        &mut self,
+        db: &Connection,
+        ready: bool,
+        lease: Option<&super::handoff::Handoff>,
+    ) -> Result<()> {
+        if self.pending.is_some() {
+            return Ok(());
+        }
+        for _ in 0..8 {
+            let Ok(request) = self.rx.try_recv() else {
+                break;
+            };
+            if request.reply.is_closed() {
+                continue;
+            }
+            if !matches!(request.action, Action::Probe) {
+                self.pending = Some(request);
+                break;
+            }
+            if let Some(guard) = lease {
+                guard.check()?;
+            }
+            let _ = request.reply.send(probe(db, ready));
+        }
+        Ok(())
+    }
+}
+
+fn probe(db: &Connection, ready: bool) -> Reply {
+    if ready
+        && db
+            .prepare_cached("SELECT COUNT(*) FROM Crontabs WHERE id=0")
+            .and_then(|mut stmt| stmt.query_row([], |r| r.get::<_, u64>(0)))
+            .is_ok()
+    {
+        Reply::new(json!({"code":200}))
+    } else {
+        Reply::unavailable()
+    }
+}
+
+#[tokio::test]
+async fn manual_batches_stop_at_the_first_duplicate_or_other_action() {
+    let (control, mut inbox) = channel();
+    let submit = |id| {
+        Action::Submit(
+            Writer::App {
+                token: String::new(),
+                scope: "crons",
+            },
+            Selection::from([id]),
+        )
+    };
+    let mut replies = vec![];
+    for action in [submit(2), submit(1), Action::Probe, submit(3)] {
+        let (reply, rx) = oneshot::channel();
+        assert!(control.0.try_send(Request { action, reply }).is_ok());
+        replies.push(rx);
+    }
+    let mut seen = Selection::from([1]);
+    assert_eq!(
+        inbox
+            .next_submission(&mut seen)
+            .unwrap()
+            .single_submission(),
+        Some(2)
+    );
+    assert!(inbox.next_submission(&mut seen).is_none());
+    assert_eq!(inbox.recv().await.unwrap().single_submission(), Some(1));
+    assert!(inbox.next_submission(&mut seen).is_none());
+    assert!(matches!(inbox.recv().await.unwrap().action, Action::Probe));
+    assert_eq!(inbox.recv().await.unwrap().single_submission(), Some(3));
+}
+
+#[tokio::test]
+async fn probes_preserve_fifo_readiness_and_live_database_checks() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE Crontabs(id INTEGER PRIMARY KEY)")?;
+    let (control, mut inbox) = channel();
+    let send = |action| {
+        let (reply, rx) = oneshot::channel();
+        assert!(control.0.try_send(Request { action, reply }).is_ok());
+        rx
+    };
+    let head = send(Action::Probe);
+    let _poll = send(Action::Poll(vec![42]));
+    let mut tail = send(Action::Probe);
+    inbox.probes(&db, true, None)?;
+    assert_eq!(head.await?.body["code"], 200);
+    inbox.probes(&db, true, None)?;
+    assert!(matches!(
+        tail.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(inbox.recv().await.unwrap().action,Action::Poll(ids) if ids == [42]));
+    inbox.probes(&db, false, None)?;
+    assert_eq!(tail.await?.body["code"], 503);
+    db.execute_batch("DROP TABLE Crontabs")?;
+    let stale = send(Action::Probe);
+    inbox.probes(&db, true, None)?;
+    assert_eq!(stale.await?.body["code"], 503);
+    Ok(())
+}
+pub(crate) struct Request {
+    action: Action,
+    reply: oneshot::Sender<Reply>,
+}
+enum Action {
+    Probe,
+    Edit(Writer, plans::Change),
+    View(Writer, views::Change),
+    Report(Writer, Box<status::Report>),
+    Submit(Writer, Selection),
+    Stop(Writer, Selection, Option<i64>, Option<String>, bool),
+    Poll(Vec<i64>),
+}
+
+pub(super) struct Reply {
+    pub(super) body: Value,
+    wait: Vec<i64>,
+}
+impl Reply {
+    pub(super) fn new(body: Value) -> Self {
+        Self { body, wait: vec![] }
+    }
+    pub(super) fn wait(body: Value, wait: Vec<i64>) -> Self {
+        Self { body, wait }
+    }
+    pub(super) fn error(code: u16, message: &str) -> Self {
+        Self::new(json!({"code":code,"message":message}))
+    }
+    fn unavailable() -> Self {
+        Self::error(503, "Scheduler unavailable")
+    }
+    fn response(self) -> Response {
+        let status = self.body["code"]
+            .as_u64()
+            .and_then(|v| StatusCode::from_u16(v as u16).ok())
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        (status, PanelJson(self.body)).into_response()
+    }
+}
+
+pub(crate) fn channel() -> (Control, Inbox) {
+    let (tx, rx) = mpsc::channel(64);
+    (Control(tx), Inbox { rx, pending: None })
+}
+
+impl Control {
+    async fn call(&self, action: Action) -> Reply {
+        let (reply, rx) = oneshot::channel();
+        if self.0.try_send(Request { action, reply }).is_err() {
+            return Reply::unavailable();
+        }
+        tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .ok()
+            .and_then(|s| s.ok())
+            .unwrap_or_else(Reply::unavailable)
+    }
+    pub(crate) async fn healthy(&self) -> bool {
+        self.call(Action::Probe).await.body["code"] == 200
+    }
+    async fn execute(&self, action: Action) -> Response {
+        let response = self.call(action).await;
+        if response.wait.is_empty() {
+            return response.response();
+        }
+        // Poll the original instances, never a replacement with the same task ID.
+        let until = tokio::time::Instant::now() + Duration::from_secs(8);
+        while tokio::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let state = self.call(Action::Poll(response.wait.clone())).await;
+            if state.body["code"] != 202 {
+                return if state.body["code"] == 200 {
+                    response.response()
+                } else {
+                    state.response()
+                };
+            }
+        }
+        Reply::unavailable().response()
+    }
+}
+
+pub(super) fn handle(
+    request: Request,
+    db: &mut Connection,
+    scope: &mut Selection,
+    all: bool,
+    timers: &mut super::Timers,
+    owner: &str,
+    ready: bool,
+    paths: &Paths,
+) -> (bool, bool) {
+    let Request { action, reply } = request;
+    if reply.is_closed() {
+        return (false, false);
+    }
+    let mut changed = false;
+    let result = (|| -> Result<Reply> {
+        let (writer, ids) = match &action {
+            Action::Probe => return Ok(probe(db, ready)),
+            Action::Poll(ids) => return stop::poll(db, ids),
+            // Views are panel metadata. Their IDs do not refer to jobs.
+            Action::View(_, change) if !ready && change.needs_ready() => {
+                return Ok(Reply::unavailable());
+            }
+            Action::View(w, _) => (w, None),
+            Action::Edit(w, change) => (w, Some(&change.ids)),
+            Action::Report(w, report) => (w, Some(&report.ids)),
+            Action::Submit(_, _) if !ready => return Ok(Reply::unavailable()),
+            Action::Submit(w, ids) | Action::Stop(w, ids, ..) => (w, Some(ids)),
+        };
+        if !all && ids.is_some_and(|s| s.is_empty() || !s.is_subset(scope)) {
+            return Ok(Reply::error(409, "Task outside native scheduler selection"));
+        }
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !writer.active(&paths.db)? {
+            return Ok(Reply::error(401, "Token expired"));
+        }
+        let mut pending = None;
+        let response = match &action {
+            Action::Edit(_, change) => {
+                let response = change.apply(&tx, paths)?;
+                if response.body["code"] == 200 && change.affects_timers() {
+                    let replacement = if all {
+                        super::selection(&tx, "all", true)?
+                    } else {
+                        scope.clone()
+                    };
+                    let next = super::Timers::stage(&tx, &replacement, owner, timers)?;
+                    super::audit(&tx, &replacement, &next, all)?;
+                    pending = Some((replacement, next));
+                }
+                response
+            }
+            Action::View(_, change) => change.apply(&tx)?,
+            Action::Report(_, report) => report.apply(&tx, paths)?,
+            Action::Submit(_, ids) => Reply::new(manual::submit(&tx, ids, owner)?),
+            Action::Stop(_, ids, instance, key, en) => {
+                stop::request(&tx, ids, *instance, key.as_deref(), *en, paths)?
+            }
+            _ => unreachable!(),
+        };
+        if response.body["code"] == 200 && !reply.is_closed() {
+            if !writer.active(&paths.db)? {
+                return Ok(Reply::error(401, "Token expired"));
+            }
+            tx.commit()?;
+            // No await or fallible work between publishing SQLite and the heap.
+            if let Some((selection, next)) = pending {
+                *scope = selection;
+                *timers = next;
+            }
+            changed = true;
+        }
+        Ok(response)
+    })()
+    .unwrap_or_else(|e| {
+        eprintln!("scheduler request failed: {e}");
+        Reply::unavailable()
+    });
+    let _ = reply.send(result);
+    (
+        changed
+            && matches!(
+                action,
+                Action::Submit(..) | Action::Edit(..) | Action::Report(..)
+            ),
+        changed && matches!(action, Action::Stop(..)),
+    )
+}
+pub(crate) fn routes() -> Router<Database> {
+    let mut app = crate::panel::scripts::cron_logs();
+    for base in ["/api/crons", "/open/crons"] {
+        app = views::routes(history::routes(plans::routes(app, base), base), base)
+            .route(&format!("{base}/status"), put(status::report))
+            .route(&format!("{base}/run"), put(batch))
+            .route(&format!("{base}/stop"), put(batch))
+            .route(
+                &format!("{base}/{{cron}}/instances/{{instance}}/stop"),
+                post(instance),
+            );
+    }
+    app
+}
+
+fn guid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
+pub(super) fn valid_trigger(trigger: &str, id: i64) -> bool {
+    trigger
+        .rsplit_once('-')
+        .is_some_and(|(key, task)| guid(key) && task == id.to_string())
+}
+fn validation(source: &str, keys: Value, msg: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        PanelJson(
+            json!({"statusCode":400,"error":"Bad Request","message":"Validation failed",
+        "validation":{(source):{"source":source,"keys":keys,"message":msg}}}),
+        ),
+    )
+        .into_response()
+}
+async fn batch(
+    Extension(control): Extension<Control>,
+    Extension(writer): Extension<Writer>,
+    Extension(body): Extension<Input>,
+    Extension(en): Extension<bool>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    let Some(items) = body.0.as_array() else {
+        return validation("body", json!([""]), "\"value\" must be an array");
+    };
+    if items.is_empty() {
+        return validation(
+            "body",
+            json!([""]),
+            "\"value\" does not contain 1 required value(s)",
+        );
+    }
+    let mut ids = Selection::new();
+    for (i, item) in items.iter().enumerate() {
+        let Some(id) = item
+            .as_i64()
+            .or_else(|| item.as_str()?.trim().parse().ok())
+            .filter(|id| *id > 0 && *id <= 9007199254740991)
+        else {
+            return validation(
+                "body",
+                json!([i.to_string()]),
+                &format!("\"[{i}]\" must be a number"),
+            );
+        };
+        ids.insert(id);
+    }
+    let action = if uri.path().ends_with("/run") {
+        Action::Submit(writer, ids)
+    } else {
+        let key = if let Some(header) = headers.get("idempotency-key") {
+            let text = header.to_str().unwrap_or("");
+            if !guid(text) {
+                return validation(
+                    "headers",
+                    json!(["idempotency-key"]),
+                    "\"idempotency-key\" must be a valid GUID",
+                );
+            }
+            Some(text.to_owned())
+        } else {
+            None
+        };
+        Action::Stop(writer, ids, None, key, en)
+    };
+    control.execute(action).await
+}
+
+async fn instance(
+    Extension(control): Extension<Control>,
+    Extension(writer): Extension<Writer>,
+    Extension(en): Extension<bool>,
+    Path((cron, instance)): Path<(i64, i64)>,
+) -> Response {
+    control
+        .execute(Action::Stop(
+            writer,
+            Selection::from([cron]),
+            Some(instance),
+            None,
+            en,
+        ))
+        .await
+}
+
+#[test]
+fn manual_trigger_ids_are_bound_to_one_task() {
+    let id = "00000000-0000-4000-8000-000000000000-17";
+    assert!(valid_trigger(id, 17));
+    assert!(!valid_trigger(id, 7));
+    assert!(!valid_trigger("../bad-17", 17));
+}
