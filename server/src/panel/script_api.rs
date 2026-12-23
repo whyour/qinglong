@@ -135,6 +135,10 @@ pub(crate) fn start(
         .ok_or("invalid panel database")?;
     hooks(&root, data)?;
     let (listener, access) = bind(&base.join(".qlapi"))?;
+    // The shell maintenance socket is private to the panel owner. Keep the
+    // QLAPI allow-list and the HTTP authentication boundary independent.
+    let (local, owner) = bind(&base.join(".ql-maintenance"))?;
+    let maintenance = super::operations::system::maintenance(db.clone(), owner);
     let app = Router::new()
         .merge(native::routes())
         .merge(data::routes(&db))
@@ -149,7 +153,12 @@ pub(crate) fn start(
         ))
         .layer(middleware::from_fn(guard))
         .with_state(db);
-    Ok(async move { axum::serve(listener, app).await })
+    Ok(async move {
+        tokio::select! {
+            result = async { axum::serve(listener, app).await } => result,
+            result = async { axum::serve(local, maintenance).await } => result,
+        }
+    })
 }
 
 #[cfg(test)]

@@ -6,59 +6,14 @@ const os = require('node:os');
 const { execFileSync, spawnSync } = require('node:child_process');
 const { writeManifest } = require('../helpers/upgrade-fixture.cjs');
 
-test('both static publication steps supply a token as the HTTPS password and reject missing credentials', () => {
+test('the new panel cannot overwrite legacy Node static snapshots', () => {
   const workflow = require('js-yaml').load(
     fs.readFileSync('.github/workflows/build-docker-image.yml', 'utf8'),
   );
-  for (const name of [
-    'copy to static repo',
-    'publish verified upgrade download sizes',
-  ]) {
-    const step = workflow.jobs['build-static'].steps.find(
-      (step) => step.name === name,
-    );
-    assert.equal(step.env.STATIC_TOKEN, '${{ secrets.API_TOKEN }}');
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ql-static-auth-'));
-    try {
-      // Capture the real workflow command's argv, without contacting any remote.
-      for (const program of ['bash', 'node']) {
-        fs.writeFileSync(
-          path.join(tmp, program),
-          '#!/bin/sh\nprintf "%s\\n" "$@" > "$QA_ARGS"\n',
-          { mode: 0o755 },
-        );
-      }
-      const argsFile = path.join(tmp, 'args');
-      const env = {
-        PATH: tmp,
-        QA_ARGS: argsFile,
-        STATIC_TOKEN: 'fixture-secret',
-        GITHUB_REPO: 'github.com/fixture/static',
-        GITHUB_BRANCH: 'develop',
-        GITHUB_REF_TYPE: 'branch',
-        GITHUB_SHA: 'a'.repeat(40),
-      };
-      const result = spawnSync('/bin/bash', ['-euc', step.run], {
-        env,
-        encoding: 'utf8',
-      });
-      assert.equal(result.status, 0, result.stderr);
-      const remote = fs.readFileSync(argsFile, 'utf8').split('\n')[1];
-      const url = new URL(remote);
-      assert.equal(url.username, 'x-access-token');
-      assert.equal(url.password, env.STATIC_TOKEN);
-      fs.unlinkSync(argsFile);
-      assert.notEqual(
-        spawnSync('/bin/bash', ['-euc', step.run], {
-          env: { ...env, STATIC_TOKEN: '' },
-        }).status,
-        0,
-      );
-      assert.equal(fs.existsSync(argsFile), false);
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
-  }
+  assert.doesNotMatch(
+    JSON.stringify(workflow),
+    /publish-static|publish-upgrade-info/,
+  );
 });
 
 test('static mirror receives complete orphan snapshots of each requested branch and reports rejection', (t) => {
@@ -103,30 +58,17 @@ test('static mirror receives complete orphan snapshots of each requested branch 
   );
 });
 
-test('mirror jobs select the built branch, retain hidden artifacts and propagate failures', () => {
-  const yaml = require('js-yaml');
-  const workflow = yaml.load(
+test('manual static mirror jobs select existing refs only', () => {
+  const workflow = require('js-yaml').load(
     fs.readFileSync('.github/workflows/build-docker-image.yml', 'utf8'),
   );
-  for (const name of ['static_gitlab']) {
-    const job = workflow.jobs[name],
-      step = job.steps.find((step) => step.run);
-    assert.equal(job.needs, 'build-static');
-    assert.equal(step.env.STATIC_BRANCH, '${{ github.ref_name }}');
-    assert.equal(step.env.STATIC_REF_TYPE, '${{ github.ref_type }}');
-    assert.match(step.run, /set -euo pipefail/);
-    assert.match(step.run, /bash scripts\/sync-static.sh.*"\$STATIC_BRANCH"/);
-    assert.doesNotMatch(step.run, /warning|set \+e|--depth/);
+  for (const name of ['sync-existing-static', 'verify-existing-static-gitee']) {
+    assert.match(
+      workflow.jobs[name].if,
+      /workflow_dispatch.*inputs.static_sync_only/,
+    );
+    assert.equal(workflow.jobs[name].needs, undefined);
   }
-  const publish = workflow.jobs['build-static'].steps.find(
-    (step) => step.name === 'copy to static repo',
-  );
-  assert.equal(publish.env.GITHUB_REF_TYPE, '${{ github.ref_type }}');
-  assert.match(publish.run, /bash scripts\/publish-static.sh/);
-  assert.match(
-    fs.readFileSync('scripts/publish-static.sh', 'utf8'),
-    /cp -a static\/\./,
-  );
 });
 
 test('version static snapshots retain a matching branch and Git tag on all three remotes', (t) => {
@@ -218,16 +160,5 @@ test('static backfill uses existing snapshots and skips all source, build and im
   assert.match(sync.run, /bash scripts\/sync-static.sh/);
   assert.doesNotMatch(sync.run, /publish-static|docker|pub.sh/);
   assert.equal(workflow.jobs.code_gitlab, undefined);
-  for (const name of ['validate', 'build-static'])
-    assert.match(workflow.jobs[name].if, /!inputs.static_sync_only/);
-  // Downstream jobs require the skipped build; none bypass dependency failures.
-  for (const name of [
-    'static_gitlab',
-    'verify-static-gitee',
-    'build-alpine',
-    'build-debian',
-  ]) {
-    assert.equal(workflow.jobs[name].needs, 'build-static');
-    assert.doesNotMatch(workflow.jobs[name].if || '', /always\(/);
-  }
+  assert.match(workflow.jobs.build.if, /!inputs.static_sync_only/);
 });

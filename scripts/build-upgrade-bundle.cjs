@@ -1,5 +1,4 @@
 const fs = require('node:fs/promises');
-const { Worker } = require('node:worker_threads');
 const { execFileSync } = require('node:child_process');
 const assert = require('node:assert/strict');
 const path = require('node:path');
@@ -22,35 +21,27 @@ async function normalizeModes(directory) {
   }
 }
 
-// Emulated ARMv7 can spend the whole probe deadline starting a second
-// Node process. Use a fresh module cache for each build tree. The installer
-// still verifies downloaded payloads in a separate process.
-async function checkBuildDependencies(source, target) {
-  if (bundle.targetKey(target) !== 'linux-armv7-musl') {
-    return bundle.smokeDependencies(source);
+async function checkScriptModules(source) {
+  for (const name of ['nodemailer', 'undici']) {
+    const mod = path.join(source, 'node_modules', name);
+    await fs.access(path.join(mod, 'package.json'));
+    require(mod);
   }
-  await new Promise((resolve, reject) => {
-    const worker = new Worker(bundle.dependencyProbe, {
-      eval: true,
-      workerData: { source },
-      execArgv: [],
-      env: { ...process.env, NODE_PATH: '', NODE_OPTIONS: '' },
-    });
-    let verified = false;
-    const timer = setTimeout(() => {
-      reject(new Error('ARMv7 dependency probe timed out'));
-      void worker.terminate();
-    }, 30000);
-    worker.once('message', (value) => {
-      verified = value === 42;
-    });
-    worker.once('error', reject);
-    worker.once('exit', (code) => {
-      clearTimeout(timer);
-      if (code === 0 && verified) resolve();
-      else reject(new Error('ARMv7 dependency probe did not verify SQLite'));
-    });
-  });
+  for (const db of ['ip2region.db', 'ipv6wry.db']) {
+    assert.ok(
+      (await fs.stat(path.join(source, 'node_modules/ip2region/data', db)))
+        .size > 0,
+    );
+  }
+  for (const name of [
+    'back',
+    'node_modules/sqlite3',
+    'node_modules/pm2',
+    'node_modules/sequelize',
+    'node_modules/@grpc',
+  ]) {
+    await assert.rejects(fs.lstat(path.join(source, name)), { code: 'ENOENT' });
+  }
 }
 
 async function buildBundle(root, output) {
@@ -60,7 +51,8 @@ async function buildBundle(root, output) {
   if (process.platform !== 'linux')
     throw new Error('Release bundles must be built and probed on Linux');
   const build = await verifyUpgrade(root, path.join(root, 'static'));
-  await checkBuildDependencies(root, target);
+  assert.equal(build.panel, 'rust');
+  await checkScriptModules(root);
   await fs.mkdir(output, { recursive: true });
   const workspace = await fs.mkdtemp(path.join(output, '.bundle-'));
   try {
@@ -68,17 +60,16 @@ async function buildBundle(root, output) {
     const source = path.join(payload, 'source'),
       staticRoot = path.join(payload, 'static');
     await fs.mkdir(source, { recursive: true });
-    const excluded = new Set([
-      '.git',
-      '.tmp',
-      '.env',
-      'data',
-      'static',
-      'output',
-      'node_modules',
-    ]);
-    for (const name of await fs.readdir(root)) {
-      if (excluded.has(name)) continue;
+    // Never include the mutable volume, the Python prefix, repo or a second ELF.
+    for (const name of [
+      'shell',
+      'sample',
+      'tsconfig.json',
+      'package.json',
+      'pnpm-lock.yaml',
+      'version.yaml',
+      'LICENSE',
+    ]) {
       await fs.cp(path.join(root, name), path.join(source, name), {
         recursive: true,
         verbatimSymlinks: true,
@@ -97,6 +88,7 @@ async function buildBundle(root, output) {
     await normalizeModes(staticRoot);
     const manifest = {
       format: 2,
+      panel: 'rust',
       sourceCommit: build.sourceCommit,
       version: JSON.parse(
         await fs.readFile(path.join(root, 'package.json'), 'utf8'),
@@ -146,9 +138,9 @@ async function buildBundle(root, output) {
     const archived = await verifyUpgrade(extracted.source, extracted.static);
     let rustUpgrade;
     const native = 'build/qinglong-runtime-shadow';
-    if (build.rustUpgrade || build.files[native]) {
+    {
       // The uploaded artifact must run after tar round-trip, with the
-      // identical Node executable that verified the SQLite bindings.
+      // same script runtime, target and SQLite engine.
       const key = bundle.targetKey(target);
       assert.deepEqual(archived.rustUpgrade, {
         format: 1,
@@ -178,8 +170,8 @@ async function buildBundle(root, output) {
         backendSha256: archived.files[native],
       };
     }
-    await checkBuildDependencies(extracted.source, target);
-    console.log('Archived production dependencies and SQLite verified');
+    await checkScriptModules(extracted.source);
+    console.log('Archived script dependencies and native SQLite verified');
     const bytes = await fs.readFile(path.join(output, filename));
     const record = {
       format: 2,
@@ -202,7 +194,7 @@ async function buildBundle(root, output) {
     await fs.rm(workspace, { recursive: true, force: true });
   }
 }
-module.exports = { buildBundle, normalizeModes, checkBuildDependencies };
+module.exports = { buildBundle, normalizeModes, checkScriptModules };
 if (require.main === module)
   buildBundle(process.argv[2] || '/ql', process.argv[3] || '/out').catch(
     (e) => {

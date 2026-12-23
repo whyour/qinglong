@@ -1,30 +1,33 @@
-// Run in the target image against a clean git archive and frozen production deps.
+// Build from the final, already verified target image. Packaging tools live outside /ql.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { execFileSync } = require('node:child_process');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const root = process.cwd();
-const { verifyUpgrade } = require(path.join(
-  root,
-  'cli/src/internal/maintenance/upgradeArtifacts.cjs',
-));
-const { collectBuildFiles } = require(path.join(
-  root,
-  'docker/build-manifest.cjs',
-));
-const { buildBundle } = require(path.join(
-  root,
-  'scripts/build-upgrade-bundle.cjs',
-));
+const { collectBuildFiles } = require('./docker/build-manifest.cjs');
+const { buildBundle } = require('./scripts/build-upgrade-bundle.cjs');
 
 async function packageNativeBundle() {
   const assets = path.join(root, 'static');
-  const manifest = await verifyUpgrade(root, assets);
-  assert.equal(manifest.sourceCommit, process.env.QL_RUST_SOURCE_COMMIT);
+  const manifest = {
+    version: 1,
+    panel: 'rust',
+    dirty: false,
+    sourceCommit: process.env.QL_RUST_SOURCE_COMMIT,
+    lockfileSha256: createHash('sha256')
+      .update(fs.readFileSync('pnpm-lock.yaml'))
+      .digest('hex'),
+  };
+  assert.match(manifest.sourceCommit, /^[a-f0-9]{40}$/);
   const name = 'build/qinglong-runtime-shadow';
   const executable = path.join(assets, name);
-  fs.copyFileSync('/native', executable, fs.constants.COPYFILE_EXCL);
+  fs.mkdirSync(path.dirname(executable));
+  fs.copyFileSync(
+    'bin/qinglong-server',
+    executable,
+    fs.constants.COPYFILE_EXCL,
+  );
   fs.chmodSync(executable, 0o755);
   const slots = execFileSync(executable, ['--cron-slots'], {
     input: '{"schedule":"0 * * * * *","after":1704067200000,"count":1}\n',
@@ -51,8 +54,8 @@ async function packageNativeBundle() {
       .digest('hex'),
   };
   const files = collectBuildFiles(assets);
-  // Never refresh the checksums of pre-existing UI or backend files.
-  assert.deepEqual(files, { ...manifest.files, [name]: files[name] });
+  assert.ok(files['dist/index.html'] && files[name]);
+  assert.ok(!files['build/app.js']);
   fs.writeFileSync(
     path.join(assets, 'build-info.json'),
     JSON.stringify({ ...manifest, files, rustUpgrade }, null, 2) + '\n',

@@ -78,12 +78,19 @@ fn denied() -> Response {
 enum Authority {
     Panel(Verified),
     Reset(SystemReset),
+    Local(crate::panel::script_api::Access),
 }
 
 impl Authority {
     fn account(&self, db: &Connection) -> rusqlite::Result<Option<Value>> {
         match self {
             Self::Panel(session) => active_account(db, session),
+            Self::Local(owner) => {
+                if !owner.live() {
+                    return Ok(None);
+                }
+                crate::panel::account::current_record(db, "keyv:authInfo")
+            }
             Self::Reset(reset) => {
                 let Some(apps) = crate::panel::account::current_record(db, "keyv:apps")? else {
                     return Ok(None);
@@ -135,6 +142,50 @@ impl Admin {
         })).await?
     }
 }
+// This router is mounted exclusively on the owner-only Unix listener.
+// It accepts no paths, source URLs, credentials or commands from the client.
+pub(in crate::panel) fn maintenance(
+    db: Database,
+    owner: crate::panel::script_api::Access,
+) -> axum::Router {
+    use axum::{Router, routing::post};
+    let mut router = Router::new();
+    for action in ["update", "status", "system", "reload", "data"] {
+        let db = db.clone();
+        let owner = owner.clone();
+        router = router.route(
+            &format!("/{action}"),
+            post(move || async move {
+                if !owner.live() {
+                    return denied();
+                }
+                let Some(dir) = db.path.parent().and_then(Path::parent) else {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                };
+                let admin = Admin {
+                    root: std::env::var_os("QL_DIR")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| dir.to_owned()),
+                    data: dir.to_owned(),
+                    database: db.path.clone(),
+                    authority: Authority::Local(owner),
+                    en: std::env::var("QL_LANG").as_deref() == Ok("en"),
+                };
+                let (route, payload) = match action {
+                    "status" => ("update-status", json!({})),
+                    "update" => ("update", json!({})),
+                    "reload" => ("reload", json!({})),
+                    kind => ("reload", json!({"type":kind})),
+                };
+                update::execute(&admin, route, &payload)
+                    .await
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+            }),
+        );
+    }
+    router
+}
+
 pub(super) async fn handle(db: Database, request: Request) -> Response {
     let authority = if let Some(session) = request.extensions().get::<Verified>() {
         Authority::Panel(session.clone())

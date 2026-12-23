@@ -92,7 +92,6 @@ pub(super) fn publish(
     }
     if super::production::enabled()
         && crate::bootstrap::enabled()
-        && !super::production::returning()
         && std::env::var_os("QL_RUST_CROND_DIR").is_some()
         && super::spool::portable(task)
     {
@@ -457,7 +456,7 @@ pub(super) async fn pump(
     tx.prepare_cached("DELETE FROM CronConcurrencyWaiters WHERE owner=?1 AND NOT EXISTS(SELECT 1 FROM CronTriggers
  WHERE id=trigger_id AND state='queued' AND COALESCE(stop_requested,0)=0)")?.execute([owner])?;
     let mut ready = ready_waiters(&tx, now())?;
-    if super::production::enabled() && !super::production::returning() {
+    if super::production::enabled() {
         promote_waiter(&mut ready, view.free, owner);
         spread_periods(&mut ready, view.free, owner);
     }

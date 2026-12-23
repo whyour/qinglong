@@ -9,9 +9,9 @@ function run(t, commands) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ql rust '));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(root, 'static/build'), { recursive: true });
-  fs.writeFileSync(path.join(root, 'static/build/token.js'), '');
+  fs.mkdirSync(path.join(root, 'bin'));
   fs.writeFileSync(
-    path.join(root, 'static/build/qinglong-runtime-shadow'),
+    path.join(root, 'bin/qinglong-server'),
     `#!/usr/bin/env bash
 set -eu
 case "$1" in
@@ -95,15 +95,15 @@ test('failed, empty or unsafe CLI output cannot reuse stale credentials or invok
   );
 });
 
-test('rollback selects the original token helper', (t) => {
+test('stale rollback flags cannot redirect token creation to Node', (t) => {
   assert.equal(
     run(
       t,
       `
     QL_RUST_ROLLBACK=1 create_token
-    [[ $__ql_token__ == old && ! -e $dir_root/calls ]]
+    [[ $__ql_token__ == fresh && -e $dir_root/calls ]]
   `,
     ),
-    true,
+    false,
   );
 });

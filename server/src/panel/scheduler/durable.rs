@@ -6,10 +6,10 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::{collections::BTreeMap, env};
 
 pub(super) fn enabled() -> bool {
-    env::var("QL_RUST_DURABLE").as_deref() == Ok("1")
+    super::production::enabled()
 }
 pub(super) fn initialize(db: &Connection, all: bool) -> Result<()> {
-    let configured = env::var_os("QL_RUST_CRON_HANDOFF").is_some();
+    let configured = super::production::enabled();
     let exists: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='RustCronTransfer')",
         [],
@@ -166,7 +166,6 @@ pub(super) fn boot(tx: &Transaction, owner: &str) -> Result<()> {
 #[derive(Default)]
 pub(super) struct Resume {
     pub(super) slots: BTreeMap<(i64, usize), (String, i64, i64)>,
-    pub(super) boundary: Option<i64>,
 }
 impl Resume {
     pub(super) fn read(tx: &Transaction, initial: bool) -> Result<Self> {
@@ -181,22 +180,10 @@ impl Resume {
             .collect::<rusqlite::Result<_>>()?;
         // Even the removal of disabled rules rolls back on a rejected snapshot.
         tx.execute("DELETE FROM RustCronCursors", [])?;
-        let boundary = if initial {
-            let since = tx
-                .query_row(
-                    "SELECT since FROM RustCronTransfer WHERE id=1 AND phase='withdrawing'",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()?;
+        if initial {
             tx.execute("UPDATE RustCronTransfer SET phase='active' WHERE id=1", [])?;
-            // Standalone startup also fences crond. Its persistent fencing
-            // timestamp is not the start of a live scheduler handoff.
-            since.filter(|_| env::var("QL_RUST_CRON_HANDOFF").as_deref() == Ok("node"))
-        } else {
-            None
-        };
-        Ok(Self { slots, boundary })
+        }
+        Ok(Self { slots })
     }
 }
 pub(super) fn save(tx: &Transaction, task: &Task, index: usize, next: i64, tz: &str) -> Result<()> {

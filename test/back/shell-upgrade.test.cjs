@@ -76,6 +76,11 @@ async function fixture(t, options = {}) {
   const packageJson = '{"version":"2.22.0"}';
   for (const target of [root, source]) {
     write(target, 'shell/update.sh', fs.readFileSync('shell/update.sh'));
+    write(
+      target,
+      'shell/panel-update.sh',
+      fs.readFileSync('shell/panel-update.sh'),
+    );
     write(target, 'shell/upgrade.cjs', fs.readFileSync('shell/upgrade.cjs'));
     write(
       target,

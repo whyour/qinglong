@@ -95,7 +95,7 @@ if ! grep -qE '^::1[[:space:]]+.*localhost' /etc/hosts 2>/dev/null; then
 fi
 
 # 自定义用户（非 qinglong/root）可能 HOME 为空或不可写
-# 修正 HOME 确保 npm/pip/pm2 等工具有可用的缓存目录
+# 修正 HOME 确保 npm/pip 等工具有可用的缓存目录
 if [ ! -w "$HOME" ]; then
   mkdir -p "$QL_DIR/.tmp"
   export HOME="$QL_DIR/.tmp"
@@ -107,107 +107,52 @@ ensure_ql_permissions
 log_with_style "INFO" "🚀  1. 检测配置文件..."
 load_ql_envs
 export_ql_envs
-# The standalone panel owns the HTTP socket and the native timer.
-if [[ ${QL_RUST_PANEL:-} == 1 ]]; then
-  export QL_RUST_STARTUP=1
-  [[ -n ${JWT_SECRET:-} ]] || { echo "Set JWT_SECRET for the standalone panel" >&2; exit 1; }
+# Capture the logical boot once. Native upgrades re-exec without changing it.
+export QL_RUST_START_AT="$(date +%s)000"
+export QL_RUST_BOOT_ID="${QL_RUST_BOOT_ID:-$(cat /proc/sys/kernel/random/boot_id)-$(awk '{print $22}' /proc/1/stat)}"
+. "$dir_shell/env.sh"
+import_config "$@"
+fix_config
+export_ql_envs
+export QL_DATA_DIR="$dir_data" QlBaseUrl="$ql_base_url"
+unset QL_RUST_ROLLBACK QL_RUST_PARENT_PID QL_RUST_CRON_HANDOFF QL_RUST_STARTUP QL_RUST_SCHEDULER QL_RUST_CRON_IDS
+export QL_RUST_BIN="$QL_DIR/bin/qinglong-server" QL_RUST_PANEL=1
+mkdir -p "$dir_config/.rust-scheduler" "$dir_db" || exit 1
+
+# QL_SCHEDULER=system selects crond pulses. Rust owns admission in both modes.
+if [[ ${QL_SCHEDULER:-} == system ]]; then
+  export QL_RUST_CROND_DIR="${QL_RUST_CROND_DIR:-$(readlink -f /etc/crontabs)}"
+  [[ -d $QL_RUST_CROND_DIR ]] && command -v crond >/dev/null || {
+    echo "Missing BusyBox crond or spool" >&2
+    exit 1
+  }
 fi
-# Opt-in only. The foreground Rust child owns the existing BusyBox spool.
-# Keep the logical boot identity across PM2 worker and scheduler restarts.
-if [[ ${QL_RUST_STARTUP:-} == 1 && ${QL_RUST_ROLLBACK:-} == 1 ]]; then
-  echo "Select either native startup or rollback" >&2
-  exit 1
-fi
-if [[ ${QL_RUST_STARTUP:-} == 1 || ( ${QL_RUST_ROLLBACK:-} == 1 && -d "$dir_config/.rust-scheduler" ) ]]; then
-  # Explicit paths and existing installations take precedence over the package.
-  if [[ -z ${QL_RUST_BIN:-} && ! -x $QL_DIR/bin/qinglong-runtime-shadow && -x $QL_DIR/static/build/qinglong-runtime-shadow ]]; then
-    export QL_RUST_BIN="$QL_DIR/static/build/qinglong-runtime-shadow"
+
+# Create the signing key once, without overwriting a concurrent first start.
+# Keep it outside the config and script trees and out of diagnostic output.
+if [[ -z ${JWT_SECRET:-} ]]; then
+  key="$dir_data/.panel-jwt"
+  if [[ ! -e "$key" && ! -L "$key" ]]; then
+    (
+      umask 077
+      tmp=$(mktemp "$dir_data/.jwt.XXXXXXXX") || exit 1
+      trap 'rm -f "$tmp"' EXIT
+      openssl rand -hex 48 > "$tmp" || exit 1
+      ln -T "$tmp" "$key" 2>/dev/null || [[ -f "$key" ]]
+    ) || exit 1
   fi
-  export QL_RUST_BIN="${QL_RUST_BIN:-$QL_DIR/bin/qinglong-runtime-shadow}"
-  [[ $QL_RUST_BIN = /* && -x $QL_RUST_BIN ]] || { echo "Missing Rust scheduler binary" >&2; exit 1; }
-  # A mounted executable may require a loader absent in the Node image.
-  # Fail before starting PM2 or either scheduler on an incompatible rollback.
-  if [[ ${QL_RUST_ROLLBACK:-} == 1 ]]; then
-    "$QL_RUST_BIN" --upgrade-probe >/dev/null || {
-      echo "Rust rollback binary failed its startup probe. Check architecture, libc and runtime libraries." >&2
+  [[ ! -L "$key" && -f "$key" && $(stat -c '%a:%u:%s' "$key") == "600:$(id -u):97" ]] &&
+    IFS= read -r JWT_SECRET < "$key" && [[ $JWT_SECRET =~ ^[a-f0-9]{96}$ ]] || {
+      echo "Invalid stored signing key" >&2
       exit 1
     }
-  fi
-  export QL_RUST_START_AT="$(date +%s)000"
-  export QL_RUST_BOOT_ID="${QL_RUST_BOOT_ID:-$(cat /proc/sys/kernel/random/boot_id)-$(awk '{print $22}' /proc/1/stat)}"
-  if [[ ${QL_SCHEDULER:-} == system ]] || { [[ -z ${QL_SCHEDULER:-} ]] && command -v crond >/dev/null; }; then
-    export QL_RUST_CROND_DIR="${QL_RUST_CROND_DIR:-$(readlink -f /etc/crontabs)}"
-    [[ -d $QL_RUST_CROND_DIR ]] && command -v crond >/dev/null || { echo "Missing BusyBox crond or spool" >&2; exit 1; }
-  fi
-  if [[ ${QL_RUST_STARTUP:-} == 1 ]]; then
-    mkdir -p "$dir_config" || exit 1
-    export QL_SCHEDULER=node
-    mkdir -p "$dir_config/.rust-scheduler" || exit 1
-  fi
-elif [[ -e "$dir_config/.rust-scheduler" ]]; then
-  echo "Persistent Rust ownership. Restore the scheduler configuration before starting." >&2
-  exit 1
-fi
-. $dir_shell/env.sh
-import_config "$@"
-# Imported legacy config must not start a second dispatcher.
-if [[ ${QL_RUST_STARTUP:-} == 1 ]]; then
-  export QL_SCHEDULER=node
-fi
-fix_config
-
-if [[ ${QL_RUST_PANEL:-} == 1 ]]; then
-  export QL_RUST_SCHEDULER=native QL_RUST_CRON_IDS=all
-  export QL_RUST_DURABLE=1 QL_RUST_CRON_HANDOFF=standalone
-  export QL_DATA_DIR="$dir_data" QlBaseUrl="$ql_base_url"
-  unset QL_RUST_PARENT_PID
-  exec "$QL_RUST_BIN" --http "$dir_db/database.sqlite" "$BACK_PORT"
-  exit 1
-fi
-
-log_with_style "INFO" "⚙️  2. 启动 pm2 服务..."
-# On a fresh rollback, startOrGracefulReload itself starts the daemon.
-# Keep existing PM2 state and normal container startup on the original path.
-if [[ ${QL_RUST_ROLLBACK:-} == 1 && -d "$dir_config/.rust-scheduler" && ! -e "${PM2_HOME:-$HOME/.pm2}" ]]; then
-  reload_pm2 --cold-rollback
-else
-  pm2 l &>/dev/null || log_with_style "WARN" "PM2 初始化可能失败，将在启动时尝试使用备用方案"
-  reload_pm2
+  export JWT_SECRET
 fi
 
 if [[ $AutoStartBot == true ]]; then
-  log_with_style "INFO" "🤖  3. 启动 bot..."
   nohup ql bot >"$dir_log/bot.log" 2>&1 &
 fi
-
 if [[ $EnableExtraShell == true ]]; then
-  log_with_style "INFO" "🛠️  4. 执行自定义脚本..."
   nohup ql extra >"$dir_log/extra.log" 2>&1 &
 fi
-
-log_with_style "SUCCESS" "🎉  容器启动成功!"
-
-# 自动检测调度模式：有 crond 二进制 → system 模式，否则 node 模式
-if [ -z "$QL_SCHEDULER" ]; then
-  if command -v crond &>/dev/null; then
-    export QL_SCHEDULER="system"
-  else
-    export QL_SCHEDULER="node"
-  fi
-fi
-
-if [ "$QL_SCHEDULER" = "system" ] && [[ ${QL_RUST_STARTUP:-} != 1 ]]; then
-  # Native replay and the Node registration ACK precede daemon activation.
-  if [[ ${QL_RUST_ROLLBACK:-} == 1 ]]; then
-    while [[ -e "$dir_config/.rust-scheduler" ]]; do sleep 0.1; done
-  fi
-  if [[ -n ${QL_RUST_CROND_DIR:-} ]]; then
-    crond -f -c "$QL_RUST_CROND_DIR" > /dev/null
-  else
-    crond -f > /dev/null
-  fi
-else
-  tail -f /dev/null
-fi
-
-exec "$@"
+exec "$QL_RUST_BIN" --http "$dir_db/database.sqlite" "$BACK_PORT"

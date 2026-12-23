@@ -193,9 +193,16 @@ async function verifyPayload(selected, manifest, target) {
     manifest.lockfileSha256
   )
     throw new Error('Platform bundle lockfile mismatch');
-  await fs.access(
-    path.join(selected.source, 'node_modules/sqlite3/package.json'),
-  );
+  if (manifest.panel === 'rust') {
+    await fs.access(
+      path.join(selected.static, 'build/qinglong-runtime-shadow'),
+    );
+    await fs.access(path.join(selected.source, 'shell/preload/script-api.cjs'));
+  } else {
+    await fs.access(
+      path.join(selected.source, 'node_modules/sqlite3/package.json'),
+    );
+  }
 }
 
 // Shared by the isolated installer process and the ARMv7 build worker.

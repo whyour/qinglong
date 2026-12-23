@@ -50,7 +50,7 @@ struct Sessions {
     validation: Arc<Validation>,
 }
 
-pub(super) fn router(db: Database, native: bool) -> Result<Router, Box<dyn Error>> {
+pub(super) fn router(db: Database) -> Result<Router, Box<dyn Error>> {
     let secret = env::var("JWT_SECRET")?;
     if secret.is_empty() || secret.contains("-----BEGIN ") {
         return Err("panel mode requires a symmetric JWT_SECRET".into());
@@ -71,20 +71,17 @@ pub(super) fn router(db: Database, native: bool) -> Result<Router, Box<dyn Error
         key: Arc::new(DecodingKey::from_secret(secret.as_bytes())),
         validation: Arc::new(validation),
     };
-    let prefix = if native { "/api" } else { "/panel/v1" };
+    let prefix = "/api";
     let mut routes = Router::new()
         .route(&format!("{prefix}/apps"), get(apps))
         .route(&format!("{prefix}/user"), get(profile))
         .route(&format!("{prefix}/user/ip-blacklist"), get(blacklist))
         .route(&format!("{prefix}/user/notification"), get(notification))
         .route(&format!("{prefix}/crons/views"), get(views));
-    if native {
-        if env::var("QL_RUST_SCHEDULER").as_deref() == Ok("native") {
-            routes = routes.merge(scheduler::routes());
-        }
-        if crate::bootstrap::enabled() {
-            routes = routes.merge(operations::routes(store.clone()));
-        }
+    {
+        routes = routes
+            .merge(scheduler::routes())
+            .merge(operations::routes(store.clone()));
         let login = account::LoginState::create(&secret);
         let token = get(applications::issue).route_layer(middleware::from_fn_with_state(
             initialization::Gate::new(store.clone()),
@@ -95,7 +92,7 @@ pub(super) fn router(db: Database, native: bool) -> Result<Router, Box<dyn Error
             .delete(applications::edit);
         routes = routes
             .merge(scripts::routes(&db))
-            .merge(health::routes(&db))
+            .merge(health::routes())
             .merge(data::routes(&db))
             .route("/api/auth/token", token.clone())
             .route("/open/auth/token", token.clone())
@@ -162,24 +159,17 @@ pub(super) fn router(db: Database, native: bool) -> Result<Router, Box<dyn Error
             .route("/api/user/two-factor/active", put(account::activate))
             .route("/api/user/two-factor/deactivate", put(account::deactivate))
             .layer(Extension(login));
-    } else {
-        routes = routes.route(
-            "/panel/v1/session",
-            get(|| async { StatusCode::NO_CONTENT }),
-        );
     }
     let routes = routes.route_layer(middleware::from_fn_with_state(
         sessions.clone(),
         authenticate,
     ));
-    let routes = if native {
+    let routes = {
         let api = routes.layer(middleware::from_fn_with_state(
             Arc::new(tokio::sync::Semaphore::new(1)),
             account::validate_body,
         ));
         realtime::mount(api, sessions)
-    } else {
-        routes
     };
     Ok(routes.with_state(db))
 }

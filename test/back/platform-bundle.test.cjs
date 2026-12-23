@@ -10,7 +10,7 @@ const artifacts = require('../../shell/upgrade.cjs');
 test('ARMv7 build checks fresh dependencies for each tree and requires SQLite readback', async (t) => {
   const {
     checkBuildDependencies,
-  } = require('../../scripts/build-upgrade-bundle.cjs');
+  } = require('../../scripts/check-legacy-dependencies.cjs');
   const target = { platform: 'linux', arch: 'armv7', libc: 'musl' };
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ql-probe-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));

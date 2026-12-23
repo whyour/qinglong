@@ -3,11 +3,8 @@
 use super::{Result, Selection, Task, now, queue, receipts};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use std::{
-    env, fs, io,
-    os::{
-        fd::{AsRawFd, OwnedFd},
-        unix::net::UnixStream,
-    },
+    env, fs,
+    os::{fd::OwnedFd, unix::net::UnixStream},
     path::{Path, PathBuf},
     process::Stdio,
 };
@@ -20,7 +17,6 @@ use tokio::{
 pub(super) struct Paths {
     pub(super) db: PathBuf,
     pub(super) supervisor: PathBuf,
-    reporter: PathBuf,
     #[cfg(target_os = "linux")]
     bundle: Option<String>,
     pub(super) exits: PathBuf,
@@ -37,26 +33,16 @@ impl Paths {
         if db != database.canonicalize()? || env::var("DeployEnv").as_deref() == Ok("demo") {
             return Err("native scheduling not allowed for this data directory".into());
         }
-        // Only the legacy Python launcher needs files from the Node package.
-        let legacy = |name: &str| -> std::io::Result<PathBuf> {
-            let file = root.join(name);
-            if cfg!(target_os = "linux") && crate::bootstrap::enabled() {
-                Ok(file)
-            } else {
-                file.canonicalize()
-            }
-        };
-        let supervisor = legacy("shell/cron-command.py")?;
+        // Recognise an inherited supervisor when cancelling historical work.
+        let supervisor = root.join("shell/cron-command.py");
         let exits = db.parent().ok_or("invalid database")?.join("cron-exits");
         fs::create_dir_all(&exits)?;
         if !exits.symlink_metadata()?.is_dir() {
             return Err("invalid receipt directory".into());
         }
-        let reporter = legacy("back/shared/managedExit.cjs")?;
         Ok(Self {
             db,
             supervisor,
-            reporter,
             #[cfg(target_os = "linux")]
             bundle: super::supervisor::direct::bundle(),
             exits,
@@ -89,19 +75,11 @@ impl Gate {
                 params![self.id, self.identity], |r| r.get::<_, bool>(0)))
             .unwrap_or(false);
         let permit = allowed && self.deadline.is_none_or(|deadline| now() < deadline);
-        if let Some(mut input) = self.child.stdin.take() {
-            // The Python supervisor still uses a separate permission pipe.
-            if permit {
-                let _ = input.write_all(b"run\n").await;
-            }
-        } else {
-            // EOF seals the exact permission, leaving the read half open
-            // for the timestamp. A dropped gate also closes the socket.
-            if permit {
-                let _ = self.timing.write_all(b"run\n").await;
-            }
-            let _ = self.timing.shutdown().await;
+        // EOF seals the exact permission, leaving the read half open for the timestamp.
+        if permit {
+            let _ = self.timing.write_all(b"run\n").await;
         }
+        let _ = self.timing.shutdown().await;
         let sender = timings.sender.clone();
         children.spawn(async move {
             let mut stamp = [0; 13];
@@ -206,8 +184,7 @@ pub(super) fn bind(
     let (read, write) = UnixStream::pair()?;
     read.set_nonblocking(true)?;
     let timing = tokio::net::UnixStream::from_std(read)?;
-    let native = cfg!(target_os = "linux") && crate::bootstrap::enabled();
-    let mut log_path = if native && log.is_none() {
+    let mut log_path = if log.is_none() {
         scheduled_log(tx, task, id)?
     } else {
         None
@@ -222,7 +199,7 @@ pub(super) fn bind(
         None => task.command.clone(),
     };
     let marker = paths.exits.join(id);
-    let mut cmd = if native {
+    let mut cmd = {
         let mut cmd = Command::new("/proc/self/exe");
         #[cfg(target_os = "linux")]
         if let Some(stamp) = &paths.bundle {
@@ -233,17 +210,6 @@ pub(super) fn bind(
             .arg(std::process::id().to_string())
             .arg(marker)
             .arg("--native-report");
-        cmd
-    } else {
-        let mut cmd = Command::new("python3");
-        cmd.args(["-I", "-S"])
-            .arg(&paths.supervisor)
-            .arg(command)
-            .arg(std::process::id().to_string())
-            .arg(marker)
-            .arg("node")
-            .arg(&paths.reporter)
-            .arg("report-start");
         cmd
     };
     cmd.env("QL_TRIGGER_ID", id)
@@ -261,22 +227,7 @@ pub(super) fn bind(
             .env("QL_SUPERVISOR_LOG_BOUND", "1");
         log_path = Some(name);
     }
-    if native {
-        // Let std use posix_spawn where supported. A duplex socket avoids
-        // a second pipe and a pre_exec fork of the multi-threaded panel.
-        cmd.stdin(Stdio::from(OwnedFd::from(write)));
-    } else {
-        // SAFETY: dup2 and fcntl are async-signal-safe. The captured socket stays
-        // open through fork, and only its duplicate at descriptor 3 survives exec.
-        unsafe {
-            cmd.pre_exec(move || {
-                if libc::dup2(write.as_raw_fd(), 3) < 0 || libc::fcntl(3, libc::F_SETFD, 0) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
+    cmd.stdin(Stdio::from(OwnedFd::from(write)));
     let child = cmd.spawn()?;
     let pid = child.id().ok_or("supervisor launch failed")?;
     let identity = queue::identity(pid)?;

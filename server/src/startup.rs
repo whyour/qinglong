@@ -1,19 +1,13 @@
 //! Dispatch the selected process role before starting HTTP or the scheduler.
 use crate::http::probe as http_probe;
-use crate::panel::tasks::{detail, views};
-use crate::{
-    Database, TASK_COLUMNS, VIEW_COLUMNS, bootstrap, credentials, http, open, panel, password,
-};
-use axum::{Router, routing::get};
+use crate::{Database, TASK_COLUMNS, VIEW_COLUMNS, bootstrap, http, open, panel};
 use std::{
     env,
     error::Error,
-    fs::Permissions,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tokio::{net::UnixListener, sync::Semaphore};
+use tokio::sync::Semaphore;
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn tune_small_panel(cores: usize) {
@@ -51,8 +45,7 @@ pub fn main() -> Result<(), Box<dyn Error>> {
         println!("{report}");
         return Ok(());
     }
-    let standalone = bootstrap::enabled()
-        && env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--http"));
+    let standalone = env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--http"));
     // The main block_on thread owns the scheduler's non-Send SQLite state.
     // One worker keeps HTTP, timers and child notifications moving while a
     // scheduler transaction or a receipt publication waits for the filesystem.
@@ -106,16 +99,6 @@ async fn run_panel() -> Result<(), Box<dyn Error>> {
     {
         return panel::native::preview().map_err(|e| e.to_string().into());
     }
-    if let [mode, path, scope] = args.as_slice()
-        && mode == "--native-scheduler"
-    {
-        return panel::native::serve(
-            Path::new(path),
-            scope.to_str().ok_or("invalid task selection")?,
-        )
-        .await
-        .map_err(|e| e.to_string().into());
-    }
     if let [mode, path] = args.as_slice()
         && mode == "--recover-exits"
     {
@@ -142,27 +125,21 @@ async fn run_panel() -> Result<(), Box<dyn Error>> {
         }
         return Ok(());
     }
-    let (path, panel_mode, http_port) = match args.as_slice() {
-        [path] => (path, false, None),
-        [mode, path] if mode == "--panel" => (path, true, None),
-        [mode, path, port] if mode == "--http" => (
-            path,
-            true,
-            Some(port.to_str().ok_or("invalid port")?.parse::<u16>()?),
-        ),
-        _ => {
-            return Err(
-                "usage: qinglong-server [--panel] DATABASE | --http DATABASE PORT | --cron-slots | --native-scheduler DATABASE IDS | --recover-exits DATABASE | --execution-uuid | --init-apps DATABASE | --system-token DATABASE [--renew]".into(),
-            );
-        }
+    let [mode, path, port] = args.as_slice() else {
+        return Err("usage: qinglong-server --http DATABASE PORT".into());
     };
+    if mode != "--http" {
+        return Err("unknown command".into());
+    }
+    bootstrap::PANEL.get_or_init(|| ());
+    let port = port.to_str().ok_or("invalid port")?.parse::<u16>()?;
     let path = PathBuf::from(path);
     let drain = panel::native::draining();
     if drain {
-        panel::native::check_drain(&path, http_port.is_some()).map_err(|e| e.to_string())?;
+        panel::native::check_drain(&path, true).map_err(|e| e.to_string())?;
     }
     let mut maintenance = tokio::task::JoinSet::new();
-    let _volume = if bootstrap::enabled() && http_port.is_some() {
+    let _volume = {
         let guard =
             panel::operations::system::restore::acquire(&path).map_err(|e| e.to_string())?;
         if !drain {
@@ -173,9 +150,7 @@ async fn run_panel() -> Result<(), Box<dyn Error>> {
             panel::maintain_system_token(&path)
                 .map_err(|_| "could not publish the system token")?,
         );
-        Some(guard)
-    } else {
-        None
+        guard
     };
     let connection = open(&path)?;
     connection.prepare(&format!("SELECT {VIEW_COLUMNS} FROM CrontabViews LIMIT 0"))?;
@@ -185,96 +160,59 @@ async fn run_panel() -> Result<(), Box<dyn Error>> {
         path: path.clone(),
         slots: Arc::new(Semaphore::new(4)),
     };
-    if let Some(port) = http_port {
-        let native = env::var("QL_RUST_SCHEDULER").as_deref() == Ok("native");
-        let mut app = http::router(database.clone())?;
-        let (control, inbox) = panel::native::channel();
-        if native {
-            if bootstrap::enabled() {
-                let script_api = panel::script_api::start(database, control.clone())?;
-                maintenance.spawn(async move {
-                    if let Err(error) = script_api.await {
-                        eprintln!("script API stopped: {error}");
-                    }
-                });
-            }
-            app = app.layer(axum::Extension(control.clone()));
+    let mut app = http::router(database.clone())?;
+    let (control, inbox) = panel::native::channel();
+    let script_api = panel::script_api::start(database, control.clone())?;
+    maintenance.spawn(async move {
+        if let Err(error) = script_api.await {
+            eprintln!("script API stopped: {error}");
         }
-        let bind: std::net::IpAddr = if bootstrap::enabled() && !drain {
-            env::var("BIND_HOST")
-                .unwrap_or_else(|_| "0.0.0.0".into())
-                .parse()?
-        } else {
-            std::net::Ipv4Addr::LOCALHOST.into()
-        };
-        let listener = tokio::net::TcpListener::bind((bind, port)).await?;
-        let shutdown = shutdown_signal()?;
-        println!("{}", listener.local_addr()?);
-        let server = axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .with_graceful_shutdown(shutdown);
-        if native {
-            let selection = env::var("QL_RUST_CRON_IDS")?;
-            let scheduler = panel::native::run(&path, &selection, Some(inbox));
-            if drain {
-                // Only the outgoing jobs' loopback callbacks need HTTP.
-                return tokio::select! {
-                    result = scheduler => result.map_err(|e| e.to_string().into()),
-                    _ = async { server.await } => Err("interrupted legacy drain".into()),
-                };
-            }
-            tokio::try_join!(
-                async {
-                    if !bootstrap::enabled() {
-                        return server.await.map_err(|e| e.to_string());
-                    }
-                    // Dropping this branch on startup failure also aborts the
-                    // listener. A detached server must not outlive the panel.
-                    let mut serving = tokio::task::JoinSet::new();
-                    serving.spawn(async move { server.await });
-                    serving
-                        .join_next()
-                        .await
-                        .expect("one HTTP listener")
-                        .map_err(|e| e.to_string())?
-                        .map_err(|e| e.to_string())
-                },
-                async { scheduler.await.map_err(|e| e.to_string()) },
-                async {
-                    panel::upgrade::confirm(control)
-                        .await
-                        .map_err(|e| e.to_string())
-                }
-            )?;
-            panel::operations::system::restore::restart()?;
-        } else {
-            server.await?;
-        }
-        return Ok(());
-    }
-    let directory = tempfile::Builder::new()
-        .prefix("ql-shadow-")
-        .permissions(Permissions::from_mode(0o700))
-        .tempdir()?;
-    let socket = directory.path().join("api.sock");
-    let listener = UnixListener::bind(&socket)?;
-    let app = if panel_mode {
-        panel::router(database, false)?
-            .merge(password::router())
-            .merge(credentials::router()?)
+    });
+    app = app.layer(axum::Extension(control.clone()));
+    let bind: std::net::IpAddr = if !drain {
+        env::var("BIND_HOST")
+            .unwrap_or_else(|_| "0.0.0.0".into())
+            .parse()?
     } else {
-        Router::new()
-            .route("/api/crons/views", get(views))
-            .route("/api/crons/detail", get(detail))
-            .with_state(database)
+        std::net::Ipv4Addr::LOCALHOST.into()
     };
+    let listener = tokio::net::TcpListener::bind((bind, port)).await?;
     let shutdown = shutdown_signal()?;
-    println!("{}", socket.display());
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await?;
+    println!("{}", listener.local_addr()?);
+    let server = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown);
+    let scheduler = panel::native::run(&path, "all", Some(inbox));
+    if drain {
+        // Only the outgoing jobs' loopback callbacks need HTTP.
+        return tokio::select! {
+            result = scheduler => result.map_err(|e| e.to_string().into()),
+            _ = async { server.await } => Err("interrupted legacy drain".into()),
+        };
+    }
+    tokio::try_join!(
+        async {
+            // Dropping this branch on startup failure also aborts the
+            // listener. A detached server must not outlive the panel.
+            let mut serving = tokio::task::JoinSet::new();
+            serving.spawn(async move { server.await });
+            serving
+                .join_next()
+                .await
+                .expect("one HTTP listener")
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())
+        },
+        async { scheduler.await.map_err(|e| e.to_string()) },
+        async {
+            panel::upgrade::confirm(control)
+                .await
+                .map_err(|e| e.to_string())
+        }
+    )?;
+    panel::operations::system::restore::restart()?;
     Ok(())
 }
 

@@ -67,7 +67,7 @@ pub(super) fn router(db: Database) -> Result<Router, Box<dyn Error>> {
         english_default: default_english(),
     };
     let env_js = state.env_js.clone();
-    let app = panel::router(db, true)?
+    let app = panel::router(db)?
         .route(
             "/api/env.js",
             get(move || async move {

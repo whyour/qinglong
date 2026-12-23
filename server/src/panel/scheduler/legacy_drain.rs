@@ -18,11 +18,8 @@ pub(crate) fn check_drain(path: &Path, http: bool) -> Result<()> {
     if !http
         || env::var("QL_RUST_LEGACY_DRAIN").as_deref() != Ok("1")
         || env::var("QL_RUST_NODE_TAKEOVER").as_deref() != Ok("offline")
-        || env::var("QL_RUST_SCHEDULER").as_deref() != Ok("native")
-        || env::var("QL_RUST_CRON_IDS").as_deref() != Ok("all")
         || !crate::bootstrap::enabled()
         || !production::enabled()
-        || production::returning()
         || env::var_os("QL_RUST_ONCE_AT").is_some()
         || !fs::symlink_metadata(path)?.is_file()
     {

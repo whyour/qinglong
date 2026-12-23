@@ -55,7 +55,11 @@ async function manifestAt(staticRoot, env = process.env) {
     Array.isArray(manifest.files)
   )
     throw new Error(upgradeMessage('构建清单无效。', env));
-  for (const required of ['build/app.js', 'dist/index.html'])
+  const entry =
+    manifest.panel === 'rust'
+      ? 'build/qinglong-runtime-shadow'
+      : 'build/app.js';
+  for (const required of [entry, 'dist/index.html'])
     if (!Object.hasOwn(manifest.files, required))
       throw new Error(upgradeMessage('缺少构建产物: %s', env, required));
   return manifest;

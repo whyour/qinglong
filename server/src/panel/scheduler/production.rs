@@ -1,5 +1,4 @@
-//! Persistent ownership for the opt-in production launcher. A worker restart
-//! is never a request to hand the schedule back to Node.
+//! Persistent scheduler ownership, including direct replacement by an older image.
 use super::{Result, Task, durable, now, spool::Spool};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use std::{
@@ -13,11 +12,7 @@ use std::{
 };
 
 pub(super) fn enabled() -> bool {
-    env::var("QL_RUST_STARTUP").as_deref() == Ok("1")
-}
-
-pub(super) fn returning() -> bool {
-    enabled() && env::var("QL_RUST_ROLLBACK").as_deref() == Ok("1")
+    crate::bootstrap::enabled()
 }
 
 pub(super) fn check(db: &Connection) -> Result<()> {
@@ -33,30 +28,9 @@ pub(super) fn check(db: &Connection) -> Result<()> {
         }
         return Ok(());
     }
-    if returning()
-        && db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='RustSubscriptionQueue')",[],|r|r.get::<_,bool>(0))?
-        && db.query_row("SELECT EXISTS(SELECT 1 FROM RustSubscriptionQueue)",[],|r|r.get::<_,bool>(0))?
-    {
-        return Err("cannot return unresolved subscriptions to Node".into());
-    }
-    if returning()
-        && db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='RustDependencyQueue')",[],|r|r.get::<_,bool>(0))?
-        && db.query_row("SELECT EXISTS(SELECT 1 FROM RustDependencyQueue)",[],|r|r.get::<_,bool>(0))?
-    {
-        return Err("cannot return pending dependency operations to Node".into());
-    }
-    if !durable::enabled()
-        || env::var("QL_RUST_CRON_HANDOFF").as_deref()
-            != Ok(if returning() { "node" } else { "standalone" })
-        || env::var_os("QL_RUST_BOOT_ID").is_none()
-    {
+    if !durable::enabled() || env::var_os("QL_RUST_BOOT_ID").is_none() {
         return Err("incomplete production scheduler configuration".into());
     }
-    if crate::bootstrap::enabled() && !returning() && env::var_os("QL_RUST_PARENT_PID").is_none() {
-        return Ok(());
-    }
-    let parent = env::var("QL_RUST_PARENT_PID")?.parse::<u32>()?;
-    bind_parent(parent)?;
     Ok(())
 }
 
@@ -183,7 +157,7 @@ fn install_fence(tx: &Transaction) -> Result<()> {
         AND NOT EXISTS(SELECT 1 FROM RustCronTransfer WHERE id=1 AND phase='legacy')
         BEGIN SELECT RAISE(IGNORE); END;",
     )?;
-    if !returning() && (cfg!(test) || crate::bootstrap::enabled()) {
+    if cfg!(test) || crate::bootstrap::enabled() {
         tx.execute_batch(include_str!("../../db/sql/cold_node.sql"))?;
     }
     Ok(())
@@ -231,7 +205,7 @@ fn resume_cold(tx: &Transaction, path: &Path, offline: bool) -> Result<()> {
     )?;
     // Earlier images write the list but no CronPlanSwitches or confirmation.
     // An interrupted Rust cutover can also leave its own original list here.
-    let unconfirmed = offline && phase == "active" && !returning();
+    let unconfirmed = offline && phase == "active";
     if !unconfirmed && !matches!(phase.as_str(), "parked" | "legacy") {
         return Ok(());
     }
@@ -251,13 +225,7 @@ fn resume_cold(tx: &Transaction, path: &Path, offline: bool) -> Result<()> {
     {
         return Ok(());
     }
-    if phase == "legacy" && returning() {
-        return Err("previous image already confirmed its plan".into());
-    }
     if changed {
-        if returning() {
-            return Err("unexpected plan during paired handback".into());
-        }
         let text = current.as_deref().ok_or("missing Node plan")?;
         let known = known_plans(tx, offline)?;
         if unconfirmed
@@ -300,33 +268,6 @@ pub(super) fn withdraw(
     let dir = spool
         .map(|s| s.directory().to_string_lossy().into_owned())
         .unwrap_or_default();
-    // Rollback may only resume an existing, journalled owner. A changed
-    // crontab is never a valid target, even if no daemon is running.
-    if returning() {
-        let current = spool.map(Spool::read).transpose()?.flatten();
-        if !tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM RustCronProduction WHERE id=1 AND directory=?1
-             AND (?2 IS NULL OR ?2 IS original OR ?2 IS installed OR ?2 IS pending))",
-            params![dir, current],
-            |r| r.get::<_, bool>(0),
-        )? {
-            return Err("unknown rollback plan or scheduler directory".into());
-        }
-        // Old journals cannot prove which @once mode was active. Keep
-        // blocking rollback in that case, even if the switch is now unset.
-        if tx.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM RustCronSpecial
-             WHERE kind='once-mode' AND epoch='manual')
-             AND EXISTS(SELECT 1 FROM Crontabs WHERE isDisabled IS NOT 1
-            AND schedule GLOB '@once *' AND NOT EXISTS(SELECT 1 FROM RustCronSpecial
-            WHERE kind='once' AND (epoch=Crontabs.id||':'||substr(schedule,7)
-            OR epoch=Crontabs.id||':'||substr(schedule,7)||'000')))",
-            [],
-            |r| r.get::<_, bool>(0),
-        )? {
-            return Err("pending timed once cannot be handed to Node".into());
-        }
-    }
     // A legacy wrapper inserts a random ID *before* acquiring its permit.
     // Fence that insert in the same transaction that establishes our floor.
     install_fence(&tx)?;
@@ -382,20 +323,8 @@ pub(super) fn withdraw(
     }
     // Sticky for this ownership epoch. A subsequent cold boot with the
     // opt-in unset must not silently discard pending timed submissions.
-    if !returning() && env::var("QL_RUST_ONCE_AT").as_deref() == Ok("1") {
+    if env::var("QL_RUST_ONCE_AT").as_deref() == Ok("1") {
         tx.execute("DELETE FROM RustCronSpecial WHERE kind='once-mode'", [])?;
-    }
-    if returning() {
-        // The paired launcher already has its own acknowledged RPC handback.
-        tx.execute_batch(
-            "DROP TRIGGER IF EXISTS RustCronColdNode;
-                          DROP TRIGGER IF EXISTS RustCronNodeTimers;
-                          DROP TRIGGER IF EXISTS RustCronRecover;
-                          DROP TRIGGER IF EXISTS RustCronSameMinute;
-                          DROP TRIGGER IF EXISTS RustCronNodePermit;
-                          DROP TRIGGER IF EXISTS RustCronNodeClaim;
-                          DROP TRIGGER IF EXISTS RustCronRetireSlot;",
-        )?;
     }
     durable::withdrawing(&tx)?;
     check()?;

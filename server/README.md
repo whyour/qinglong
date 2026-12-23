@@ -1,6 +1,8 @@
 # 青龙 Rust 服务
 
-`server` 是一个 Cargo 包，构建出一个可执行文件。原目录名 `runtime-shadow` 来自早期与 Node 并行验证的阶段。独立模式由 Rust 同时负责 HTTP 请求和调度，保留任务脚本所需的运行环境。旧调度器交接、回退和只读对照仍有各自的入口。
+容器默认由 `qinglong-server` 作为 PID 1 独立提供 HTTP、鉴权、调度、执行监护与升级。Node.js、TypeScript、Python 和 Bash 用于用户任务。仓库保留原 Node 安装方式，切回 Node 面板需要停机换镜像。
+
+[镜像构建与 Python 版本](../docker/README.md) · [离线切换与数据卷注意事项](docs/operations.md)
 
 ## 构建和测试
 
@@ -33,4 +35,4 @@ printf '%s\n' '{"schedule":"0 * * * * *","after":2208988800000,"count":2}' |
 
 - 镜像入口为 `/ql/bin/qinglong-server`，旧路径 `/ql/bin/qinglong-runtime-shadow` 是同一文件的相对符号链接。源码构建后需更新自己的 `QL_RUST_BIN` 或 `QL_SHADOW_BIN` 路径。
 - 升级包继续使用清单键 `build/qinglong-runtime-shadow` 和安装位置 `static/build/qinglong-runtime-shadow`。旧安装器和已有升级槽依赖这个约定。
-- 独立容器与回退容器不能同时拥有同一卷的调度权。切换步骤和限制见[运行手册](docs/operations.md)及[镜像验收说明](acceptance/README.md)。[历史迁移清单](docs/NODE-PANEL-COVERAGE.md)记录了各阶段的验证范围。
+- 新旧镜像的容器不能同时拥有同一卷的调度权。切换步骤和限制见[运行手册](docs/operations.md)及[镜像验收说明](acceptance/README.md)。[历史迁移清单](docs/NODE-PANEL-COVERAGE.md)记录了各阶段的验证范围。

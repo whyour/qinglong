@@ -5,8 +5,10 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{Value, json};
 use std::{env, error::Error, fs, path::Path, time::Duration};
 
+pub(crate) static PANEL: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
 pub(crate) fn enabled() -> bool {
-    env::var("QL_RUST_PANEL").as_deref() == Ok("1")
+    PANEL.get().is_some()
 }
 
 pub(crate) enum Target {
@@ -15,12 +17,7 @@ pub(crate) enum Target {
 }
 
 pub(crate) fn prepare(path: &Path, target: Target) -> Result<(), Box<dyn Error>> {
-    if env::var("QL_RUST_STARTUP").as_deref() != Ok("1")
-        || env::var("QL_RUST_SCHEDULER").as_deref() != Ok("native")
-        || env::var("QL_RUST_CRON_IDS").as_deref() != Ok("all")
-        || env::var("QL_RUST_ROLLBACK").as_deref() == Ok("1")
-        || env::var("JWT_SECRET").map_or(true, |s| s.is_empty())
-    {
+    if env::var("JWT_SECRET").map_or(true, |s| s.is_empty()) {
         return Err("missing standalone panel settings".into());
     }
     let data = path

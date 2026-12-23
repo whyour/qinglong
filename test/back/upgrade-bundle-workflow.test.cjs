@@ -54,25 +54,16 @@ test('both channels automatically build bundles, with static-only and Git-tag ru
     ['push', 'refs/tags/v2.24.0', {}, false],
     ['workflow_dispatch', 'refs/tags/v2.24.0', {}, false],
   ];
-  for (const name of ['build-upgrade-bundles', 'publish-upgrade-bundles'])
+  for (const name of ['build'])
     for (const [event_name, ref, inputs, expected] of cases)
       assert.equal(
         Boolean(evaluate(workflow.jobs[name].if, { event_name, ref }, inputs)),
         expected,
         `${name}: ${event_name} ${ref} ${JSON.stringify(inputs)}`,
       );
-  assert.deepEqual(workflow.jobs['build-upgrade-bundles'].needs, [
-    'build-alpine',
-    'build-debian',
-  ]);
-  assert.ok(
-    workflow.jobs['build-upgrade-bundles'].steps.some(
-      (step) =>
-        step.env?.ALPINE_DIGEST ===
-          '${{ needs.build-alpine.outputs.image-digest }}' &&
-        step.env?.DEBIAN_DIGEST ===
-          '${{ needs.build-debian.outputs.image-digest }}',
-    ),
+  assert.equal(
+    workflow.jobs.build.uses,
+    './.github/workflows/rust-candidate.yml',
   );
 });
 
@@ -101,23 +92,9 @@ test('development image and bundle publication serialize separately from product
 });
 
 test('bundle targets exactly match the source image platforms and publisher requirements', () => {
-  const targets =
-    workflow.jobs['build-upgrade-bundles'].strategy.matrix.include;
-  for (const [job, libc] of [
-    ['build-alpine', 'musl'],
-    ['build-debian', 'glibc'],
-  ]) {
-    const platforms = workflow.jobs[job].steps
-      .find((step) => step.with?.platforms)
-      .with.platforms.split(',');
-    assert.deepEqual(
-      targets
-        .filter((t) => t.libc === libc)
-        .map((t) => t.platform)
-        .sort(),
-      platforms.sort(),
-    );
-  }
+  const targets = require('../../docker/targets.json').include;
+  assert.equal(targets.length, 11);
+  assert.equal(new Set(targets.map((t) => t.platform + '-' + t.libc)).size, 11);
   const { platforms } = require('../../scripts/publish-upgrade-bundles.cjs');
   assert.deepEqual(
     targets.map((t) => `linux-${t.name}`).sort(),
@@ -128,7 +105,9 @@ test('bundle targets exactly match the source image platforms and publisher requ
 });
 
 test('each official platform exports a matching native executable and probes it in the image by digest', () => {
-  const job = workflow.jobs['build-upgrade-bundles'];
+  const job = yaml.load(
+    fs.readFileSync('.github/workflows/rust-candidate.yml', 'utf8'),
+  ).jobs.images;
   const cpu = {
     x64: 'x86_64',
     armv6: 'arm',
@@ -138,7 +117,8 @@ test('each official platform exports a matching native executable and probes it 
     s390x: 's390x',
     ppc64: 'powerpc64le',
   };
-  for (const { rust, name, libc } of job.strategy.matrix.include) {
+  for (const { rust, name, libc } of require('../../docker/targets.json')
+    .include) {
     const arch = name.split('-')[0];
     const abi =
       libc === 'glibc'
@@ -155,9 +135,14 @@ test('each official platform exports a matching native executable and probes it 
     build.run,
     /check-linux-targets\.py --export "\$RUNNER_TEMP\/native" "\$RUST_TARGET"/,
   );
-  const pack = job.steps.find((s) => s.env?.ALPINE_DIGEST);
-  assert.match(pack.run, /@\${digest}/);
-  assert.match(pack.run, /--build-context "rustbin=\$RUNNER_TEMP\/native"/);
-  assert.match(pack.run, /SOURCE_COMMIT=\$GITHUB_SHA/);
-  assert.match(pack.run, /Dockerfile\.upgrade-native/);
+  const pack = job.steps.find((s) => s.env?.BUILDX_NO_DEFAULT_ATTESTATIONS);
+  assert.match(pack.run, /docker buildx bake .* candidate upgrade/);
+  assert.match(pack.run, /docker buildx bake .* python311/);
+  assert.match(pack.run, /verify-image-migration.sh/);
+  assert.match(pack.run, /verify-legacy.py .* --direct/);
+  assert.match(
+    fs.readFileSync('docker/Dockerfile', 'utf8'),
+    /FROM panel AS pack/,
+  );
+  assert.doesNotMatch(pack.run, /rollback\.tar|build:back|docker push/);
 });

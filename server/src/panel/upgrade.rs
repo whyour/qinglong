@@ -199,6 +199,17 @@ fn launch(home: &Path, release: Option<&Value>, trial: bool) -> Result<()> {
         .env("dir_static", root.join("static"))
         .env("dir_tmp", root.join(".tmp"))
         .env_remove("QL_RUST_TRIAL");
+    // Executables from the previous Rust package format require these process
+    // settings. They only apply to that verified Rust executable, never PID 1's
+    // initial configuration or a user-selectable dispatcher.
+    if release.is_some() && root.join("static/build/app.js").is_file() {
+        cmd.env("QL_RUST_STARTUP", "1")
+            .env("QL_RUST_SCHEDULER", "native")
+            .env("QL_RUST_CRON_IDS", "all")
+            .env("QL_RUST_DURABLE", "1")
+            .env("QL_RUST_CRON_HANDOFF", "standalone")
+            .env("QL_SCHEDULER", "node");
+    }
     if trial {
         cmd.env("QL_RUST_TRIAL", "1");
     }

@@ -1,6 +1,7 @@
 name: Rust candidate images
 
 on:
+  workflow_call:
   push:
     branches: [codex/rust-panel-http]
 
@@ -8,11 +9,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: rust-candidate-${{ github.ref }}
-  cancel-in-progress: true
+  group: rust-candidate-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/codex/rust-panel-http' }}
 
 jobs:
   regression:
+    if: github.ref == 'refs/heads/codex/rust-panel-http'
     uses: ./.github/workflows/validate.yml
 
   rust:
@@ -49,16 +51,14 @@ jobs:
         id: targets
         run: |
           node <<'NODE' >> "$GITHUB_OUTPUT"
-          const fs = require('node:fs');
-          const config = require('js-yaml').load(fs.readFileSync('.github/workflows/build-docker-image.yml', 'utf8'));
-          const matrix = config.jobs['build-upgrade-bundles'].strategy.matrix;
+          const matrix = require('./docker/targets.json');
           const targets = matrix.include;
           const platforms = require('./scripts/publish-upgrade-bundles.cjs').platforms;
           require('node:assert/strict').deepEqual(targets.map(t => 'linux-' + t.name).sort(), [...platforms].sort());
           targets.sort((a,b) => Number(b.platform==='linux/amd64')-Number(a.platform==='linux/amd64'));
           console.log('matrix=' + JSON.stringify(matrix));
           NODE
-      - run: pnpm build:front && pnpm build:back && pnpm build:info
+      - run: pnpm build:front && node scripts/write-build-info.cjs --ui
       - uses: actions/upload-artifact@v6
         with:
           name: rust-static-${{ github.sha }}
@@ -80,7 +80,6 @@ jobs:
       LIBC: ${{ matrix.libc }}
       SOURCE_BRANCH: ${{ github.ref_name }}
       SOURCE_COMMIT: ${{ github.sha }}
-      SOURCE_REPO: ${{ github.server_url }}/${{ github.repository }}.git
     steps:
       - uses: actions/checkout@v6
         with:
@@ -119,7 +118,7 @@ jobs:
           }
           mkdir candidate
           cp "$QL_MATRIX_WORK/$RUST_TARGET/result.json" candidate/build.json
-      - name: Build the standalone, rollback and upgrade artifacts without publishing
+      - name: Build Python 3.12 and 3.11 images and one native upgrade archive
         env:
           BUILDX_NO_DEFAULT_ATTESTATIONS: '1'
         run: |
@@ -127,55 +126,67 @@ jobs:
           mkdir -p "$NATIVE_DIR"
           install -m755 "$RUNNER_TEMP/native/qinglong-server" "$NATIVE_DIR/"
           cmp "$NATIVE_DIR/qinglong-server" "$RUNNER_TEMP/native/qinglong-server"
-          # Under ARMv7 emulation, running the two image probes alongside
-          # the archive worker can exhaust the SQLite probe's 30s budget.
-          if [[ "$TARGET_NAME" == armv7-musl ]]; then
-            docker buildx bake -f docker/rust-candidate.hcl candidate rollback
-            docker buildx bake -f docker/rust-candidate.hcl upgrade
-          else
-            docker buildx bake -f docker/rust-candidate.hcl
-          fi
+          # Serial probes avoid overlapping emulated ARMv7 processes.
+          docker buildx bake -f docker/rust-candidate.hcl candidate upgrade
           docker load -i candidate.tar
-          docker load -i rollback.tar
           python3 server/acceptance/verify-candidate.py candidate
-          mkdir rollback
-          python3 server/acceptance/verify-rollback.py candidate rollback
-          if [[ "$PLATFORM" == linux/amd64 ]]; then
-            bash server/acceptance/verify-migration.sh "$(jq -er .image rollback/image.json)"
-          fi
-          gzip -1 <rollback.tar > rollback/image.tar.gz
           if [[ "$TARGET_NAME" == x64-musl ]]; then
-            python3 server/acceptance/verify-crond.py rollback
-            # Verify recovery from a missing exit receipt on the exact image we export.
-            python3 server/acceptance/verify-interrupted.py "$(jq -er .image candidate/image.json)"
-            # Keep the first permit pending over the next minute. Both ticks
-            # must reach the wrapper, but only the admitted body may execute.
-            docker run --rm -i --network=none --pull=never --cpus=1 --memory=1g --memory-swap=1g \
-              --entrypoint /bin/bash -e QL_ACCEPTANCE=ql-small-busybox \
-              "$(jq -er .image rollback/image.json)" -s < server/acceptance/verify-busybox.sh
+            native=$(jq -er .image candidate/image.json)
+            python3 server/acceptance/verify-interrupted.py "$native"
+            legacy=whyour/qinglong@sha256:38e245dd55ec31cb8aa54b6de27d4ee4591d7bffd4e5c01ba9fb49f312088925
+            docker pull "$legacy"
+            old=$(docker image inspect -f '{{.Id}}' "$legacy")
+            test "$old" = sha256:aef1a48145a697837343c87e23de4fff805e150bcad7bf8d6485609802f5a458
+            bash server/acceptance/verify-image-migration.sh "$old" "$native"
+            for scheduler in node system; do
+              python3 server/acceptance/verify-legacy.py "$old" "$native" "$scheduler" --direct
+            done
           fi
-          (cd rollback && sha256sum image.tar.gz *.json > SHA256SUMS)
           gzip -1 <candidate.tar > candidate/image.tar.gz
-          cd candidate
-          sha256sum image.tar.gz image.json build.json upgrade/* > SHA256SUMS
+          (cd candidate && sha256sum image.tar.gz image.json build.json upgrade/* > SHA256SUMS)
+          docker buildx bake -f docker/rust-candidate.hcl python311
+          docker load -i python311.tar
+          mkdir python311
+          cp candidate/build.json python311/
+          python3 server/acceptance/verify-candidate.py python311
+          gzip -1 <python311.tar > python311/image.tar.gz
+          (cd python311 && sha256sum image.tar.gz image.json build.json > SHA256SUMS)
       - uses: actions/upload-artifact@v6
         with:
           name: rust-${{ matrix.name }}-${{ github.sha }}
           path: candidate/
           compression-level: 0
           if-no-files-found: error
-          retention-days: 1
-
-      # Keep the rollback image out of the rust-* upgrade index inputs.
+          retention-days: 2
       - uses: actions/upload-artifact@v6
         with:
-          name: ql-rollback-${{ matrix.name }}-${{ github.sha }}
-          path: rollback/
+          name: python311-${{ matrix.name }}-${{ github.sha }}
+          path: python311/
           compression-level: 0
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 2
+
+  verify-release:
+    needs: images
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: '*-*-${{ github.sha }}'
+          path: artifacts
+      - name: Verify both Python image matrices and native upgrade checksums
+        run: bash docker/check-release.sh artifacts
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-inventory-${{ github.sha }}
+          path: release-inventory.json
+          if-no-files-found: error
 
   baseline:
+    if: github.ref == 'refs/heads/codex/rust-panel-http'
     needs: static
     runs-on: ubuntu-latest
     permissions:
@@ -211,7 +222,7 @@ jobs:
             }
           fi
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts?per_page=100" > assets.json
-          # Transition reports and indexes outlive the one-day image archives.
+          # Transition reports and indexes outlive the image archives.
           # A partial set cannot serve as the prior side of the full matrix.
           jq -e --arg sha "$sha" --argjson targets "$TARGETS" '
             [$targets.include[] | "rust-" + .name + "-" + $sha] as $required |

@@ -1,67 +1,48 @@
 variable "SOURCE_COMMIT" {}
 variable "SOURCE_BRANCH" {}
-variable "SOURCE_REPO" {}
 variable "PLATFORM" {}
 variable "LIBC" {}
 variable "TARGET_NAME" {}
 variable "NATIVE_DIR" {}
 
 group "default" {
-  targets = ["candidate", "rollback", "upgrade"]
+  targets = ["candidate", "python311", "upgrade"]
 }
 
 target "platform" {
   context = "."
+  dockerfile = "docker/Dockerfile"
   platforms = [PLATFORM]
+  contexts = { rustbin = NATIVE_DIR }
   args = {
     SOURCE_COMMIT = SOURCE_COMMIT
-  }
-}
-
-target "script-runtime" {
-  inherits = ["platform"]
-  dockerfile = LIBC == "glibc" ? "docker/Dockerfile.debian" : "docker/Dockerfile"
-  args = {
-    QL_URL = SOURCE_REPO
-    QL_BRANCH = SOURCE_BRANCH
-  }
-}
-
-target "native" {
-  inherits = ["platform"]
-  contexts = {
-    panel = "target:script-runtime"
-    rustbin = NATIVE_DIR
+    LIBC = LIBC
+    QL_BRANCH = SOURCE_BRANCH == "master" ? "master" : "develop"
+    PANEL_HOME = LIBC == "glibc" ? "/home/qinglong" : "/root"
+    PANEL_USER = LIBC == "glibc" ? "qinglong" : "root"
   }
 }
 
 target "candidate" {
-  inherits = ["native"]
-  dockerfile = "docker/Dockerfile.rust"
-  args = {
-    PANEL_HOME = LIBC == "glibc" ? "/home/qinglong" : "/root"
-    PANEL_USER = LIBC == "glibc" ? "qinglong" : "root"
-  }
+  inherits = ["platform"]
+  target = "final"
   tags = ["ql-rust-check:${TARGET_NAME}-${SOURCE_COMMIT}"]
   output = ["type=docker,dest=./candidate.tar"]
 }
 
-target "rollback" {
-  inherits = ["native"]
-  dockerfile = "docker/Dockerfile.rollback"
+target "python311" {
+  inherits = ["platform"]
+  target = "final"
   args = {
-    TARGET_NAME = TARGET_NAME
-    LIBC = LIBC
+    PYTHON_MINOR = "3.11"
+    PYTHON_CACHE = "python3"
   }
-  tags = ["ql-rust-rollback:${TARGET_NAME}-${SOURCE_COMMIT}"]
-  output = ["type=docker,dest=./rollback.tar"]
+  tags = ["ql-rust-py311:${TARGET_NAME}-${SOURCE_COMMIT}"]
+  output = ["type=docker,dest=./python311.tar"]
 }
 
 target "upgrade" {
-  inherits = ["native"]
-  dockerfile = "docker/Dockerfile.upgrade-native"
-  args = {
-    BASE_IMAGE = "panel"
-  }
+  inherits = ["platform"]
+  target = "upgrade"
   output = ["type=local,dest=./candidate/upgrade"]
 }

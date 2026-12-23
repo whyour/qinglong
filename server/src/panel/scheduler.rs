@@ -221,22 +221,11 @@ impl Timers {
                         .ok_or_else(|| format!("invalid cron for task {id} rule {i}"))?;
                     result.parsed.insert(rule.clone(), parsed);
                 }
-                // A durable cursor records admission, not permission to replay
-                // downtime. Only an explicit Node handoff bridges the transfer
-                // interval. A normal restart arms the first future occurrence.
+                // A restart only replays slots allowed by the per-rule look-back below.
                 let next = cursors
                     .get(&(id, i))
                     .copied()
                     .filter(|_| previous.tasks.get(&id) == Some(&task))
-                    .or_else(|| {
-                        let start = restore.boundary?;
-                        restore
-                            .slots
-                            .get(&(id, i))
-                            .filter(|(r, v, _)| r == rule && *v == task.revision)
-                            .map(|s| s.2)
-                            .or_else(|| result.parsed[rule].next(start.max(task.revision)))
-                    })
                     .or_else(|| result.parsed[rule].next(at))
                     .ok_or_else(|| format!("no next slot for task {id} rule {i}"))?;
                 if durable::enabled() {
@@ -249,7 +238,7 @@ impl Timers {
         queue::restore(tx, &result.tasks, &previous.tasks, scope, owner, at)?;
         // Already-admitted work is recovered above independently of the
         // look-back setting. Unobserved slots are only considered at startup.
-        if !initial || restore.boundary.is_some() {
+        if !initial {
             return Ok(result);
         }
         for task in result.tasks.values() {
@@ -371,10 +360,6 @@ impl Timers {
     }
 }
 
-pub(crate) async fn serve(path: &Path, scope: &str) -> Result<()> {
-    run(path, scope, None).await
-}
-
 // Separate the two states so SQLite can use both partial indexes. The
 // Selection set already deduplicates tasks that still have an active slot.
 fn selection(db: &Connection, scope: &str, all: bool) -> Result<Selection> {
@@ -399,6 +384,7 @@ const MISSING_WAITER: &str = "SELECT EXISTS(
     AND +t.scheduled_at IS NOT NULL AND t.source IN ('node','system','recovery')
     AND NOT EXISTS(SELECT 1 FROM CronConcurrencyWaiters w WHERE w.trigger_id=t.id))";
 
+#[cfg(test)]
 const OUTSTANDING: &str = "SELECT
     EXISTS(SELECT 1 FROM CronTriggers WHERE owner='rust-timer' AND state='queued')
     OR EXISTS(SELECT 1 FROM CronTriggers WHERE owner='rust-timer' AND state='running')";
@@ -449,11 +435,10 @@ fn live_slot_checks_ignore_history_and_preserve_recovery_scope() -> Result<()> {
 }
 
 pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> Result<()> {
-    let rollback = production::returning();
-    if production::enabled() && (rollback == control.is_some() || spec != "all") {
+    if production::enabled() && (control.is_none() || spec != "all") {
         return Err("invalid production scheduler role".into());
     }
-    let all = (control.is_some() || rollback) && spec == "all";
+    let all = control.is_some() && spec == "all";
     let paths = execution::Paths::new(path)?;
     let lock = fs::OpenOptions::new()
         .create(true)
@@ -471,7 +456,7 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
     // Only the scheduler's single writer keeps the hot admission, binding
     // and receipt statements. Each use still reads the current transaction.
     db.set_prepared_statement_cache_capacity(48);
-    let standalone = crate::bootstrap::enabled() && !rollback && control.is_some();
+    let standalone = crate::bootstrap::enabled() && control.is_some();
     if standalone {
         // Retain the rollback journal protocol and EXTRA durability. Reuse the
         // zero-length file instead of unlinking it on every scheduler commit.
@@ -489,7 +474,7 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
     production::check(&db)?;
     durable::initialize(&db, all)?;
     let spool = spool::Spool::open()?;
-    let mut handoff = handoff::Handoff::take(&db, &paths.db, all, spool.as_ref())?;
+    let handoff = handoff::Handoff::take(&db, &paths.db, all, spool.as_ref())?;
     production::retire(&db, &paths.db)?;
     let mut daemon: Option<production::Daemon> = None;
     let mut scope = selection(&db, spec, all)?;
@@ -506,24 +491,8 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
     manual::restore(&mut db, &scope, &owner)?;
     let mut subscriptions = crate::panel::operations::subscriptions::Worker::start(&mut db, path)?;
     let mut dependencies = crate::panel::operations::dependencies::Worker::start(&mut db, path)?;
-    if crate::bootstrap::enabled() && !rollback {
+    if crate::bootstrap::enabled() {
         crate::panel::operations::system::restore_cleanup(&db)?;
-    }
-    if rollback && spool.is_some() {
-        // The target gRPC worker is still empty and crond is held by the
-        // entrypoint. Publish the system file *before* releasing any live
-        // timers. A lost file ACK leaves only Rust's durable cursors.
-        db.execute(
-            "UPDATE RustCronTransfer SET phase='publishing' WHERE id=1",
-            [],
-        )?;
-        println!("publish");
-        let mut ack = String::new();
-        io::stdin().read_line(&mut ack)?;
-        if ack != "installed\n" {
-            return Err("system plan publication was not acknowledged".into());
-        }
-        handoff.as_ref().ok_or("missing rollback lease")?.check()?;
     }
     if control.is_none() {
         println!(
@@ -540,7 +509,6 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
     let mut timings = timings::Timings::new();
     let mut repoll = None;
     let mut stopping = false;
-    let mut cutoff = None;
     let mut pumping = true;
     let mut settle = false;
     loop {
@@ -619,8 +587,7 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
                     }
                 }
             }
-            if !rollback
-                && !stopping
+            if !stopping
                 && production::enabled()
                 && let Some(system) = &spool
             {
@@ -632,8 +599,7 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
                     daemon = Some(production::Daemon::launch(system)?);
                 }
             }
-            if !rollback
-                && !timers.published
+            if !timers.published
                 && let Some(system) = &spool
             {
                 match system.install(&timers.tasks, &db) {
@@ -667,46 +633,10 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
                 repoll = None;
                 pumping = true;
             }
-            if rollback
-                && !stopping
-                && children.is_empty()
-                && inherited.is_empty()
-                && !pumping
-                && !cancelling
-                && !settle
-            {
+            if !stopping {
                 let at = now();
-                if !timers.next.peek().is_some_and(|e| e.0.0 <= at)
-                    && !timers.once.values().any(|time| *time <= at)
-                {
-                    stopping = true;
-                }
-            }
-            if stopping
-                && (!production::enabled() || rollback)
-                && durable::enabled()
-                && cutoff.is_none()
-                && let Some(guard) = &mut handoff
-            {
-                // Hold the shared lock through the last RPC. Cover the interval
-                // up to its acknowledgement with the same deterministic IDs.
-                guard.release()?;
-                cutoff = Some(now());
-            }
-            if !stopping || cutoff.is_some() {
-                let at = cutoff.unwrap_or_else(now);
                 let special = timers.special_due(&mut db, &owner, at)?;
-                if timers.due(
-                    &mut db,
-                    &owner,
-                    at,
-                    if stopping || rollback {
-                        None
-                    } else {
-                        spool.as_ref()
-                    },
-                )? || special
-                {
+                if timers.due(&mut db, &owner, at, spool.as_ref())? || special {
                     repoll = None;
                     pumping = true;
                 }
@@ -737,9 +667,6 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
         }
         .await;
         if let Err(err) = tick {
-            if rollback {
-                return Err(err);
-            }
             if control.is_some() {
                 valid = false;
                 watcher.arm(true, None);
@@ -748,42 +675,16 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
             pumping = true;
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
-        let handing_back = stopping
-            && handoff.is_some()
-            && durable::enabled()
-            && (!production::enabled() || rollback);
-        let drained = cutoff.is_some_and(|at| {
-            !timers.next.peek().is_some_and(|e| e.0.0 <= at)
-                && !timers.once.values().any(|time| *time <= at)
-                && !pumping
-                && inherited.is_empty()
-        });
-        if stopping && children.is_empty() && !settle && !cancelling && (!handing_back || drained) {
-            if rollback && db.query_row(OUTSTANDING, [], |r| r.get::<_, bool>(0))? {
-                return Err("cannot release outstanding Rust triggers".into());
-            }
-            // Rollback retains the journal until the HTTP loader has also
-            // installed and checked the final split Node / BusyBox snapshot.
+        if stopping && children.is_empty() && !settle && !cancelling {
             queue::shutdown(&mut db, &owner)?;
             if standalone && valid && inherited.is_empty() {
                 drop(daemon.take());
                 let guard = handoff.as_ref().ok_or("missing standalone lease")?;
                 production::park(&mut db, || guard.check())?;
             }
-            if !production::enabled()
-                && let Some(guard) = &mut handoff
-            {
-                if handing_back {
-                    guard.finish(&mut db)?
-                } else {
-                    guard.release()?;
-                }
-            }
             return Ok(());
         }
-        let mut delay = if handing_back {
-            100
-        } else if stopping {
+        let mut delay = if stopping {
             60000
         } else {
             timers
@@ -793,9 +694,6 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
         };
         if !stopping && let Some(at) = timers.once.values().min() {
             delay = delay.min((*at - now()).max(0) as u64);
-        }
-        if rollback {
-            delay = delay.min(50);
         }
         if delay == 0 && (spool.is_some() || durable::enabled()) {
             delay = 50
@@ -842,8 +740,8 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
                     current = next;
                 }
             },
-            _=term.recv()=>if rollback{return Err("rollback interrupted".into())}else{stopping=true},
-            _=interrupt.recv()=>if rollback{return Err("rollback interrupted".into())}else{stopping=true},
+            _=term.recv()=>stopping=true,
+            _=interrupt.recv()=>stopping=true,
             _=hup.recv(),if !stopping=>match Timers::load(&mut db,&scope,&owner,&timers,all){
                 Ok(new)=>{timers=new;repoll=None;pumping=true;valid=true;if control.is_none(){println!("{}",json!({"reloaded":true,"rules":timers.next.len()}))}},
                 Err(e)=>eprintln!("scheduler reload rejected: {e}"),
