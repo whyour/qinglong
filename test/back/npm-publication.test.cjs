@@ -145,5 +145,15 @@ test('preview is a manual, owner-only copy from an identical verified commit', (
     script,
     /develop:rust develop-311:rust-311 debian-dev:debian-rust debian-dev-311:debian-rust-311/,
   );
-  assert.match(script, /--all --preserve-digests/);
+  assert.match(script, /skopeo copy .* --all /);
+  assert.doesNotMatch(script, /--preserve-digests/);
+  assert.ok(script.includes('cmp "$work/expected" "$work/published"'));
+  const candidate = yaml.load(
+    fs.readFileSync('.github/workflows/rust-candidate.yml', 'utf8'),
+  );
+  assert.ok(
+    candidate.jobs['verify-release'].steps.some((step) =>
+      step.run?.includes('bash docker/publish-rust-preview.sh rehearse'),
+    ),
+  );
 });

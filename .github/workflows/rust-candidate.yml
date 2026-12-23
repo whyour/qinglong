@@ -234,6 +234,7 @@ jobs:
         run: |
           bash docker/check-release.sh artifacts
           bash docker/release-images.sh rehearse artifacts develop
+          bash docker/publish-rust-preview.sh rehearse
           bash docker/release-images.sh check artifacts master
       - uses: actions/upload-artifact@v6
         with:
