@@ -64,6 +64,23 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 1
+      - name: Fetch the two pinned Zig wheels once for all build hosts
+        run: |
+          set -euo pipefail
+          mkdir wheels
+          curl -fsSL --retry 3 --retry-all-errors --max-time 240 -o "wheels/ziglang-0.14.1-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.musllinux_1_1_aarch64.whl" \
+            "https://files.pythonhosted.org/packages/94/84/2ca431d4f7984a260b5115a5ab130c1459d0b0ed08c5ae7d4093e52cb4a3/ziglang-0.14.1-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.musllinux_1_1_aarch64.whl"
+          echo "7994b27f3cbfcedea43f9b7552e38b45857bdf0e9a45065474092dd74e7048cf  wheels/ziglang-0.14.1-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.musllinux_1_1_aarch64.whl" | sha256sum -c -
+          curl -fsSL --retry 3 --retry-all-errors --max-time 240 -o "wheels/ziglang-0.14.1-py3-none-manylinux_2_12_x86_64.manylinux2010_x86_64.musllinux_1_1_x86_64.whl" \
+            "https://files.pythonhosted.org/packages/9d/ef/494f128ea7ec3345850bbd75d2cb7b987006fb5601c37543e8fa83e5e3d4/ziglang-0.14.1-py3-none-manylinux_2_12_x86_64.manylinux2010_x86_64.musllinux_1_1_x86_64.whl"
+          echo "6eb9d4d759b292c83810dbee2e9e8e3fbfbf01d864e6e9811bae711fd74e1c2f  wheels/ziglang-0.14.1-py3-none-manylinux_2_12_x86_64.manylinux2010_x86_64.musllinux_1_1_x86_64.whl" | sha256sum -c -
+      - uses: actions/upload-artifact@v6
+        with:
+          name: zig-wheels-0.14.1
+          path: wheels/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
 
   images:
     needs: static
@@ -91,6 +108,11 @@ jobs:
         with:
           cache-image: false
       - uses: docker/setup-buildx-action@v4
+      - uses: actions/download-artifact@v7
+        if: matrix.rust != 'x86_64-unknown-linux-gnu'
+        with:
+          name: zig-wheels-0.14.1
+          path: ${{ runner.temp }}/wheels
       - name: Compile the pinned Rust binary
         env:
           RUST_TARGET: ${{ matrix.rust }}
@@ -106,14 +128,8 @@ jobs:
             rustup target add "$RUST_TARGET"
           fi
           if [ "$RUST_TARGET" != x86_64-unknown-linux-gnu ]; then
-            # Older runner pip versions cannot resume an interrupted wheel.
-            for attempt in 1 2 3; do
-              if python3 -m pip install --only-binary=:all: --no-deps --target "$RUNNER_TEMP/zig" ziglang==0.14.1; then
-                break
-              fi
-              test "$attempt" -lt 3 || exit 1
-              sleep "$((attempt * 4))"
-            done
+            python3 -m pip install --no-index --no-deps --only-binary=:all: \
+              --find-links "$RUNNER_TEMP/wheels" --target "$RUNNER_TEMP/zig" ziglang==0.14.1
             export PATH="$RUNNER_TEMP/zig/ziglang:$PATH"
           fi
           export CARGO_TARGET_DIR="$RUNNER_TEMP/rust-target" QL_MATRIX_WORK="$RUNNER_TEMP/matrix" QL_MATRIX_PROFILE=release

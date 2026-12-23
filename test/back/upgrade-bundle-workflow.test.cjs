@@ -22,6 +22,7 @@ const evaluate = (expression, github, inputs = {}) => {
     vm.runInNewContext(code, {
       github: { run_id: '100', run_attempt: '1', ...github },
       inputs,
+      startsWith: (value, prefix) => value.startsWith(prefix),
       format: (template, ...values) =>
         template.replace(/\{(\d+)\}/g, (_, i) => values[i]),
     });
@@ -36,6 +37,13 @@ const evaluate = (expression, github, inputs = {}) => {
 test('both channels automatically build bundles, with static-only and Git-tag runs excluded', () => {
   const cases = [
     ['push', 'refs/heads/develop', {}, true],
+    ['push', 'refs/heads/codex/rust-develop-promotion', {}, true],
+    [
+      'workflow_dispatch',
+      'refs/heads/codex/rust-develop-promotion',
+      { rust_preview_run: '42' },
+      false,
+    ],
     ['workflow_dispatch', 'refs/heads/develop', {}, true],
     [
       'workflow_dispatch',

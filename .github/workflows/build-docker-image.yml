@@ -21,6 +21,10 @@ on:
       - 'codex/rust-*'
   workflow_dispatch:
     inputs:
+      rust_preview_run:
+        description: Successful experiment push run ID for the four isolated Rust tags only
+        type: string
+        default: ''
       static_sync_only:
         description: Synchronize an existing static snapshot to GitLab and verify Gitee
         type: boolean
@@ -49,7 +53,7 @@ concurrency:
 
 jobs:
   build:
-    if: ${{ !inputs.static_sync_only && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/codex/rust-')) }}
+    if: ${{ !inputs.static_sync_only && !inputs.rust_preview_run && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/codex/rust-')) }}
     uses: ./.github/workflows/rust-candidate.yml
 
   sync-existing-static:
@@ -93,6 +97,78 @@ jobs:
           QL_MIRROR_INCLUDE_VERSION_BRANCH: 'true'
         run: |
           bash scripts/wait-for-mirror.sh https://github.com/whyour/qinglong-static.git https://gitee.com/whyour/qinglong-static.git "$MIRROR_REF" "$MIRROR_REF_TYPE"
+
+  rust-preview:
+    if: github.event_name == 'workflow_dispatch' && inputs.rust_preview_run && !inputs.static_sync_only && github.repository == 'whyour/qinglong' && github.actor == github.repository_owner && github.ref == 'refs/heads/codex/rust-develop-promotion'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 65
+    concurrency:
+      group: rust-preview-tags
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    services:
+      registry:
+        image: registry:2.8.3
+        ports:
+          - '127.0.0.1:5000:5000'
+          - '127.0.0.1:5001:5000'
+    steps:
+      - uses: docker/setup-buildx-action@v4
+        with:
+          driver-opts: network=host
+          buildkitd-config-inline: |
+            [registry."127.0.0.1:5000"]
+              http = true
+            [registry."127.0.0.1:5001"]
+              http = true
+      - name: Only accept a successful standard build for the current experiment commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ inputs.rust_preview_run }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_RUN" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" |
+            jq -e --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" --arg ref "$GITHUB_REF_NAME" '
+              .event == "push" and .conclusion == "success" and .head_sha == $sha and
+              .head_branch == $ref and .path == ".github/workflows/build-docker-image.yml" and
+              .head_repository.full_name == $repo and .repository.full_name == $repo'
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.rust_preview_run }}
+          pattern: rust-*-${{ github.sha }}
+          path: artifacts
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.rust_preview_run }}
+          pattern: python311-*-${{ github.sha }}
+          path: artifacts
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.rust_preview_run }}
+          name: release-inventory-${{ github.sha }}
+          path: verified
+      - name: Assemble the tested archives without public staging tags
+        run: |
+          set -euo pipefail
+          bash docker/check-release.sh artifacts
+          cmp release-inventory.json verified/release-inventory.json
+          bash docker/release-images.sh rehearse artifacts develop
+      - name: Publish only the four experimental tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HUB_USER: ${{ secrets.DOCKER_USERNAME }}
+          HUB_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+        run: bash docker/publish-rust-preview.sh
 
   # Candidate jobs never see publication credentials. Only this caller can
   # promote a fully verified run from the current head of an official branch.

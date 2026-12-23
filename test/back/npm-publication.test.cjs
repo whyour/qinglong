@@ -113,3 +113,37 @@ test('rehearse both registries with verified archives and no public credentials'
   assert.match(steps, /release-images\.sh rehearse artifacts develop/);
   assert.doesNotMatch(steps, /login-action|release-images\.sh publish/);
 });
+
+test('preview is a manual, owner-only copy from an identical verified commit', () => {
+  const job = workflow.jobs['rust-preview'];
+  const github = {
+    event_name: 'workflow_dispatch',
+    actor: 'whyour',
+    repository_owner: 'whyour',
+    repository: 'whyour/qinglong',
+    ref: 'refs/heads/codex/rust-develop-promotion',
+  };
+  const allowed = (changes = {}, inputs = { rust_preview_run: '42' }) =>
+    Boolean(
+      require('node:vm').runInNewContext(job.if, {
+        github: { ...github, ...changes },
+        inputs,
+      }),
+    );
+  assert.ok(allowed());
+  assert.ok(!allowed({}, {}));
+  assert.ok(!allowed({ event_name: 'push' }));
+  assert.ok(!allowed({ actor: 'other' }));
+  assert.ok(!allowed({ repository: 'other/qinglong' }));
+  assert.ok(!allowed({ ref: 'refs/heads/develop' }));
+  assert.ok(!allowed({ ref: 'refs/heads/master' }));
+  assert.equal(job.permissions.contents, 'read');
+  assert.match(JSON.stringify(job.steps), /head_sha == \$sha/);
+  assert.equal(workflow.jobs['rust-static'].needs, 'promote-images');
+  const script = fs.readFileSync('docker/publish-rust-preview.sh', 'utf8');
+  assert.match(
+    script,
+    /develop:rust develop-311:rust-311 debian-dev:debian-rust debian-dev-311:debian-rust-311/,
+  );
+  assert.match(script, /--all --preserve-digests/);
+});
