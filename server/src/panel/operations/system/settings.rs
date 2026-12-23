@@ -200,7 +200,7 @@ fn rewrite(content: &str, target: &str) -> Result<String> {
                                 return false;
                             };
                             matches!(d, "debian" | "ubuntu" | "armbian")
-                                && matches!(suffix, "asc" | "gpg")
+                                && matches!(suffix, "asc" | "gpg" | "pgp")
                         })
                 })
             {
@@ -485,6 +485,13 @@ mod tests {
                 "https://local.example/mirror/debian"
             )
         );
+        let trixie = "URIs: http://deb.debian.org/debian-security\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n";
+        assert_eq!(
+            rewrite(trixie, "http://127.0.0.1:18765").unwrap(),
+            trixie.replace("deb.debian.org", "127.0.0.1:18765")
+        );
+        let other = trixie.replace("debian-archive", "other-archive");
+        assert_eq!(rewrite(&other, "https://mirror.test").unwrap(), other);
         assert!(mirror_url("https://user@host/debian").is_none());
         assert!(mirror_url("https://host/debian#ignore").is_none());
     }

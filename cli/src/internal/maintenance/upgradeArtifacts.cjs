@@ -818,6 +818,14 @@ async function withLifecycleHooks(root, tmp, env, operation) {
   try {
     // Keep the installed functions available through replacement and rollback.
     // Their pkill patterns must never become part of the bash command line.
+    // The installed lifecycle helpers must survive replacing the shell tree.
+    // Older releases defined them inline and have no auxiliary file.
+    if (helpers.includes('/panel-service.sh')) {
+      await fs.copyFile(
+        path.join(root, 'shell/panel-service.sh'),
+        path.join(directory, 'panel-service.sh'),
+      );
+    }
     const snapshot = path.join(directory, 'lifecycle.sh');
     await fs.writeFile(
       snapshot,

@@ -290,8 +290,8 @@ random_range() {
   echo $((RANDOM % ($end - $beg) + $beg))
 }
 
-if [[ -f "$dir_shell/panel-service.sh" ]]; then
-  . "$dir_shell/panel-service.sh"
+if [[ -f "${BASH_SOURCE[0]%/*}/panel-service.sh" ]]; then
+  . "${BASH_SOURCE[0]%/*}/panel-service.sh"
 fi
 
 diff_time() {

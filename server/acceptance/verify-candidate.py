@@ -78,7 +78,14 @@ try:
     assert state["Running"] and state["Health"]["Status"] == "healthy", state["Status"]
     assert docker("inspect", "-f", "{{.Image}}", cid) == image
     assert docker("exec", cid, "sha256sum", binary).split()[0] == build["sha256"]
-    assert docker("exec", cid, "readlink", "/proc/1/exe") == binary
+    # Under Linux binfmt_misc, /proc/1/exe may point at the QEMU interpreter.
+    # Require the exact native invocation even in that case.
+    exe = docker("exec", cid, "readlink", "/proc/1/exe")
+    argv = docker("exec", cid, "cat", "/proc/1/cmdline").rstrip("\0").split("\0")
+    if exe != binary:
+        assert platform not in ("linux/amd64", "linux/arm64"), (name, exe)
+        assert "qemu-" in Path(exe).name, (name, exe)
+    assert [binary, "--http", "/ql/data/db/database.sqlite", "5700"] == argv[-4:], (name, exe, argv)
     assert docker("exec", cid, "python3", "-c",
                   "import sys,requests; print('%d.%d' % sys.version_info[:2])") == python
     docker("exec", cid, "sh", "-ec",

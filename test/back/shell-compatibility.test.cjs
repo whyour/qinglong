@@ -145,9 +145,11 @@ test('shared initialization copies configuration and hooks under a directory con
 
 test('token generation passes a compiled token filename literally', (t) => {
   const f = fixture(t);
+  f.write('shell/api.sh', source('shell/api.sh'));
+  f.write('shell/panel-token.sh', source('shell/panel-token.sh'));
   f.write('static/build/token.js', 'console.log("fixture-token");\n');
   const result = f.run(
-    extract('shell/api.sh', 'create_token') +
+    '. "$dir_root/shell/api.sh"' +
       '\ncreate_token; printf "%s" "$__ql_token__"',
     { dir_root: f.root },
   );
@@ -178,8 +180,10 @@ test('script discovery keeps filenames with spaces, glob characters and leading 
 
 test('token generation passes the TypeScript fallback filename literally', (t) => {
   const f = fixture(t);
+  f.write('shell/api.sh', source('shell/api.sh'));
+  f.write('shell/panel-token.sh', source('shell/panel-token.sh'));
   const result = f.run(
-    extract('shell/api.sh', 'create_token') +
+    '. "$dir_root/shell/api.sh"' +
       `
     ts-node-transpile-only(){ [[ "$1" == "$dir_root/back/token.ts" ]] || return 99; printf fallback-token; }
     create_token || exit $?

@@ -131,7 +131,7 @@ RUN --mount=type=tmpfs,target=/tmp/ql-wheels set -eu; \
         --dest /tmp/ql-wheels requests; \
       pip3 install --ignore-installed --prefix "$QL_DIR/python-base" \
         --no-index --find-links=/tmp/ql-wheels requests; \
-      QEMU_CPU=arm1176 python3 -c 'import requests, charset_normalizer.md as md; assert md.__file__.endswith(".py")'; \
+      PYTHONPATH="$QL_DIR/python-base/lib/python$PYTHON_MINOR/site-packages" QEMU_CPU=arm1176 python3 -c 'import requests, charset_normalizer.md as md; assert md.__file__.endswith(".py")'; \
     else \
       pip3 install --ignore-installed --prefix "$QL_DIR/python-base" requests; \
     fi

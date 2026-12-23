@@ -35,7 +35,9 @@ impl Lock {
         // The standalone panel holds Node's outer lock for its lifetime.
         // Serialize token publication (including --system-token subprocesses)
         // and application mutations separately inside that ownership epoch.
-        let marker = if crate::bootstrap::enabled() && Self::panel_owned(dir)? {
+        // CLI token refresh is a separate process and cannot observe the
+        // HTTP process's OnceLock. Only a live kernel lease selects this path.
+        let marker = if Self::panel_owned(dir)? {
             ".rust-apps-state.lock"
         } else {
             ".apps-state.lock"
@@ -366,4 +368,23 @@ pub(super) fn write_token(dir: &Path, lock: &Lock, token: &serde_json::Value) ->
     lock.check()?;
     temp.persist(target)?;
     File::open(dir)?.sync_all()
+}
+
+#[test]
+fn token_helper_uses_the_live_volume_lease() -> io::Result<()> {
+    let volume = tempfile::tempdir()?;
+    let dir = volume.path().join("config");
+    fs::create_dir(&dir)?;
+    let owner = File::create(volume.path().join(".rust-panel.lock"))?;
+    owner.try_lock()?;
+    {
+        let outer = Lock::standalone_apps(&dir)?;
+        let helper = Lock::acquire(&dir)?;
+        outer.check()?;
+        helper.check()?;
+        assert_eq!(helper.path, dir.join(".rust-apps-state.lock"));
+    }
+    drop(owner);
+    assert_eq!(Lock::acquire(&dir)?.path, dir.join(".apps-state.lock"));
+    Ok(())
 }
