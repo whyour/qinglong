@@ -157,7 +157,11 @@ module.exports = async function systems(t, ctx, mark) {
       );
       results.at(-1).push(await put(addr, suffix, { pythonMirror: '' }));
       assert.equal(config().pythonMirror, '');
-      assert.ok(!run('pip3', ['config', 'list']).includes(pythonMirror));
+      // Clearing the setting must remove the key, even if the value changed.
+      assert.doesNotMatch(
+        run('pip3', ['config', 'list']),
+        /^global\.index-url\s*=/m,
+      );
     }
     assert.deepEqual(...results);
     done(suffix);
