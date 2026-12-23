@@ -541,6 +541,13 @@ pub(super) async fn pump(
                 )?
                 .query_row([cron], |r| r.get::<_, bool>(0))?
         {
+            // A cold drain admits no new timer slots. Two accepted periods
+            // can regain their permits together after a crash. Keep the
+            // later one in place until the first settles, without taking
+            // another permit or bypassing its revision and deadline checks.
+            if !is_manual && super::draining() {
+                continue;
+            }
             skip(&tx, &id, "overlap")?;
             if is_manual {
                 manual::clear_queue(&tx, &id)?;
@@ -734,8 +741,8 @@ mod fairness_tests {
             )
         };
         // An older queued revision counts towards capacity but not pending.
-        assert!(super::super::durable::busy(&tx, 1, true)?);
-        assert!(!super::super::durable::busy(&tx, 1, false)?);
+        assert!(super::super::durable::busy(&tx, 1, true, None)?);
+        assert!(!super::super::durable::busy(&tx, 1, false, None)?);
         assert_eq!(submit(&task, "fresh")?, None);
         assert_eq!(submit(&task, "repeat")?.as_deref(), Some("pending"));
         tx.execute(
@@ -746,12 +753,26 @@ mod fairness_tests {
             "UPDATE CronTriggers SET source='recovery' WHERE id='job1'",
             [],
         )?;
-        assert!(super::super::durable::busy(&tx, 1, false)?);
+        assert!(super::super::durable::busy(&tx, 1, false, None)?);
+        let pulse_busy = |replay, epoch| super::super::durable::busy(&tx, 1, replay, Some(epoch));
+        assert!(pulse_busy(false, 99000)?);
+        assert!(pulse_busy(true, 98000)?);
+        assert!(!pulse_busy(false, 98000)?);
+        tx.execute(
+            "UPDATE CronTriggers SET scheduled_at=39000 WHERE id='job1'",
+            [],
+        )?;
+        assert!(pulse_busy(false, 38000)?);
+        tx.execute(
+            "UPDATE CronTriggers SET scheduled_at=99000 WHERE id='job1'",
+            [],
+        )?;
         tx.execute(
             "UPDATE CronTriggers SET state='running' WHERE id='job1'",
             [],
         )?;
-        assert!(super::super::durable::busy(&tx, 1, false)?);
+        assert!(super::super::durable::busy(&tx, 1, false, None)?);
+        assert!(pulse_busy(false, 98000)?);
         assert_eq!(submit(&task, "running")?.as_deref(), Some("pending"));
         task.skip_pending = false;
         for n in 1..=5 {
@@ -764,7 +785,7 @@ mod fairness_tests {
             "UPDATE CronTriggers SET state='finished' WHERE cron_id=1",
             [],
         )?;
-        assert!(!super::super::durable::busy(&tx, 1, true)?);
+        assert!(!super::super::durable::busy(&tx, 1, true, None)?);
         Ok(())
     }
 }

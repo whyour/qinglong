@@ -26,6 +26,26 @@ resources=(--pull=never --restart=no --network "${QL_HANDOFF_NETWORK:-bridge}")
 if [[ -n ${QL_HANDOFF_CPUS:-} ]]; then resources+=(--cpus "$QL_HANDOFF_CPUS"); fi
 if [[ -n ${QL_HANDOFF_MEMORY:-} ]]; then resources+=(--memory "$QL_HANDOFF_MEMORY" --memory-swap "$QL_HANDOFF_MEMORY"); fi
 shared=(--env-file "$environment" --mount "type=volume,src=$volume,dst=/ql/data,volume-nocopy")
+spool=${QL_HANDOFF_CRONTABS:-}
+adapter="$(dirname "$gate")/legacy-crontab.py"
+readonly_data="type=volume,src=$volume,dst=/ql/data,readonly,volume-nocopy"
+protected=()
+if [[ -n $spool ]]; then
+  [[ $spool =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]+$ && $spool != "$volume" && -x $adapter ]]
+  [[ $(docker volume inspect -f '{{.Name}}' "$spool") == "$spool" ]]
+  [[ -z $(docker ps -q --filter "volume=$spool") ]] || { echo "Stop the original crond first" >&2; exit 1; }
+  protected=(--mount "type=bind,src=$adapter,dst=/usr/local/bin/crontab,readonly")
+  # Verify the real entrypoint's crontab resolution and both original volumes
+  # before draining any queued command. Do not create an empty replacement.
+  docker run --rm "${resources[@]}" --env-file "$environment" --mount "$readonly_data" \
+    --mount "type=volume,src=$spool,dst=/etc/crontabs,readonly,volume-nocopy" "${protected[@]}" \
+    --entrypoint /usr/local/bin/crontab "$node" --check
+  shared+=(--mount "type=volume,src=$spool,dst=/etc/crontabs,volume-nocopy")
+else
+  docker run --rm "${resources[@]}" --mount "$readonly_data" \
+    --mount "type=bind,src=$adapter,dst=/opt/ql-crontab.py,readonly" \
+    --entrypoint python3 "$rust" -I /opt/ql-crontab.py --stock
+fi
 # A previous Rust image would ignore the drain switch and start a full panel.
 # Verify the new CLI against this database before starting the one-shot process.
 docker run --rm "${resources[@]}" --entrypoint /ql/bin/qinglong-runtime-shadow \
@@ -42,11 +62,14 @@ fi
 users=$(docker ps -q --filter "volume=$volume")
 [[ -z $users ]] || { echo "Volume claimed during handback" >&2; exit 1; }
 
+if [[ -n $spool ]]; then
+  [[ -z $(docker ps -q --filter "volume=$spool") ]] || { echo "Spool claimed during handback" >&2; exit 1; }
+fi
 # The old image must verify the final state itself. A zero exit alone is
 # insufficient, for example after a container was stopped during recovery.
 ports=()
 if [[ -n ${QL_HANDOFF_PUBLISH:-} ]]; then ports=(-p "$QL_HANDOFF_PUBLISH"); fi
-cid=$(docker run -d --name "$name" "${resources[@]}" "${shared[@]}" "${ports[@]}" \
+cid=$(docker run -d --name "$name" "${resources[@]}" "${shared[@]}" "${ports[@]}" "${protected[@]}" \
   --mount "type=bind,src=$gate,dst=/opt/ql-legacy-gate.py,readonly" \
   --entrypoint python3 "$node" -I /opt/ql-legacy-gate.py)
 echo "$cid"
@@ -54,7 +77,9 @@ echo "$cid"
 for ((attempt=0; attempt<90; attempt++)); do
   status=$(docker inspect --type=container -f '{{.State.Running}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' "$cid")
   case "$status" in
-    'true healthy') exit 0 ;;
+    'true healthy')
+      if [[ -n $spool ]]; then docker exec "$cid" /usr/local/bin/crontab --published; fi
+      exit 0 ;;
     'true starting') sleep 1 ;;
     *) break ;;
   esac

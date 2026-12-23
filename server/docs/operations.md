@@ -23,9 +23,22 @@ cargo build --release --locked --manifest-path server/Cargo.toml
 1. 停止旧容器及其自动重启和外部调度源，确认数据卷独占，保存可恢复的一致副本。保留密钥、时区和原任务环境。仅在本次冷启动传入 `QL_RUST_NODE_TAKEOVER=offline`。
 2. 候选任务和接管记录在同一个 SQLite 事务中校验并转移。已受理的手动、开机、定时和补偿任务沿用触发 ID。排队任务需有匹配的提交快照或原计划时间，仍受单实例、停用及最大等待规则限制。遇到冲突、未识别的来源、停止请求、无法核验的进程身份或排队任务已有执行证据时，拒绝整批转移。
 3. 已运行的任务按退出回执结算。只有可信的未启动证明才能让它再次排队。命令可能已产生外部副作用却缺少退出证据时，保留 `unknown` 并按触发 ID 对账。不要自动补跑。核实调度和执行记录后移除接管开关。
-4. 需要配套回退适配器时，停止 Rust，使用本分支的 Node 后端和完整锁定依赖。确认同版 Rust 二进制在回退镜像内可以执行 `--upgrade-probe`。仅有可执行权限无法保证架构和 libc 兼容。按下文的显式回退步骤交还调度权，验证交接后才可启动原版 Node。无法确认原所有者已停机时保持隔离。不要手工清除所有权标记。
+4. 回切使用原版 Node 镜像。按下节的离线步骤交还调度权。无法确认原所有者已停机时保持隔离。不要手工清除所有权标记。
 
-### 换回 2.23.0 或 2.24.0 原版镜像
+### 有积压或外部计划时换回原版 Node 镜像
+
+2.25 对照镜像在重启时会重建整个系统计划，并可能并发恢复同一任务的多个时间点。有已受理积压时也应使用本节的离线排空流程。Alpine 系统调度有手工计划时须同时保留原来的 `/etc/crontabs` 命名卷。只换镜像会让原 Node 覆盖外部条目。备份数据库不能单独恢复系统计划。
+
+需要保留外部计划时，环境文件中显式设置 `QL_SCHEDULER=system`。通过以下命令指定原系统卷和数据卷。不要使用空卷或其他面板的计划卷。
+
+```sh
+QL_HANDOFF_CRONTABS="$CRONTABS_VOLUME" \
+  bash server/tools/legacy-handoff.sh "$RUST_ID" "$NODE_ID" "$VOLUME" "$ENV_FILE" "$NAME"
+```
+
+脚本在排空前核对两个卷和 BusyBox 命令路径，将仓库的 `legacy-crontab.py` 只读挂载到原 Node 容器。首次发布和每次重新生成计划都从 root 持有的原文件提取外部条目，并与交接记录逐字节核对。遇到未知修改、缺卷、目录不安全或发布结果不符时停止，保留现场核查。保护期间允许查询 `crontab -l` 和面板发布，其他直接改写操作会被拒绝。请勿替换或删除挂载的工具文件。同一容器再次启动时核对容器内首次交接凭据、原调度锁文件和无积压状态。不要将 /run 作为共享卷。该路径仅适用于已验收的 Alpine root 镜像和独占命名卷。另行编排的外部调度源不能同时消费这些计划。
+
+#### 2.23.0 和 2.24.0 以及无需外部计划的回切
 
 旧版会重置排队状态，不能直接消费 Rust 持久队列。正常切换先停止提交并等待执行结束。如果 Rust 已异常退出，使用以下离线交接流程。**先停止原容器及自动重启和其他调度源，确认数据卷独占，备份完整数据卷、配置和密钥。** 禁止在共享卷或滚动更新中使用。
 
@@ -74,7 +87,7 @@ docker run --rm --network=none --pull=never --entrypoint /bin/bash -i \
 
 ### 直接换回未修改的 develop 镜像（隔离验收）
 
-仅针对已验证的 develop 表结构和启动流程。先停旧实例、禁用自动重启，确认数据卷独占，再在同一个卷上启动另一镜像。两端保持相同的密钥、时区和调度模式。保留切换前的一致备份。正常切换优先排空任务。
+直接回切仅用于已排空且无外部系统计划的卷。仅针对已验证的 develop 表结构和启动流程。先停旧实例、禁用自动重启，确认数据卷独占，再在同一个卷上启动另一镜像。两端保持相同的密钥、时区和调度模式。保留切换前的一致备份。正常切换优先排空任务。
 
 - 独立 Rust 在接收首个任务前安装 `cold_node.sql`。系统模式等待原 Node 确认最新系统计划，内置模式等待计划切换记录。原 Node 重新发布后，Rust 只接收能与当前数据库逐条匹配的托管命令。遇到手工改写的命令或未知外部条目，停止并核对计划。
 - 手动任务沿用提交快照。可由 BusyBox 执行的排队任务逐个保留原触发 ID 和任务版本，旧镜像领取并发名额时才绑定队列令牌。内置定时任务交给原版恢复流程。已受理的排队时间点与停机补跑策略分别处理，`catchup_seconds=0` 不丢弃已受理的工作。
@@ -87,6 +100,18 @@ python3 server/acceptance/verify-legacy.py "$NODE_ID" "$RUST_ID" system --direct
 python3 server/acceptance/verify-legacy.py "$NODE_ID" "$RUST_ID" system --backlog
 python3 server/acceptance/verify-legacy.py "$NODE_ID" "$RUST_ID" system --overlap
 ```
+
+验收延迟信号、未及时到达的信号、双名额排空和外部计划时使用以下命令。最后一条要求候选目录包含流水线生成的 image.json，SOURCE_COMMIT 取同一工件的完整提交号。
+
+```sh
+python3 server/acceptance/verify-legacy.py "$NODE_ID" "$RUST_ID" system --late-pulse --drain
+python3 server/acceptance/verify-legacy.py "$NODE_ID" "$RUST_ID" system --missing-pulse --drain
+python3 server/acceptance/verify-legacy.py "$NODE_ID" "$RUST_ID" node --drain
+python3 server/acceptance/verify-legacy.py "$NODE_ID" "$RUST_ID" system --drain
+TARGET_NAME=x64-musl SOURCE_COMMIT="$SHA" python3 server/acceptance/verify-crond.py "$CANDIDATE_DIR" "$NODE_ID"
+```
+
+BusyBox 日历在当分钟内等待信号，超过原定 2.5 秒使用日历登记并保留 recovery 来源。仍在同次启动内的这一类排队记录不会阻止下一分钟入队。历史恢复、跨分钟停顿、等待上限和实际启动时的单实例判断继续生效。离线排空仅串行处理同一单实例任务的已受理时间点，保留每条记录的原期限。停机期间尚未受理的时间点继续遵循补跑设置。
 
 新接管的卷默认保留 Node 手动执行 `@once` 后缀的行为。启用过 `QL_RUST_ONCE_AT=1` 或缺少模式记录的旧卷，仍会在有未消费的定时扩展时拒绝回退。
 

@@ -323,9 +323,16 @@ impl Timers {
                         // capacity/overlap skips. Let live rules keep their policy.
                         // Recovery itself can take longer than the six-entry
                         // queue. Include slots that elapsed while draining it.
-                        let replay =
-                            time <= self.replay_until || (durable::enabled() && at - time >= 1000);
-                        if durable::enabled() && durable::busy(&tx, id, replay)? {
+                        // A BusyBox minute is live even if its pulse arrives after
+                        // one second or the calendar has to supply the missing hint.
+                        // A closed minute and pre-boot work still drain in order.
+                        let pulse = source != "node";
+                        let period = if pulse { 60_000 } else { 1_000 };
+                        let replay = time <= self.replay_until
+                            || (durable::enabled() && at - time >= period);
+                        if durable::enabled()
+                            && durable::busy(&tx, id, replay, pulse.then_some(self.replay_until))?
+                        {
                             break;
                         }
                         queue::publish(

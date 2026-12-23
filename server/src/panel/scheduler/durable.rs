@@ -202,17 +202,25 @@ pub(super) fn save(tx: &Transaction, task: &Task, index: usize, next: i64, tz: &
     Ok(())
 }
 
-pub(super) fn busy(tx: &Transaction, id: i64, replay: bool) -> Result<bool> {
-    // The first live slot must also wait for the final recovery submission.
-    // A live/live pair still goes through the ordinary overlap policy.
+pub(super) fn busy(
+    tx: &Transaction,
+    id: i64,
+    replay: bool,
+    pulse_epoch: Option<i64>,
+) -> Result<bool> {
+    // A missing live crond pulse is reported as recovery. It can queue
+    // alongside the next live minute, just like a timely pulse. Do not
+    // exempt catch-up, older boots, long stalls or a running recovery.
     Ok(tx
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM CronTriggers WHERE cron_id=?1
-             AND state='queued' AND (?2 OR (source='recovery' AND owner='rust-timer')))
+             AND state='queued' AND (?2 OR (source='recovery' AND owner='rust-timer'
+             AND NOT coalesce(scheduled_at>?3 AND queued_at>=scheduled_at
+                              AND queued_at<scheduled_at+60000,0))))
              OR EXISTS(SELECT 1 FROM CronTriggers WHERE cron_id=?1
              AND state='running' AND (?2 OR (source='recovery' AND owner='rust-timer')))",
         )?
-        .query_row(params![id, replay], |r| r.get(0))?)
+        .query_row(params![id, replay, pulse_epoch], |r| r.get(0))?)
 }
 
 #[cfg(test)]

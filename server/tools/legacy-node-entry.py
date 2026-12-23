@@ -1,4 +1,4 @@
-"""Read-only admission check for the original 2.23/2.24 Docker entrypoint.
+"""Read-only admission check for the original Node Docker entrypoint.
 
 Run with python3 -I and an exclusively mounted, stopped panel volume. Old
 releases reset status on startup and cannot consume a durable Rust queue.
@@ -22,10 +22,18 @@ def require_drained():
     fd = os.open(database.with_suffix(".rust-timer.lock"), os.O_RDONLY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Only the same gated container may subsequently boot from legacy.
+        # The first start must still prove a parked Rust handback. Keep
+        # this witness on the container layer, never in the shared volume.
+        witness = Path("/run/ql-cold-handback")
+        stat = os.fstat(fd)
+        identity = f"{stat.st_dev}:{stat.st_ino}"
+        same_volume = witness.is_file() and not witness.is_symlink() and witness.read_text() == identity
         db = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0)
         try:
             ready, = db.execute("""
-                SELECT EXISTS(SELECT 1 FROM RustCronTransfer WHERE id=1 AND phase='parked')
+                SELECT EXISTS(SELECT 1 FROM RustCronTransfer WHERE id=1
+                                AND (phase='parked' OR (phase='legacy' AND ?=1)))
                   AND EXISTS(SELECT 1 FROM RustCronProduction WHERE id=1 AND pending IS NULL)
                   AND EXISTS(SELECT 1 FROM RustCronSpecial WHERE kind='once-mode' AND epoch='manual')
                   AND NOT EXISTS(SELECT 1 FROM CronTriggers WHERE state IN ('running','queued')
@@ -37,9 +45,12 @@ def require_drained():
                   AND NOT EXISTS(SELECT 1 FROM CronConcurrencyWaiters)
                   AND NOT EXISTS(SELECT 1 FROM RustSubscriptionQueue)
                   AND NOT EXISTS(SELECT 1 FROM RustDependencyQueue)
-            """).fetchone()
+            """, (int(same_volume),)).fetchone()
             if not ready:
                 raise ValueError("ownership is not parked or work remains")
+            if not same_volume:
+                with witness.open("x") as file:
+                    file.write(identity)
         finally:
             db.close()
     finally:

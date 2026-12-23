@@ -1,10 +1,12 @@
-"""Run an offline BusyBox schedule through two cold ownership changes on x64."""
+"""Run an offline BusyBox schedule through three cold ownership changes on x64."""
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import sys
+import tempfile
 import time
 
 if not __debug__ or os.environ["TARGET_NAME"] != "x64-musl":
@@ -12,7 +14,9 @@ if not __debug__ or os.environ["TARGET_NAME"] != "x64-musl":
 
 proof = Path(sys.argv[1])
 pair = json.loads((proof / "image.json").read_text())
-assert pair["handback"] == "passed" and pair["revision"] == os.environ["SOURCE_COMMIT"]
+old = sys.argv[2]
+assert re.fullmatch(r"sha256:[a-f0-9]{64}", old) and old != pair["image"]
+assert pair["role"] == "rust" and pair["revision"] == os.environ["SOURCE_COMMIT"]
 assert pair["probe"]["target"] == "linux-x64-musl"
 label = "ql-small-" + secrets.token_hex(16)
 settings = ["--network=none", "--pull=never", "--cpus=1", "--memory=1g", "--memory-swap=1g",
@@ -30,19 +34,48 @@ def docker(*args):
 
 def container(cid):
     spec = json.loads(docker("container", "inspect", cid))[0]
-    assert spec["Id"] == cid and spec["Config"]["Labels"]["ql.check"] == label
+    assert spec["Id"] == cid and "QL_ACCEPTANCE=" + label in spec["Config"]["Env"]
+    assert spec["HostConfig"]["NetworkMode"] == "none"
     return spec
 
 
-def launch(ref, *opts):
+def handback():
+    tool = Path(__file__).resolve().parents[1] / "tools/legacy-handoff.sh"
+    env = {**os.environ, "QL_HANDOFF_NETWORK": "none", "QL_HANDOFF_CPUS": "1",
+           "QL_HANDOFF_MEMORY": "1g", "QL_HANDOFF_PUBLISH": "", "QL_HANDOFF_CRONTABS": ""}
+    with tempfile.NamedTemporaryFile(mode="w") as cfg:
+        for i, arg in enumerate(settings):
+            if arg == "-e":
+                cfg.write(settings[i+1] + "\n")
+        cfg.flush()
+        cmd = ["bash", str(tool), pair["image"], old, volumes["/ql/data"], cfg.name, label]
+        # Simulate forgetting the original system volume. No Node process
+        # may start and no protected plan may be synthesized from SQLite.
+        refused = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60)
+        assert refused.returncode and "QL_HANDOFF_CRONTABS" in refused.stderr, refused.stderr
+        env["QL_HANDOFF_CRONTABS"] = volumes["/etc/crontabs"]
+        outcome = subprocess.run(cmd, env=env, text=True, stdout=subprocess.PIPE, timeout=145)
+        cid = outcome.stdout.strip()
+        if outcome.returncode:
+            raise RuntimeError("Guarded cold handback failed")
+        assert re.fullmatch("[a-f0-9]{64}", cid)
+        return cid
+
+
+def launch(ref, *opts, restart=False):
     mounts = ["-v", "/etc/crontabs"]
     if volumes:
         mounts = []
         for dest, name in volumes.items():
             assert not docker("ps", "-q", "--filter", "volume=" + name)
             mounts.extend(["--mount", f"type=volume,src={name},dst={dest}"])
-    cid = docker("run", "-d", *settings, *mounts, *opts, ref)
-    containers.append(cid)
+    if restart:
+        cid = containers[-1]
+        assert container(cid)["Image"] == old == ref
+        assert docker("start", cid) == cid
+    else:
+        cid = handback() if ref == old and volumes else docker("run", "-d", *settings, *mounts, *opts, ref)
+        containers.append(cid)
     spec = container(cid)
     assert spec["Image"] == ref
     mounted = {v["Destination"]: v["Name"] for v in spec["Mounts"] if v["Type"] == "volume"}
@@ -71,7 +104,9 @@ def launch(ref, *opts):
 
 
 # The initial volume is anonymous. Use only the live API to add a managed rule.
-seed = (Path(__file__).parent / "cases/common.py").read_text() + r"""
+common = (Path(__file__).parent / "cases/common.py").read_text()
+login = common[:common.index('assert not call("system")')] + common[common.index('token = call('):]
+seed = common + r"""
 import subprocess
 call('scripts', dict(filename='minute.sh', path='', content='#!/bin/bash\ndate +%s >>/ql/data/minutes\n'), 'POST')
 call('crons', dict(name='minute', schedule='* * * * *', command='task minute.sh', catchup_seconds=0), 'POST')
@@ -85,20 +120,51 @@ else:
 external = '# preserved  entry\n* * * * * date +%s >>/ql/data/external\n'
 subprocess.run(['crontab', '-'], input=plan.read_text()+external, text=True, check=True)
 """
+republish = login + r"""
+import subprocess
+plan = Path('/etc/crontabs/root')
+external = '# preserved  entry\n* * * * * date +%s >>/ql/data/external\n'
+assert plan.read_text().count(external) == 1
+call('crons', dict(name='new', schedule='0 0 29 2 *', command='task minute.sh', catchup_seconds=0), 'POST')
+for _ in range(200):
+    current = plan.read_text()
+    if current.count('QL_SYSTEM_DISPATCHED') == 2:
+        break
+    time.sleep(.1)
+else:
+    raise TimeoutError('Node did not republish the new rule')
+assert current.count(external) == 1
+assert subprocess.check_output(['crontab', '-l'], text=True) == current
+# A concurrent administrator change must not be silently overwritten.
+altered = current + '# unexpected local edit\n'
+try:
+    plan.write_text(altered)
+    rejected = subprocess.run(['crontab', str(root/'config/crontab.list')], capture_output=True, text=True)
+    assert rejected.returncode and 'unrecognized root crontab' in rejected.stderr
+    assert plan.read_text() == altered
+finally:
+    plan.write_text(current)
+subprocess.run(['crontab', str(root/'config/crontab.list')], check=True)
+assert plan.read_text() == current
+assert db.execute('SELECT installed,pending FROM RustCronProduction WHERE id=1').fetchone() == (current,None)
+"""
 verify = r"""
 import json,sqlite3,sys,time
 from pathlib import Path
 root = Path('/ql/data')
-native = sys.argv[1] == 'native'
+native = sys.argv[1] in ('native','again')
 db = sqlite3.connect('file:/ql/data/db/database.sqlite?mode=ro', uri=True, isolation_level=None)
 spool = Path('/etc/crontabs')
 plan = (spool/'root').read_text()
 assert plan.count('# preserved  entry\n* * * * * date +%s >>/ql/data/external\n') == 1
 active = [s for s in plan.splitlines() if not s.lstrip().startswith('#') and 'QL_SYSTEM_DISPATCHED' in s]
-assert len(active) == int(not native)
+assert len(active) == (2 if sys.argv[1] in ('return','restart') else int(not native))
 assert ('# Qinglong Rust managed pulse spool' in plan) == native
-assert (root/'config/.rust-scheduler').exists() == native
-assert bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='RustCronFence'").fetchone()) == native
+if sys.argv[1] in ('return','restart'):
+    assert db.execute("SELECT phase FROM RustCronTransfer WHERE id=1").fetchone() == ('legacy',)
+else:
+    assert (root/'config/.rust-scheduler').exists() == native
+    assert bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='RustCronFence'").fetchone()) == native
 daemons = 0
 for f in Path('/proc').glob('[0-9]*/comm'):
     try:
@@ -151,19 +217,34 @@ print(json.dumps(dict(slot=slot, managed=minutes, external=outside, native=nativ
 """
 try:
     for mode, image, flag in [
-        ("seed", pair["image"], []),
-        ("native", pair["standalone"], ["-e", "QL_RUST_NODE_TAKEOVER=offline"]),
-        ("return", pair["image"], ["-e", "QL_RUST_ROLLBACK=1"]),
+        ("seed", old, []),
+        ("native", pair["image"], ["-e", "QL_RUST_NODE_TAKEOVER=offline"]),
+        ("return", old, []),
+        ("restart", old, []),
+        ("again", pair["image"], ["-e", "QL_RUST_NODE_TAKEOVER=offline"]),
     ]:
-        cid = launch(image, *flag)
+        cid = launch(image, *flag, restart=mode == "restart")
         if mode == "seed":
             docker("exec", cid, "python3", "-I", "-c", seed, mode)
+        if mode == "return":
+            docker("exec", cid, "python3", "-I", "-c", republish, mode)
+        if mode == "restart":
+            docker("exec", cid, "/usr/local/bin/crontab", "--published")
         result = json.loads(docker("exec", cid, "python3", "-I", "-c", verify, mode))
         assert all(p["slot"]//60 in result["managed"] for p in results)
+        assert all(p["slot"]//60 in result["external"] for p in results)
+        print(mode, result, flush=True)
         results.append(result)
         docker("kill", "--signal=KILL", cid)
         assert not container(cid)["State"]["Running"]
 finally:
+    # Also collect a failed handback that created the named container
+    # before readiness failed. Verify its unique environment and mounts.
+    stranded = docker("ps", "-aq", "--no-trunc", "--filter", "name=^/" + label + "$")
+    if stranded and stranded not in containers:
+        spec = container(stranded)
+        assert {m["Name"] for m in spec["Mounts"] if m["Type"]=="volume"} == set(volumes.values())
+        containers.append(stranded)
     for cid in reversed(containers):
         container(cid)
         docker("rm", "-fv", cid)

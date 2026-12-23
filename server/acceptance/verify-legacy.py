@@ -10,9 +10,14 @@ import time
 if not __debug__:
     raise SystemExit("Run with Python assertions enabled")
 original, native, scheduler, *options = sys.argv[1:]
-assert options in ([], ["--direct"], ["--backlog"], ["--overlap"])
+drain = "--drain" in options
+pulse = options[:1] in (["--late-pulse"], ["--missing-pulse"])
+if pulse:
+    assert scheduler == "system" and options[1:] in ([], ["--drain"])
+else:
+    assert options in ([], ["--direct"], ["--backlog"], ["--overlap"], ["--drain"])
 overlap = options == ["--overlap"]
-backlog = overlap or options == ["--backlog"]
+backlog = pulse or overlap or options in (["--backlog"], ["--drain"])
 direct = bool(options)
 assert scheduler in ("system", "node") and original != native
 assert all(re.fullmatch(r"sha256:[a-f0-9]{64}", i) for i in (original, native))
@@ -109,7 +114,7 @@ login = common[:common.index("assert not call(\"system\")")] + common[common.ind
 probe = r"""
 import subprocess
 system = sys.argv[2] == 'system'
-backlog = sys.argv[3:] in (['--backlog'], ['--overlap'])
+backlog = sys.argv[3:4] in (['--backlog'], ['--overlap'], ['--drain'], ['--late-pulse'], ['--missing-pulse'])
 rust = mode in ('first', 'recovery', 'again')
 if mode == 'seed':
     assert not Path('/ql/bin/qinglong-runtime-shadow').exists()
@@ -159,27 +164,65 @@ if mode != 'seed':
     if not rust:
         assert res['phase'] == 'legacy', res
 if backlog and mode == 'first':
-    # Hold the only permit across two real minute boundaries.
-    call('system/config/cron-concurrency', {'cronConcurrency': 1}, 'PUT')
-    assert call('system/config')['effectiveCronConcurrency'] == 1
+    # Drain tests free two permits simultaneously. The two accepted slots
+    # of the same single-instance task must still run serially.
+    permits = 2 if sys.argv[3:] == ['--drain'] else 1
+    call('system/config/cron-concurrency', {'cronConcurrency': permits}, 'PUT')
+    assert call('system/config')['effectiveCronConcurrency'] == permits
     call('scripts', dict(filename='busy.sh', path='', content='#!/bin/bash\necho started >>/ql/data/busy\nsleep 190\n'), 'POST')
     call('crons', dict(name='busy', command='task busy.sh', schedule='0 0 29 2 *'), 'POST')
-    busy, = db.execute("SELECT id FROM Crontabs WHERE name='busy'").fetchone()
+    if permits == 2:
+        call('crons', dict(name='busy2', command='task busy.sh', schedule='0 0 29 2 *'), 'POST')
+    busy = [v[0] for v in db.execute("SELECT id FROM Crontabs WHERE name IN ('busy','busy2')")]
+    assert len(busy) == permits
     target = (int(time.time()+8)//60+1)*60
     time.sleep(max(0, target-7-time.time()))
-    call('crons/run', [busy], 'PUT')
+    call('crons/run', busy, 'PUT')
     for _ in range(75):
-        if (root/'busy').exists():
+        if (root/'busy').exists() and len((root/'busy').read_text().splitlines()) == permits:
             break
         time.sleep(.05)
-    assert (root/'busy').read_text().splitlines() == ['started']
+    assert (root/'busy').read_text().splitlines() == ['started'] * permits
+    # Hold only this isolated BusyBox daemon across the first boundary.
+    # No writes to either the pulse files or the trigger ledger.
+    fault = sys.argv[3:4]
+    if fault in (['--late-pulse'], ['--missing-pulse']):
+        import signal
+        assert system and os.getpid() != 1 and time.time() < target
+        daemon, = [int(f.parent.name) for f in Path('/proc').glob('[0-9]*/comm')
+                   if f.exists() and f.read_text().strip() == 'crond']
+        assert daemon > 1
+        os.kill(daemon, signal.SIGSTOP)
+        try:
+            release = target + (1.5 if fault == ['--late-pulse'] else 4)
+            time.sleep(max(0, release-time.time()))
+        finally:
+            os.kill(daemon, signal.SIGCONT)
+    def snapshot():
+        return dict(at=time.time(), slots=db.execute(
+            "SELECT scheduled_at,source,state,reason,queued_at,started_at FROM CronTriggers WHERE cron_id=? ORDER BY scheduled_at",
+            (ident,)).fetchall(), cursor=db.execute(
+            "SELECT next_at FROM RustCronCursors WHERE cron_id=?", (ident,)).fetchall(),
+            pulses=[p.stat().st_mtime for p in Path('/etc/crontabs').glob('.pulse-*')])
+    time.sleep(max(0, target+6-time.time()))
+    first = snapshot()
     time.sleep(max(0, target+66-time.time()))
     pending = db.execute("SELECT id,scheduled_at FROM CronTriggers WHERE cron_id=? AND state='queued' AND started_at IS NULL ORDER BY scheduled_at", (ident,)).fetchall()
+    res['observations'] = [first, snapshot()]
+    print(json.dumps(res['observations']), file=sys.stderr, flush=True)
     assert [s for _, s in pending] == [target*1000,(target+60)*1000], pending
+    if fault in (['--late-pulse'], ['--missing-pulse']):
+        admitted, = [row for row in first['slots'] if row[0] == target*1000]
+        assert admitted[2] == 'queued' and admitted[4] >= (target+1)*1000, admitted
+        if fault == ['--missing-pulse']:
+            assert admitted[1] == 'recovery' and admitted[4] < (target+4)*1000
+        else:
+            assert admitted[1] == 'system' and admitted[4] < (target+2.5)*1000
     res['queued'] = pending
 if backlog and mode in ('return', 'again'):
-    assert (root/'busy').read_text().splitlines() == ['started']
-    assert db.execute("SELECT t.state,t.reason FROM CronTriggers t JOIN Crontabs c ON t.cron_id=c.id WHERE c.name='busy'").fetchall() == [('unknown','restart')]
+    permits = 2 if sys.argv[3:] == ['--drain'] else 1
+    assert (root/'busy').read_text().splitlines() == ['started'] * permits
+    assert db.execute("SELECT t.state,t.reason FROM CronTriggers t JOIN Crontabs c ON t.cron_id=c.id WHERE c.name IN ('busy','busy2')").fetchall() == [('unknown','restart')] * permits
 if mode != 'first':
     slot = (int(time.time()+4)//60+1)*60
     time.sleep(max(0, slot+1-time.time()))
@@ -190,7 +233,9 @@ if mode != 'first':
             break
         time.sleep(.1)
     else:
-        raise AssertionError((mode, slot, minutes, rows))
+        raise AssertionError((mode, slot, minutes, rows, db.execute(
+            'SELECT id,reason,scheduled_at,queued_at,started_at,finished_at FROM CronTriggers WHERE cron_id=? ORDER BY rowid',
+            (ident,)).fetchall()))
     # Different slots may legitimately drain in the same wall minute.
     assert len(rows) == len(minutes), (rows, minutes)
     if backlog:
@@ -215,6 +260,25 @@ try:
     if not direct:
         modes.insert(2, "recovery")
     for mode in modes:
+        if mode == "return" and drain:
+            assert not docker("ps", "-q", "--filter", "volume=" + volume)
+            # Drain the exact admitted IDs before the historical scheduler
+            # can race both single-instance submissions against one another.
+            docker("run", "--rm", *env, "-v", volume + ":/ql/data",
+                   "-e", "QL_RUST_LEGACY_DRAIN=1", "-e", "QL_RUST_NODE_TAKEOVER=offline", native)
+            proof = docker("run", "--rm", *env, "-v", volume + ":/ql/data:ro",
+                           "--entrypoint", "python3", native, "-I", "-c", """
+import json,sqlite3
+db = sqlite3.connect('file:/ql/data/db/database.sqlite?mode=ro', uri=True)
+assert db.execute("SELECT phase FROM RustCronTransfer").fetchall() == [('parked',)]
+print(json.dumps(db.execute("SELECT id,scheduled_at,started_at,finished_at,state,counted FROM CronTriggers WHERE owner='rust-timer' AND scheduled_at IS NOT NULL ORDER BY scheduled_at").fetchall()))
+""")
+            slots = {row[0] for row in steps[1]["queued"]}
+            drained = [r for r in json.loads(proof) if r[0] in slots]
+            assert [r[:2] for r in drained] == steps[1]["queued"], proof
+            assert all(r[4:] == ["finished", 1] for r in drained), proof
+            assert drained[0][2] <= drained[0][3] <= drained[1][2] <= drained[1][3], proof
+            print("drained", proof, file=sys.stderr, flush=True)
         cid, volume = start(original if mode in ("seed", "return") else native)
         source = common if mode == "seed" else login
         result = json.loads(docker("exec", "-i", cid, "python3", "-I", "-", mode, scheduler, *options, script=source + "\n" + probe))
@@ -249,4 +313,4 @@ finally:
         inspect(cid)
         docker("rm", "-fv", cid)
 assert volume not in docker("volume", "ls", "-q").splitlines()
-print(json.dumps(dict(original=original, native=native, scheduler=scheduler, direct=direct, backlog=backlog, overlap=overlap, steps=steps, cleaned=True)))
+print(json.dumps(dict(original=original, native=native, scheduler=scheduler, direct=direct and not drain, drained=drain, backlog=backlog, overlap=overlap, steps=steps, cleaned=True)))
