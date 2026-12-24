@@ -182,7 +182,7 @@ module.exports = async function scriptApi(name, p = {}) {
     case 'systemNotify':
       if (typeof p.notificationInfo?.type === 'number') {
         const modes =
-          'gotify goCqHttpBot serverChan pushDeer bark chat telegramBot dingtalkBot weWorkBot weWorkApp aibotk iGot pushPlus wePlusBot email pushMe feishu webhook chronocat ntfy wxPusherBot wxPusherSpt wpush opush'.split(
+          'gotify goCqHttpBot serverChan pushDeer bark chat telegramBot dingtalkBot weWorkBot weWorkApp aibotk iGot pushPlus wePlusBot email pushMe feishu webhook chronocat ntfy wxPusherBot wxPusherSpt wpush opush meowpush'.split(
             ' ',
           );
         const type = modes[p.notificationInfo.type];

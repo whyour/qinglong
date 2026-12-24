@@ -23,6 +23,7 @@ export enum NotificationMode {
   'openiLink' = 'openiLink',
   'wpush' = 'wpush',
   'opush' = 'opush',
+  'meowpush' = 'meowpush',
 }
 
 abstract class NotificationBaseInfo {
@@ -187,6 +188,13 @@ export class OpushNotification extends NotificationBaseInfo {
   public opushUrl = '';
 }
 
+export class MeowPushNotification extends NotificationBaseInfo {
+  public meowpushKey = '';
+  public meowpushGroup?: string;
+  public meowpushLevel?: string;
+  public meowpushUrl?: string;
+}
+
 export interface NotificationInfo
   extends GoCqHttpBotNotification,
     GotifyNotification,
@@ -212,4 +220,5 @@ export interface NotificationInfo
     WxPusherSptNotification,
     OpeniLinkNotification,
     WpushNotification,
-    OpushNotification {}
+    OpushNotification,
+    MeowPushNotification {}

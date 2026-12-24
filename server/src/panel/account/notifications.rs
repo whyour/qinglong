@@ -213,6 +213,18 @@ fn execute(path: &std::path::Path, en: bool, job: Job) -> rusqlite::Result<Optio
             override_config,
         } => {
             let current = match override_config {
+                Some(mut config) if mode(&config) == "meowpush" => {
+                    // Per-send options override only this provider. Never copy secrets
+                    // from another channel or persist a task's overrides.
+                    if let Some(defaults) = saved(&conn)?.filter(|v| mode(v) == "meowpush") {
+                        for key in ["meowpushKey", "meowpushLevel", "meowpushGroup", "meowpushUrl"] {
+                            if config.get(key).is_none() && let Some(v) = defaults.get(key) {
+                                config[key] = v.clone();
+                            }
+                        }
+                    }
+                    Some(config)
+                }
                 Some(config) => Some(config),
                 None => saved(&conn)?,
             };

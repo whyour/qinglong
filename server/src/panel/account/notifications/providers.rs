@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod mail;
+mod meowpush;
 mod webhook;
 
 // Keep this list aligned with NotificationService.modeMap (which includes
@@ -41,6 +42,7 @@ pub(super) const MODES: &[&str] = &[
     "openiLink",
     "wpush",
     "opush",
+    "meowpush",
 ];
 
 pub(super) fn escape(s: &str) -> String {
@@ -469,6 +471,7 @@ pub(super) fn deliver(config: &Value, title: &str, body: &str, en: bool) -> Sent
             }
             Http::post("https://api.wpush.cn/api/v1/send").json(data)
         }
+        "meowpush" => meowpush::request(config, title, body)?,
         "opush" => {
             let key = get("opushKey");
             let url = if key.starts_with("http") {
@@ -500,6 +503,7 @@ pub(super) fn deliver(config: &Value, title: &str, body: &str, en: bool) -> Sent
 fn accepted(mode: &str, response: &Reply) -> bool {
     let value = &response.json;
     match mode {
+        "meowpush" => meowpush::accepted(response),
         "gotify" => value["id"].is_number(),
         "goCqHttpBot" => value["retcode"] == 0,
         "serverChan" => value["errno"] == 0 || value["code"] == 0 || value["data"]["errno"] == 0,

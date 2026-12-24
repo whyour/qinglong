@@ -54,6 +54,7 @@ export const NotificationModeStringMap = {
   21: 'wxPusherSpt',
   22: 'wpush',
   23: 'opush',
+  24: 'meowpush',
 } as const;
 
 export const LINUX_DEPENDENCE_COMMAND: Record<

@@ -19,6 +19,7 @@ const fixed = [
   'www.weplusbot.com',
   'wxpusher.zjiecode.com',
   'api.wpush.cn',
+  'send.meowpush.com',
   'smtp.qq.com',
 ];
 const secret = 'fixture-signature';
@@ -172,6 +173,8 @@ module.exports = async (t) => {
     res.end(
       JSON.stringify({
         id: 1,
+        accepted: 2,
+        failed: 0,
         code,
         StatusCode: 0,
         errcode: 0,
@@ -342,6 +345,13 @@ module.exports = async (t) => {
       },
       { type: 'wxPusherSpt', wxPusherSptList: ' A, B' },
       { type: 'wpush', wpushApiKey: 'fixture', wpushTopicCode: 'test' },
+      {
+        type: 'meowpush',
+        meowpushKey: 'mp-fixture',
+        meowpushGroup: ' jobs ',
+        meowpushLevel: 'time-sensitive',
+        meowpushUrl: 'myapp://jobs/1',
+      },
     );
   return {
     cases,

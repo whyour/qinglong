@@ -194,7 +194,7 @@ module.exports = async (
             modes.add(config.type);
           });
         }
-        if (fixture.secure) assert.equal(modes.size, 25);
+        if (fixture.secure) assert.equal(modes.size, 26);
         t.diagnostic(
           modes.size +
             ' notification modes compared, ' +

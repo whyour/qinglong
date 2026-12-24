@@ -164,6 +164,10 @@ push_config = {
     'OPUSH_GROUP': '',                  # Opush 推送消息的分组，可选
     'OPUSH_LEVEL': '',                  # Opush 推送消息的级别：active、timeSensitive、passive、critical
     'OPUSH_URL': '',                    # Opush 点击通知跳转的 URL，可选
+    'MEOWPUSH_KEY': '',                 # 喵Push 推送密钥：https://docs.meowpush.com/zh/developer/connect/
+    'MEOWPUSH_GROUP': '',               # 可选，通知分组，最多 64 个字符
+    'MEOWPUSH_LEVEL': '',               # 可选，passive、active（默认）或 time-sensitive
+    'MEOWPUSH_URL': '',                 # 可选，点击通知打开的完整链接，支持自定义协议
 }
 # fmt: on
 
@@ -1151,6 +1155,59 @@ def wpush(title: str, content: str) -> Optional[bool]:
     return all(audit_results) if audit_results else None
 
 
+def meowpush(title: str, content: str) -> Optional[bool]:
+    """使用喵Push 推送密钥发送通知。"""
+    key = (push_config.get("MEOWPUSH_KEY") or "").strip()
+    if not key:
+        return None
+    body = content.strip() or title.strip()
+    if not key.startswith("mp") or not body:
+        print("喵Push 推送密钥未以 mp 开头或正文为空")
+        return False
+    data = {"key": key, "body": body[:4000]}
+    fields = [push_config.get(k, "") for k in ("MEOWPUSH_GROUP", "MEOWPUSH_LEVEL", "MEOWPUSH_URL")]
+    if not all(isinstance(field, str) for field in fields):
+        print("喵Push 可选参数必须是字符串")
+        return False
+    group, level, url = (field.strip() for field in fields)
+    if len(group) > 64:
+        print("喵Push 通知分组不得超过 64 个字符")
+        return False
+    if group:
+        data["group"] = group
+    if level:
+        if level not in ("passive", "active", "time-sensitive"):
+            print("喵Push 通知级别无效")
+            return False
+        data["level"] = level
+    if url:
+        try:
+            parsed = urllib.parse.urlsplit(url)
+            if (len(url) > 2048 or re.search(r"\s", url) or not parsed.scheme
+                    or (parsed.scheme in ("http", "https") and not parsed.hostname)):
+                return False
+            # Accessing port also validates that it is in range.
+            _ = parsed.port
+        except ValueError:
+            return False
+        data["url"] = url
+    if title:
+        data["title"] = title[:256]
+    response = requests.post(
+        "https://send.meowpush.com/", json=data,
+        timeout=REQUEST_TIMEOUT, allow_redirects=False,
+    )
+    if 200 <= response.status_code < 300:
+        result = response.json()
+        if (isinstance(result, dict) and type(result.get("accepted")) is int
+                and result["accepted"] > 0 and type(result.get("failed")) is int
+                and result["failed"] == 0):
+            print("喵Push 通知已受理")
+            return True
+    print("喵Push 通知未能全部受理")
+    return False
+
+
 def opush(title: str, content: str) -> Optional[bool]:
     """
     通过 Opush 推送消息。
@@ -1403,6 +1460,8 @@ def add_notify_function():
         notify_function.append(wpush)
     if push_config.get("OPUSH_KEY"):
         notify_function.append(opush)
+    if (push_config.get("MEOWPUSH_KEY") or "").strip():
+        notify_function.append(meowpush)
     if not notify_function:
         print(f"无推送渠道，请检查通知变量是否正确")
     return notify_function
