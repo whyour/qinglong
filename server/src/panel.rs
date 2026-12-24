@@ -373,11 +373,33 @@ mod pending_auth_tests {
 // Only allowlisted public profile fields leave the authentication layer.
 struct Profile(Value);
 
+fn demo() -> bool {
+    static DEMO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DEMO.get_or_init(|| std::env::var("DeployEnv").as_deref() == Ok("demo"))
+}
+
 async fn authenticate(
     State(sessions): State<Sessions>,
     mut request: Request,
     next: Next,
 ) -> Response {
+    // Demo has no execution workers. Do not acknowledge commands or enqueue
+    // work which could run when the volume returns to normal mode.
+    if demo()
+        && !matches!(
+            *request.method(),
+            axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+        )
+        && !initialization::is_credential_request(&request)
+        && !matches!(request.uri().path(), "/api/user" | "/api/user/logout")
+        && request.uri().path().split('/').nth(2) != Some("crons")
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            PanelJson(json!({"code":403, "message":"Demo mode"})),
+        )
+            .into_response();
+    }
     // Both endpoints are on develop's exact public whitelist. A supplied
     // Bearer credential must still pass the existing authorization.
     if matches!(request.uri().path(), "/open/auth/token" | "/open/system")

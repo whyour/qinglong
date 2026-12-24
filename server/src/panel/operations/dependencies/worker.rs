@@ -421,7 +421,35 @@ impl Action {
     }
 }
 
+// Existing installations may have disappeared with the old container layer.
+// Preserve pending user actions (including removals) and never retry a claimed
+// operation of uncertain outcome. The worker probes before installing.
+fn restore_queue(tx: &rusqlite::Transaction<'_>, boot: &str, en: bool) -> Result<bool> {
+    if tx.execute(
+        "INSERT OR IGNORE INTO RustCronSpecial(kind,epoch) VALUES('dependencies',?1)",
+        [boot],
+    )? == 0
+    {
+        return Ok(false);
+    }
+    tx.execute(
+        "INSERT INTO RustDependencyQueue(id,remove,force,en)
+        SELECT d.id,0,0,?1 FROM Dependences d
+        WHERE d.status IN (1,6) AND NOT EXISTS (SELECT 1 FROM RustDependencyQueue q WHERE q.id=d.id)
+        ORDER BY d.type DESC,d.createdAt DESC,d.id DESC",
+        [en],
+    )?;
+    tx.execute(
+        "UPDATE Dependences SET status=6,log='[]'
+        WHERE status=1 AND id IN (SELECT id FROM RustDependencyQueue
+        WHERE started=0 AND remove=0 AND cancelled=0)",
+        [],
+    )?;
+    Ok(true)
+}
+
 pub(crate) struct Worker {
+    sources: Option<tokio::task::JoinHandle<()>>,
     root: PathBuf,
     action: Option<Action>,
     refresh: Option<Refresh>,
@@ -448,8 +476,32 @@ impl Worker {
              updatedAt=strftime('%Y-%m-%d %H:%M:%f +00:00','now')
           WHERE id IN(SELECT id FROM RustDependencyQueue WHERE started=1);
           DELETE FROM RustDependencyQueue WHERE started=1 OR id NOT IN (SELECT id FROM Dependences);")?;
+        let mut restore = false;
+        let mut linux = false;
+        if let Ok(epoch) = std::env::var("QL_RUST_BOOT_ID") {
+            let info = config(&tx).unwrap_or_default();
+            restore = restore_queue(
+                &tx,
+                &epoch,
+                info["info"]["lang"]
+                    .as_str()
+                    .is_some_and(|v| v.starts_with("en")),
+            )?;
+            linux = tx.query_row("SELECT EXISTS(SELECT 1 FROM RustDependencyQueue q JOIN Dependences d ON d.id=q.id WHERE d.type=2 AND q.remove=0)",[],|row|row.get(0))?;
+            restore &= linux
+                || ["pythonMirror", "nodeMirror", "linuxMirror"]
+                    .iter()
+                    .any(|k| info["info"][*k].as_str().is_some_and(|v| !v.is_empty()));
+        }
         tx.commit()?;
+        let sources = restore.then(|| {
+            tokio::spawn(super::super::system::restore_sources(
+                path.to_owned(),
+                linux,
+            ))
+        });
         Ok(Some(Self {
+            sources,
             root,
             action: None,
             refresh: None,
@@ -458,10 +510,18 @@ impl Worker {
     }
 
     pub(crate) fn busy(&self) -> bool {
-        self.action.is_some() || self.refresh.is_some()
+        self.sources.is_some() || self.action.is_some() || self.refresh.is_some()
     }
 
     pub(crate) fn tick(&mut self, db: &mut Connection, version: i64, stopping: bool) -> Result<()> {
+        if let Some(sources) = &self.sources {
+            if stopping {
+                sources.abort();
+            } else if !sources.is_finished() {
+                return Ok(());
+            }
+            self.sources = None;
+        }
         if self.idle == Some(version) && !stopping {
             return Ok(());
         }
@@ -506,4 +566,46 @@ impl Worker {
         };
         Ok(())
     }
+}
+
+#[test]
+fn startup_preserves_accepted_actions_and_only_requeues_installed_or_pending() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE RustCronSpecial(kind TEXT,epoch TEXT,PRIMARY KEY(kind,epoch));
+    CREATE TABLE Dependences(id INTEGER PRIMARY KEY, type INTEGER, status INTEGER, createdAt INTEGER,log TEXT);
+    CREATE TABLE RustDependencyQueue(seq INTEGER PRIMARY KEY,id INTEGER UNIQUE,remove INTEGER,force INTEGER,en INTEGER,started INTEGER DEFAULT 0,cancelled INTEGER DEFAULT 0);
+    INSERT INTO Dependences VALUES (1,0,1,1,'[]'),(2,1,6,1,'[]'),(3,2,1,1,'[]'),
+      (4,1,3,1,'[]'),(5,0,7,1,'[]'),(6,1,2,1,'[]'),(7,0,0,1,'[]');
+    INSERT INTO RustDependencyQueue(id,remove,force,en) VALUES(4,1,1,1);")?;
+    let tx = db.transaction()?;
+    assert!(restore_queue(&tx, "one", false)?);
+    let rows = tx
+        .prepare("SELECT id,remove,force FROM RustDependencyQueue ORDER BY seq")?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, bool>(1)?,
+                r.get::<_, bool>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        rows,
+        [
+            (4, true, true),
+            (3, false, false),
+            (2, false, false),
+            (1, false, false)
+        ]
+    );
+    tx.execute_batch(
+        "DELETE FROM RustDependencyQueue;UPDATE Dependences SET status=1 WHERE id=3;",
+    )?;
+    assert!(!restore_queue(&tx, "one", false)?);
+    assert_eq!(
+        tx.query_row("SELECT count(*) FROM RustDependencyQueue", [], |r| r
+            .get::<_, i64>(0))?,
+        0
+    );
+    Ok(())
 }

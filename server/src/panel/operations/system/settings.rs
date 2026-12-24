@@ -237,6 +237,69 @@ fn rewrite(content: &str, target: &str) -> Result<String> {
     }
     Ok(result)
 }
+// Rebuild package-manager state from the volume before the first dependency
+// probe. Never run a shell or log stored mirror credentials. A slow APT index
+// refresh must not hold a SQLite transaction or block the scheduler.
+pub(in crate::panel::operations) async fn restore_sources(database: PathBuf, needs_linux: bool) {
+    let _guard = SETTINGS.lock().await;
+    let config = match crate::open(&database)
+        .map_err(|_| ())
+        .and_then(|db| super::config(&db).map_err(|_| ()))
+    {
+        Ok(value) => value,
+        Err(()) => {
+            eprintln!("Could not read package source settings");
+            return;
+        }
+    };
+    let info = &config["info"];
+    let mirror = |name: &str| info[name].as_str().filter(|s| !s.is_empty());
+    if let Some(text) = mirror("pythonMirror") {
+        let mut pip = Command::new("pip3");
+        pip.args(["config", "set", "global.index-url", text]);
+        restore_command(pip, "Python", 10).await;
+    }
+    if let Some(text) = mirror("nodeMirror") {
+        let mut node = pnpm();
+        node.args(["config", "set", "registry", text]);
+        restore_command(node, "Node", 10).await;
+    }
+    let refresh = if let Some(text) = mirror("linuxMirror") {
+        match linux(text).await {
+            Ok(cmd) => Some(cmd),
+            Err(_) => {
+                eprintln!("Could not restore Linux package sources");
+                None
+            }
+        }
+    } else if needs_linux
+        && Path::new("/etc/apt").is_dir()
+        && !fs::read_dir("/var/lib/apt/lists").is_ok_and(|mut files| {
+            files.any(|f| f.is_ok_and(|f| f.file_name().to_string_lossy().contains("_Packages")))
+        })
+    {
+        Some(linux_index(false))
+    } else {
+        None
+    };
+    if let Some(cmd) = refresh {
+        restore_command(cmd, "Linux", 90).await;
+    }
+}
+
+async fn restore_command(mut cmd: Command, source: &str, seconds: u64) {
+    let status = cmd
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if !matches!(tokio::time::timeout(std::time::Duration::from_secs(seconds), status).await, Ok(Ok(s)) if s.success())
+    {
+        eprintln!("Could not restore {source} package source");
+    }
+}
+
 async fn linux(mirror: &str) -> Result<Command> {
     let os = fs::read_to_string("/etc/os-release")?;
     let field = |key: &str| {
@@ -267,6 +330,10 @@ async fn linux(mirror: &str) -> Result<Command> {
     }
     let next = rewrite(&text, if mirror.is_empty() { default } else { mirror })?;
     write_system(&path, &next).await?;
+    Ok(linux_index(alpine))
+}
+
+fn linux_index(alpine: bool) -> Command {
     let mut cmd = if alpine {
         Command::new("apk")
     } else {
@@ -286,7 +353,7 @@ async fn linux(mirror: &str) -> Result<Command> {
             "Acquire::CompressionTypes::Order::=xz",
         ]);
     }
-    Ok(cmd)
+    cmd
 }
 fn publish(node: bool, text: &str, finished: bool) {
     let name = if node {

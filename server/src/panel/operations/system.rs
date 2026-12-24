@@ -27,6 +27,7 @@ mod commands;
 use crate::panel::upgrade as release;
 pub(crate) mod restore;
 mod settings;
+pub(super) use settings::restore_sources;
 mod update;
 
 static EVENTS: OnceLock<Hub> = OnceLock::new();

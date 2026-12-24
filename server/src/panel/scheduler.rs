@@ -446,6 +446,9 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
         return Err("invalid production scheduler role".into());
     }
     let all = control.is_some() && spec == "all";
+    if super::demo() && (!all || !crate::bootstrap::enabled() || draining()) {
+        return Err("demo requires a standalone panel without a handoff".into());
+    }
     let paths = execution::Paths::new(path)?;
     let lock = fs::OpenOptions::new()
         .create(true)
@@ -480,6 +483,23 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
     let mut seen = version(&db)?;
     production::check(&db)?;
     durable::initialize(&db, all)?;
+    if super::demo() {
+        // Keep the database lock and authenticated control channel, but do
+        // not take over cron, reconcile live jobs, dispatch workers or arm timers.
+        let inbox = control.as_mut().ok_or("missing demo control channel")?;
+        let mut scope = Selection::default();
+        let mut timers = Timers::default();
+        loop {
+            tokio::select! {
+                _=term.recv()=>return Ok(()),
+                _=interrupt.recv()=>return Ok(()),
+                request=inbox.recv()=>{
+                    let Some(request)=request else { return Ok(()) };
+                    control::handle(request,&mut db,&mut scope,all,&mut timers,&owner,true,&paths);
+                }
+            }
+        }
+    }
     let spool = spool::Spool::open()?;
     let handoff = handoff::Handoff::take(&db, &paths.db, all, spool.as_ref())?;
     production::retire(&db, &paths.db)?;

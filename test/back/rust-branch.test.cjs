@@ -119,9 +119,18 @@ test('select the prior complete rust run, never inject preview artifacts into de
   ].map((p) => ({
     name: p + '-' + commit,
     expired: false,
+    expires_at: '2099-01-01T00:00:00Z',
     size_in_bytes: 128,
     workflow_run: { head_sha: commit },
   }));
+  const promotion = {
+    ...run,
+    id: 51402976415,
+    head_branch: 'codex/rust-develop-promotion',
+    path: '.github/workflows/build-docker-image.yml',
+  };
+  save('run' + promotion.id, promotion);
+  save('assets' + promotion.id, { artifacts });
   for (const item of runs) {
     save('run' + item.id, item);
     save('assets' + item.id, {
@@ -168,6 +177,39 @@ test('select the prior complete rust run, never inject preview artifacts into de
       assert.notEqual(p.status, 0);
       assert.match(p.stdout, /No complete, successful Rust baseline/);
       assert.equal(fs.existsSync(output), false);
+      const production = () =>
+        spawnSync('bash', ['docker/select-baseline.sh'], {
+          encoding: 'utf8',
+          env: {
+            PATH: temp + ':' + process.env.PATH,
+            FIXTURE: temp,
+            GITHUB_EVENT_NAME: 'push',
+            GITHUB_REF_NAME: branch,
+            GITHUB_SHA: 'b'.repeat(40),
+            GITHUB_REPOSITORY: repository.full_name,
+            GITHUB_RUN_ID: String(promotion.id + 1),
+            TARGETS: JSON.stringify(targets),
+            GITHUB_OUTPUT: output,
+          },
+        });
+      const selected = production();
+      assert.equal(selected.status, 0, selected.stderr);
+      assert.match(selected.stdout, /from 51402976415 \(baseline\)/);
+      const almostExpired = artifacts.map((a, i) =>
+        i
+          ? a
+          : {
+              ...a,
+              expires_at:
+                new Date(Date.now() + 60000).toISOString().split('.')[0] + 'Z',
+            },
+      );
+      save('assets' + promotion.id, { artifacts: almostExpired });
+      assert.match(
+        production().stdout,
+        /No complete, successful Rust baseline/,
+      );
+      save('assets' + promotion.id, { artifacts });
     }
   }
 });

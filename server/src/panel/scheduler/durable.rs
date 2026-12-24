@@ -147,17 +147,7 @@ pub(super) fn boot(tx: &Transaction, owner: &str) -> Result<()> {
         [key],
     )? == 1
     {
-        let ids = tx
-            .prepare(
-                // Preserve an accepted single-instance submission and its
-                // queue token across a restart instead of superseding it.
-                "SELECT id FROM Crontabs c WHERE id>0 AND schedule GLOB '@boot*' AND isDisabled IS NOT 1
-                 AND (allow_multiple_instances=1 OR NOT EXISTS(
-                    SELECT 1 FROM CronTriggers t JOIN CronManualSubmissions m ON m.trigger_id=t.id
-                    WHERE t.cron_id=c.id AND t.state='queued' AND m.token=c.queued_token))",
-            )?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<Selection>>()?;
+        let ids = boot_ids(tx)?;
         manual::submit_as(tx, &ids, owner, "boot", None)?;
     }
     Ok(())
@@ -241,4 +231,46 @@ mod tests {
         assert!(!legacy_special("@BOOT", true, false));
         assert!(!legacy_special("0 * * * *", true, false));
     }
+}
+
+// Legacy subscription commands are also boot jobs. Select once even when
+// the command matches both patterns or has an explicit @boot schedule.
+// An explicit @once remains controlled exclusively by its durable deadline.
+fn boot_ids(tx: &Transaction<'_>) -> Result<Selection> {
+    Ok(tx
+        .prepare(
+            // Preserve an accepted single-instance submission and its
+            // queue token across a restart instead of superseding it.
+            "SELECT id FROM Crontabs c WHERE id>0 AND isDisabled IS NOT 1
+                 AND (schedule GLOB '@boot*' OR (coalesce(schedule,'') NOT GLOB '@once*'
+                    AND (command LIKE '%ql repo%' OR command LIKE '%ql raw%')))
+                 AND (allow_multiple_instances=1 OR NOT EXISTS(
+                    SELECT 1 FROM CronTriggers t JOIN CronManualSubmissions m ON m.trigger_id=t.id
+                    WHERE t.cron_id=c.id AND t.state='queued' AND m.token=c.queued_token))",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Selection>>()?)
+}
+
+#[test]
+fn legacy_boot_jobs_preserve_pending_submissions_and_one_shot_deadlines() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE Crontabs(id INTEGER PRIMARY KEY, schedule TEXT, command TEXT, isDisabled INTEGER, allow_multiple_instances INTEGER, queued_token TEXT);
+        CREATE TABLE CronTriggers(id TEXT, cron_id INTEGER, state TEXT);
+        CREATE TABLE CronManualSubmissions(trigger_id TEXT, token TEXT);
+        INSERT INTO Crontabs VALUES
+        (1, '0 2 * * *','ql raw x',0,0,NULL),
+        (2, '0 3 * * *','cd /ql && ql repo x',0,0,NULL),
+        (3, '@boot','ql repo x && ql raw y',0,0,NULL),
+        (4, '@boot','echo boot',0,0,NULL),
+        (5, '0 4 * * *','ql repo x',1,0,NULL),
+        (6, '@once 2040-01-01','ql raw x',0,0,NULL),
+        (7, '0 4 * * *','echo daily',0,0,NULL),
+        (8, '0 5 * * *','ql repo x',0,0,'current'),
+        (9, '@boot','ql raw x',0,1,'both');
+        INSERT INTO CronTriggers VALUES('a',8,'queued'),('b',9,'queued');
+        INSERT INTO CronManualSubmissions VALUES('a','current'),('b','both');")?;
+    let tx = db.transaction()?;
+    assert_eq!(boot_ids(&tx)?, Selection::from([1, 2, 3, 4, 9]));
+    Ok(())
 }

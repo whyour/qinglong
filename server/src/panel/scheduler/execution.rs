@@ -30,7 +30,7 @@ impl Paths {
             .map(PathBuf::from)
             .unwrap_or_else(|| root.join("data"));
         let db = data.join("db/database.sqlite").canonicalize()?;
-        if db != database.canonicalize()? || env::var("DeployEnv").as_deref() == Ok("demo") {
+        if db != database.canonicalize()? {
             return Err("native scheduling not allowed for this data directory".into());
         }
         // Recognise an inherited supervisor when cancelling historical work.

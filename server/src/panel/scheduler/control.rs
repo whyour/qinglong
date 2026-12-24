@@ -273,6 +273,11 @@ pub(super) fn handle(
     }
     let mut changed = false;
     let result = (|| -> Result<Reply> {
+        if crate::panel::demo()
+            && !matches!(&action, Action::Probe | Action::Edit(..) | Action::View(..))
+        {
+            return Ok(Reply::error(403, "Demo mode"));
+        }
         let (writer, ids) = match &action {
             Action::Probe => return Ok(probe(db, ready)),
             Action::Poll(ids) => return stop::poll(db, ids),
@@ -297,7 +302,8 @@ pub(super) fn handle(
         let response = match &action {
             Action::Edit(_, change) => {
                 let response = change.apply(&tx, paths)?;
-                if response.body["code"] == 200 && change.affects_timers() {
+                if !crate::panel::demo() && response.body["code"] == 200 && change.affects_timers()
+                {
                     let replacement = if all {
                         super::selection(&tx, "all", true)?
                     } else {

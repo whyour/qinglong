@@ -32,7 +32,10 @@ if [[ $preview == true ]]; then
 fi
 # Initial cutover before either production branch has ever built Rust.
 # A reviewed, pinned run can also be supplied after a very long release gap.
-echo "${QL_BASELINE_RUN:-51280562593}" >>"$scratch/ids"
+# Reviewed promotion build with 90-day baseline-* bundles.
+echo "${QL_BASELINE_RUN:-51402976415}" >>"$scratch/ids"
+# Leave time for queued image builds and channel tests to download the set.
+valid_until=$(( $(date +%s) + 10800 ))
 while read -r id; do
   [[ $id =~ ^[0-9]+$ && $id -lt $GITHUB_RUN_ID ]] || continue
   gh api "$api/runs/$id" >"$scratch/run"
@@ -48,9 +51,10 @@ while read -r id; do
   attempt=$(jq -er .run_attempt "$scratch/run")
   gh api "$api/runs/$id/artifacts?per_page=100" >"$scratch/assets"
   for prefix in baseline rust; do
-    if jq -e --arg sha "$sha" --arg prefix "$prefix" --argjson targets "$TARGETS" '
+    if jq -e --arg sha "$sha" --arg prefix "$prefix" --argjson targets "$TARGETS" --argjson until_time "$valid_until" '
       [$targets.include[] | $prefix+"-"+.name+"-"+$sha] as $required |
-      [.artifacts[] | select(.expired==false and .size_in_bytes>0 and .workflow_run.head_sha==$sha) | .name] as $live |
+      [.artifacts[] | select(.expired==false and .size_in_bytes>0 and .workflow_run.head_sha==$sha
+        and ((.expires_at | try fromdateiso8601 catch 0) > $until_time)) | .name] as $live |
       ($required | length)==11 and ($required - $live | length)==0 and
       ($live | index("release-inventory-"+$sha)!=null)
     ' "$scratch/assets" >/dev/null; then
