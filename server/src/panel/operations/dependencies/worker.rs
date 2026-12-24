@@ -450,6 +450,7 @@ fn restore_queue(tx: &rusqlite::Transaction<'_>, boot: &str, en: bool) -> Result
 
 pub(crate) struct Worker {
     sources: Option<tokio::task::JoinHandle<()>>,
+    startup_through: Option<i64>,
     root: PathBuf,
     action: Option<Action>,
     refresh: Option<Refresh>,
@@ -493,6 +494,12 @@ impl Worker {
                     .iter()
                     .any(|k| info["info"][*k].as_str().is_some_and(|v| !v.is_empty()));
         }
+        // A later install must not extend the startup barrier. Snapshot the
+        // tail while the queue is still protected by the startup transaction.
+        let startup_through =
+            tx.query_row("SELECT max(seq) FROM RustDependencyQueue", [], |row| {
+                row.get(0)
+            })?;
         tx.commit()?;
         let sources = restore.then(|| {
             tokio::spawn(super::super::system::restore_sources(
@@ -501,12 +508,17 @@ impl Worker {
             ))
         });
         Ok(Some(Self {
+            startup_through,
             sources,
             root,
             action: None,
             refresh: None,
             idle: None,
         }))
+    }
+
+    pub(crate) fn restoring(&self) -> bool {
+        self.sources.is_some() || self.startup_through.is_some()
     }
 
     pub(crate) fn busy(&self) -> bool {
@@ -539,6 +551,15 @@ impl Worker {
             return Ok(());
         }
         if self.action.is_none() {
+            if let Some(last) = self.startup_through
+                && !db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM RustDependencyQueue WHERE seq<=?1)",
+                    [last],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                self.startup_through = None;
+            }
             self.action = Action::claim(db, &self.root)?;
         }
         if self.refresh.is_none() {

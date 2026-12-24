@@ -568,7 +568,12 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
                 // advance seen past the snapshot used by either worker.
                 let current = version(&db)?;
                 if let Some(worker) = dependencies.as_mut() {
+                    let waiting = worker.restoring();
                     worker.tick(&mut db, current, stopping)?;
+                    if waiting && !worker.restoring() && !stopping {
+                        pumping = true;
+                        repoll = None;
+                    }
                 }
                 if let Some(worker) = subscriptions.as_mut() {
                     worker.tick(&mut db, current, stopping)?;
@@ -684,6 +689,9 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
                         &mut children,
                         &timings,
                         repoll.is_some(),
+                        dependencies
+                            .as_ref()
+                            .is_some_and(|worker| worker.restoring()),
                     )
                     .await?;
                     repoll =

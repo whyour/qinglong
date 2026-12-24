@@ -289,6 +289,7 @@ const ORDER: &str = "SELECT w.trigger_id,w.token,w.owner,t.cron_id,t.queued_at,t
  LEFT JOIN Crontabs c ON c.id=t.cron_id
  LEFT JOIN CronTriggers previous ON previous.instance_id=c.last_instance_id AND previous.cron_id=c.id
  WHERE t.state='queued' AND COALESCE(t.stop_requested,0)=0
+ AND (?2=0 OR t.source IS NOT 'boot' OR COALESCE(c.schedule,'') NOT GLOB '@boot*')
  AND NOT EXISTS(SELECT 1 FROM CronConcurrencyLeases l WHERE l.trigger_id=w.trigger_id)
  ORDER BY CASE WHEN t.queued_at<=?1 THEN 0 ELSE 1 END,
  CASE WHEN t.queued_at<=?1 THEN t.queued_at
@@ -307,9 +308,9 @@ struct Waiter {
     elapsed_ms: Option<i64>,
 }
 
-fn ready_waiters(db: &Connection, at: i64) -> rusqlite::Result<Vec<Waiter>> {
+fn ready_waiters(db: &Connection, at: i64, hold_boot: bool) -> rusqlite::Result<Vec<Waiter>> {
     db.prepare_cached(ORDER)?
-        .query_map([at - 30000], |r| {
+        .query_map(params![at - 30000, hold_boot], |r| {
             Ok(Waiter {
                 id: r.get(0)?,
                 key: r.get(1)?,
@@ -416,6 +417,7 @@ pub(super) async fn pump(
     children: &mut JoinSet<()>,
     timings: &super::timings::Timings,
     polling: bool,
+    hold_boot: bool,
 ) -> Result<bool> {
     if !pending(db, owner)? {
         return Ok(false);
@@ -455,7 +457,14 @@ pub(super) async fn pump(
     }
     tx.prepare_cached("DELETE FROM CronConcurrencyWaiters WHERE owner=?1 AND NOT EXISTS(SELECT 1 FROM CronTriggers
  WHERE id=trigger_id AND state='queued' AND COALESCE(stop_requested,0)=0)")?.execute([owner])?;
-    let mut ready = ready_waiters(&tx, now())?;
+    // Keep the accepted boot trigger and its queue position. A held job
+    // consumes no permit and never blocks manual or calendar work. The
+    // dependency worker wakes us when the last startup operation settles.
+    let mut ready = ready_waiters(&tx, now(), hold_boot)?;
+    if hold_boot && ready.is_empty() {
+        tx.commit()?;
+        return Ok(false);
+    }
     if super::production::enabled() {
         promote_waiter(&mut ready, view.free, owner);
         spread_periods(&mut ready, view.free, owner);
@@ -602,8 +611,36 @@ mod fairness_tests {
         Ok(db)
     }
 
+    #[test]
+    fn dependency_restore_holds_only_boot_without_losing_position() -> Result<()> {
+        let db = fixture()?;
+        db.execute_batch(
+            "UPDATE Crontabs SET schedule='@boot' WHERE id IN(1,2);
+        UPDATE CronTriggers SET source='boot' WHERE id IN ('job1','job3');
+        UPDATE CronTriggers SET source='manual' WHERE id='job2';",
+        )?;
+        let ids = |hold| -> Result<Vec<i64>> {
+            Ok(ready_waiters(&db, 100000, hold)?
+                .iter()
+                .map(|w| w.cron)
+                .collect())
+        };
+        let before = ids(false)?;
+        assert!(before.contains(&1) && before.contains(&2) && before.contains(&3));
+        assert_eq!(
+            ids(true)?,
+            before
+                .iter()
+                .copied()
+                .filter(|id| *id != 1)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(ids(false)?, before);
+        Ok(())
+    }
+
     fn order(db: &Connection, free: usize) -> Result<Vec<i64>> {
-        let mut ready = ready_waiters(db, 100000)?;
+        let mut ready = ready_waiters(db, 100000, false)?;
         promote_waiter(&mut ready, free, "owner");
         Ok(ready.iter().map(|w| w.cron).collect())
     }
@@ -616,7 +653,7 @@ mod fairness_tests {
              UPDATE CronTriggers SET source='recovery' WHERE id='job4';",
         )?;
         let order = |free, queued, slot, owner: &str| -> Result<Vec<String>> {
-            let mut ready = ready_waiters(&db, 100000)?;
+            let mut ready = ready_waiters(&db, 100000, false)?;
             ready[1].cron = ready[0].cron;
             ready[1].queued = queued;
             ready[1].slot = slot;
@@ -643,7 +680,7 @@ mod fairness_tests {
     #[test]
     fn a_backlog_cannot_borrow_the_same_alternative_twice() -> Result<()> {
         let db = fixture()?;
-        let mut ready = ready_waiters(&db, 100000)?;
+        let mut ready = ready_waiters(&db, 100000, false)?;
         for (i, job) in ready.iter_mut().enumerate() {
             job.cron = [1, 2, 1, 2, 3, 3][i];
             job.queued += i as i64;
