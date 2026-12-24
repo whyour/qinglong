@@ -29,7 +29,9 @@ for (const target of platforms) {
   for (const suffix of ['', '.json'])
     fs.linkSync(source + suffix, path.join(directory, filename + suffix));
 }
-for (const branch of ['develop', 'master']) {
+const branches = ['develop', 'master'];
+if (process.env.GITHUB_REF === 'refs/heads/rust') branches.push('rust');
+for (const branch of branches) {
   const { index } = buildChannelIndex({
     rustChannel: true,
     directory,

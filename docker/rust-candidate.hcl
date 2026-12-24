@@ -17,7 +17,7 @@ target "platform" {
   args = {
     SOURCE_COMMIT = SOURCE_COMMIT
     LIBC = LIBC
-    QL_BRANCH = SOURCE_BRANCH == "master" ? "master" : "develop"
+    QL_BRANCH = SOURCE_BRANCH == "rust" ? "rust" : (SOURCE_BRANCH == "master" ? "master" : "develop")
     PANEL_HOME = LIBC == "glibc" ? "/home/qinglong" : "/root"
     PANEL_USER = LIBC == "glibc" ? "qinglong" : "root"
   }

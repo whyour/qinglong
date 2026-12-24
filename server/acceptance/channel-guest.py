@@ -72,6 +72,27 @@ def check_versions():
     version = root / "version.yaml"
     missing = root / "missing.json"
     missing.write_text(json.dumps(dict(indexes["current"], packages={})))
+    if branch == "rust":
+        assert api("system")["branch"] == branch
+        results = []
+        for label in ("current", "prior"):
+            routes[index_path] = root / (label + ".json")
+            before = len(requests)
+            item = api("system/update-check", "PUT", {})
+            assert requests[before:] == [index_path]
+            assert item["nativeAvailable"] and item["hasNewVersion"] is (label == "prior")
+            assert item["sourceCommit"] == indexes[label]["sourceCommit"]
+            assert item["lastVersion"] == indexes[label]["version"]
+            results.append(item)
+        invalid = root / "wrong-channel.json"
+        invalid.write_text(json.dumps(dict(indexes["current"], channel="develop")))
+        for path in (missing, invalid):
+            routes[index_path] = path
+            before = len(requests)
+            assert check_status(token) == (200, 400)
+            assert requests[before:] == [index_path]
+        assert api("system/update-status")["status"] == "idle"
+        return results
     routes["/version.yaml"] = version
     results = []
     link = "https://example.invalid/notes"
@@ -149,7 +170,8 @@ def check_runtime(index, count):
     return build
 
 
-index_path = "/whyour/qinglong/releases/download/upgrade-rust-" + branch + "/latest.json"
+channel = "preview" if branch == "rust" else branch
+index_path = "/whyour/qinglong/releases/download/upgrade-rust-" + channel + "/latest.json"
 legacy_path = "/whyour/qinglong/releases/download/upgrade-" + branch + "/latest.json"
 routes = {}
 indexes = {}
@@ -160,6 +182,8 @@ for label in ("prior", "current"):
     url = urlsplit(entry["url"])
     assert url.scheme == "https" and url.netloc == "github.com" and not url.query
     assert url.path.startswith("/whyour/qinglong/releases/download/upgrade-rust-")
+    if branch == "rust":
+        assert url.path.startswith("/whyour/qinglong/releases/download/upgrade-rust-preview/")
     file = root / (label + ".tar.gz")
     assert entry["size"] == file.stat().st_size and entry["sha256"] == digest(file)
     assert url.path not in routes
@@ -185,18 +209,21 @@ cron = api("crons", "POST", dict(name="sentinel", command="echo live >> " + str(
                                  schedule="0 0 29 2 *"))
 cron_id = (cron[0] if isinstance(cron, list) else cron)["id"]
 history = [check_runtime(indexes["current"], 1)]
-for count, label in enumerate(("prior", "current", "prior"), start=2):
+bootstrap = os.environ.get("QL_CHANNEL_BOOTSTRAP") == "1"
+assert not bootstrap or branch == "rust"
+sequence = ("current",) if bootstrap else ("prior", "current", "prior")
+for count, label in enumerate(sequence, start=2):
     index = indexes[label]
     entry = index["packages"][target]
     routes[index_path] = root / (label + ".json")
     # Only an earlier experimental binary can request the pre-split URL.
     # The mirror is local to the disconnected test container.
     routes.pop(legacy_path, None)
-    if label == "current":
+    if label == "current" and branch != "rust":
         routes[legacy_path] = routes[index_path]
     start = len(requests)
     ready = wait_job(api("system/update", "PUT", {}), "ready")
-    allowed = (index_path, legacy_path) if label == "current" else (index_path,)
+    allowed = (index_path, legacy_path) if legacy_path in routes else (index_path,)
     assert requests[start] in allowed and requests[start+1:] == [urlsplit(entry["url"]).path]
     assert ready["nativeSha256"] == entry["rustUpgrade"]["backendSha256"]
     assert ready["downloadedBytes"] == entry["size"]
@@ -216,7 +243,7 @@ for count, label in enumerate(("prior", "current", "prior"), start=2):
 with receipts() as db:
     assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
     assert db.execute("PRAGMA foreign_key_check").fetchall() == []
-    assert db.execute("SELECT count(*) FROM CronTriggers WHERE cron_id=?", (cron_id,)).fetchone() == (4,)
+    assert db.execute("SELECT count(*) FROM CronTriggers WHERE cron_id=?", (cron_id,)).fetchone() == (len(sequence) + 1,)
 server.shutdown()
 print(json.dumps(dict(target=target, branch=branch, isolated=True, history=history,
-                      requests=requests, updateChecks=checks, executions=4, integrity="ok")))
+                      requests=requests, updateChecks=checks, executions=len(sequence) + 1, bootstrap=bootstrap, integrity="ok")))

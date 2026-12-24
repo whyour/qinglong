@@ -89,6 +89,14 @@ fn version(source: &Path) -> Result<String> {
     Ok(v.to_owned())
 }
 
+fn release_branch() -> &'static str {
+    match env::var("QL_BRANCH").as_deref() {
+        Ok("develop" | "debian-dev") => "develop",
+        Ok("rust") => "rust",
+        _ => "master",
+    }
+}
+
 struct Stage {
     dir: PathBuf,
     source: PathBuf,
@@ -100,10 +108,7 @@ struct Stage {
 impl Stage {
     fn select(root: &Path) -> Result<Self> {
         let tmp = root.join(".tmp");
-        let branch = match env::var("QL_BRANCH").as_deref() {
-            Ok("develop" | "debian-dev") => "develop",
-            _ => "master",
-        };
+        let branch = release_branch();
         let pointer: Value = read_json(&tmp.join(format!("upgrade-ready-{branch}.json")), 4096)?;
         let name = pointer["directory"]
             .as_str()

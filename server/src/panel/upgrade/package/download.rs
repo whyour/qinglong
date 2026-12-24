@@ -65,6 +65,10 @@ fn package_key() -> Result<String> {
     Ok(format!("linux-{arch}-{libc}"))
 }
 
+pub(crate) fn preview_check() -> Option<Value> {
+    transfer::preview_check(&package_key().ok()?).ok()
+}
+
 pub(crate) fn official_available() -> Option<bool> {
     if ["QL_UPGRADE_INDEX_URL", "QL_UPGRADE_FILE"]
         .iter()
@@ -72,10 +76,7 @@ pub(crate) fn official_available() -> Option<bool> {
     {
         return None;
     }
-    let branch = match env::var("QL_BRANCH").as_deref() {
-        Ok("develop" | "debian-dev") => "develop",
-        _ => "master",
-    };
+    let branch = super::release_branch();
     transfer::official_available(branch, &package_key().ok()?).ok()
 }
 
@@ -296,10 +297,7 @@ fn stage(job: &mut Job, dir: &Path, branch: &str, name: &str) -> Result<Value> {
 }
 
 fn execute(job: &mut Job, tmp: &Path) -> Result<()> {
-    let branch = match env::var("QL_BRANCH").as_deref() {
-        Ok("develop" | "debian-dev") => "develop",
-        _ => "master",
-    };
+    let branch = super::release_branch();
     let dir = tempfile::Builder::new()
         .prefix("upgrade-")
         .tempdir_in(tmp)?;
@@ -311,6 +309,7 @@ fn execute(job: &mut Job, tmp: &Path) -> Result<()> {
         .to_owned();
     let local = env::var_os("QL_UPGRADE_FILE").is_some_and(|v| !v.is_empty());
     let terminal = if local
+        || branch == "rust"
         || read_json::<Value>(&job.root.join("package.json"), 4 << 20)?["qinglongUpgradeFormat"]
             == 2
     {

@@ -59,6 +59,10 @@ labels = config["Labels"]
 assert labels["org.opencontainers.image.revision"] == labels["ql.ui.revision"] == revision
 assert labels["ql.role"] == "rust" and "QL_RUST_PANEL=1" in config["Env"]
 assert labels["ql.python"] == python
+branch = os.environ["SOURCE_BRANCH"]
+if branch not in ("master", "rust"):
+    branch = "develop"
+assert "QL_BRANCH=" + branch in config["Env"]
 assert config["Healthcheck"]["Test"] == ["CMD", binary, "--healthcheck"]
 assert spec["Os"] == "linux" and spec["Architecture"] == platform.split("/")[1]
 flags = ["--pull=never", "--network=none", "--platform", platform]
@@ -159,7 +163,7 @@ const client = require("/ql/shell/preload/client.js");
     assert not any(cmd.startswith(("node", "pm2")) for cmd in commands)
 finally:
     docker("rm", "-fv", cid)
-meta = dict(python=python, tag=tag, image=image, role="rust", revision=revision, ui=revision,
+meta = dict(branch=branch, python=python, tag=tag, image=image, role="rust", revision=revision, ui=revision,
             platform=platform, bytes=spec["Size"], binarySha256=build["sha256"],
             probe=probe, healthcheck=config["Healthcheck"], bundleSha256=package["sha256"])
 (output / "image.json").write_text(json.dumps(meta, indent=2) + "\n")

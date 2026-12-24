@@ -10,7 +10,10 @@ const {
   GITHUB_RUN_ATTEMPT: attempt,
 } = process.env;
 const { version } = require('../package.json');
-assert.ok(['master', 'develop'].includes(branch));
+assert.ok(
+  ['master', 'develop'].includes(branch) ||
+    (branch === 'rust' && process.env.GITHUB_REF === 'refs/heads/rust'),
+);
 const { index } = buildChannelIndex({
   directory,
   commit,

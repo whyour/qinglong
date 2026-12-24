@@ -56,6 +56,12 @@ fn compare(local: &str, remote: &str) -> Option<Value> {
     Some(result)
 }
 async fn check(admin: &Admin) -> Option<Value> {
+    if std::env::var("QL_BRANCH").as_deref() == Ok("rust") {
+        return tokio::task::spawn_blocking(release::download::preview_check)
+            .await
+            .ok()
+            .flatten();
+    }
     let current = tokio::fs::read_to_string(admin.root.join("version.yaml"))
         .await
         .ok()?;

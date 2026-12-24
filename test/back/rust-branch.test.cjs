@@ -62,3 +62,112 @@ test('only the rust branch can publish the four verified preview images', () => 
     /run-id|npm publish|release-images\.sh publish/,
   );
 });
+
+test('the native preview waits for verified images and only writes the dedicated Rust channel', () => {
+  const job = workflow.jobs['publish-preview'];
+  assert.equal(job.needs, 'publish-images');
+  assert.equal(job.if, workflow.jobs['publish-images'].if);
+  assert.equal(job.permissions.contents, 'write');
+  assert.ok(job.steps.at(-2).run.endsWith('indexes/current rust'));
+  const script = job.steps.at(-1).run;
+  assert.ok(script.includes('git/ref/heads/rust'));
+  assert.ok(
+    script.includes(
+      'publish-upgrade-bundles.cjs upgrades "$GITHUB_SHA" "$GITHUB_REPOSITORY" rust',
+    ),
+  );
+  assert.ok(script.includes('gh release download upgrade-rust-preview'));
+  assert.ok(
+    script.includes('cmp indexes/current/rust.json published/latest.json'),
+  );
+  assert.doesNotMatch(script, /develop|master|--force|npm publish/);
+});
+
+test('select the prior complete rust run, never inject preview artifacts into develop or master', (t) => {
+  const { spawnSync } = require('node:child_process');
+  const os = require('node:os');
+  const path = require('node:path');
+  if (spawnSync('jq', ['--version']).status !== 0)
+    return t.skip('CI baseline selection needs jq');
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ql-rust-baseline-'));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+  const repository = { full_name: 'whyour/qinglong' };
+  const commit = 'a'.repeat(40);
+  const targets = require('../../docker/targets.json');
+  const run = {
+    head_sha: commit,
+    head_branch: 'rust',
+    path: '.github/workflows/rust-branch.yml',
+    event: 'push',
+    conclusion: 'success',
+    repository,
+    head_repository: repository,
+    run_attempt: 1,
+  };
+  const runs = [
+    { ...run, id: 104, head_repository: { full_name: 'other/repo' } },
+    { ...run, id: 103, head_sha: 'b'.repeat(40) },
+    { ...run, id: 102 },
+    { ...run, id: 101 },
+  ];
+  const save = (file, data) =>
+    fs.writeFileSync(path.join(temp, file), JSON.stringify(data));
+  save('list', { workflow_runs: runs });
+  const artifacts = [
+    ...targets.include.map((t) => 'baseline-' + t.name),
+    'release-inventory',
+  ].map((p) => ({
+    name: p + '-' + commit,
+    expired: false,
+    size_in_bytes: 128,
+    workflow_run: { head_sha: commit },
+  }));
+  for (const item of runs) {
+    save('run' + item.id, item);
+    save('assets' + item.id, {
+      artifacts: item.id === 102 ? artifacts.slice(1) : artifacts,
+    });
+  }
+  fs.writeFileSync(
+    path.join(temp, 'gh'),
+    [
+      '#!/bin/bash',
+      'set -eu',
+      'case "$*" in',
+      '  *" -X GET "*) cat "$FIXTURE/list" ;;',
+      '  *"/artifacts?"*) id=${2%/artifacts*};cat "$FIXTURE/assets${id##*/}" ;;',
+      '  *) cat "$FIXTURE/run${2##*/}" ;;',
+      'esac',
+    ].join('\n'),
+    { mode: 0o700 },
+  );
+  for (const branch of ['rust', 'develop', 'master']) {
+    const output = path.join(temp, branch);
+    const p = spawnSync('bash', ['docker/select-baseline.sh'], {
+      encoding: 'utf8',
+      env: {
+        PATH: temp + ':' + process.env.PATH,
+        FIXTURE: temp,
+        GITHUB_EVENT_NAME: 'push',
+        GITHUB_REF_NAME: branch,
+        GITHUB_SHA: 'b'.repeat(40),
+        GITHUB_REPOSITORY: repository.full_name,
+        GITHUB_RUN_ID: '200',
+        QL_BASELINE_RUN: branch === 'rust' ? '199' : '101',
+        TARGETS: JSON.stringify(targets),
+        GITHUB_OUTPUT: output,
+      },
+    });
+    if (branch === 'rust') {
+      assert.equal(p.status, 0, p.stderr);
+      assert.equal(
+        fs.readFileSync(output, 'utf8'),
+        'run=101\nsha=' + commit + '\nbuild=101-1\nprefix=baseline\n',
+      );
+    } else {
+      assert.notEqual(p.status, 0);
+      assert.match(p.stdout, /No complete, successful Rust baseline/);
+      assert.equal(fs.existsSync(output), false);
+    }
+  }
+});

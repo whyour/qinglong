@@ -87,6 +87,7 @@ function fixture(t) {
         return notFound();
       }
       const route = args[1];
+      if (route.endsWith('/git/ref/heads/rust')) return state.rustHead;
       if (route.endsWith('/git/ref/heads/master')) return state.head;
       if (route.endsWith('/git/ref/heads/develop')) return state.developHead;
       if (route.endsWith('/releases?per_page=100'))
@@ -664,4 +665,37 @@ test('Rust publication keeps legacy Node indexes and assets untouched', (t) => {
     ),
     before,
   );
+});
+
+test('preview is native-only, uses rust HEAD and leaves earlier downloads and production untouched', (t) => {
+  const f = fixture(t);
+  f.state.rustHead = 'b'.repeat(40);
+  const options = {
+    branch: 'rust',
+    rustChannel: true,
+    commit: f.state.rustHead,
+  };
+  f.write(options.commit);
+  assert.throws(() => f.publish({ ...options, rustChannel: false }));
+  assert.equal(f.state.calls.length, 0);
+  assert.equal(f.publish(options), true);
+  const tag = 'upgrade-rust-preview';
+  const index = f.index(tag);
+  assert.equal(index.channel, 'rust');
+  assert.equal(index.sourceCommit, options.commit);
+  assert.equal(Object.keys(index.packages).length, 11);
+  assert.equal(f.publish({ ...options, buildId: '101-1' }), true);
+  assert.equal(f.index(tag).buildId, '101-1');
+  for (const a of [...Object.values(index.packages), index.installer]) {
+    assert.ok(
+      a.url.startsWith(
+        'https://github.com/whyour/qinglong/releases/download/' + tag + '/',
+      ),
+    );
+    assert.ok(f.state.releases.get(tag).has(path.basename(a.url)));
+  }
+  f.state.rustHead = 'd'.repeat(40);
+  assert.equal(f.publish({ ...options, buildId: '102-1' }), false);
+  assert.equal(f.index(tag).buildId, '101-1');
+  assert.deepEqual([...f.state.releases.keys()], [tag]);
 });

@@ -117,7 +117,8 @@ function buildChannelIndex({
   buildId,
   rustChannel = false,
 }) {
-  if (!['master', 'develop'].includes(branch))
+  const preview = branch === 'rust' && rustChannel === true;
+  if (!preview && !['master', 'develop'].includes(branch))
     throw new Error('Only master or develop images publish bundles');
   if (!/^\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/.test(version || ''))
     throw new Error('Invalid bundle version');
@@ -126,9 +127,13 @@ function buildChannelIndex({
   // Rebuilding a version gets new download URLs, including when its commit is
   // unchanged. Only the version/channel pointer is overwritten, never bytes
   // that an in-flight download has already selected by hash.
-  const development = branch === 'develop';
+  const development = preview || branch === 'develop';
   const prefix = rustChannel ? 'upgrade-rust' : 'upgrade';
-  const tag = development ? `${prefix}-develop` : `${prefix}-v${version}`;
+  const tag = preview
+    ? 'upgrade-rust-preview'
+    : development
+    ? `${prefix}-develop`
+    : `${prefix}-v${version}`;
   const index = {
     ...releaseIndex(directory, commit, repository, {
       version,
@@ -233,7 +238,9 @@ function publishBundles({
   try {
     ensureRelease(
       tag,
-      development ? 'Upgrade channel develop' : `Platform upgrade v${version}`,
+      development
+        ? 'Upgrade channel ' + branch
+        : `Platform upgrade v${version}`,
     );
     const assets = staged.assets;
     const published = lookup(tag);
@@ -308,7 +315,8 @@ function publishBundles({
     }
     // Only prune development releases after the complete new batch and its
     // channel pointer are verified. Production versions and aliases are retained.
-    if (development && currentSource()) {
+    // Keep older preview bundles available while deployed panels finish downloading.
+    if (branch === 'develop' && currentSource()) {
       const currentAssets = new Set(assets.map((file) => path.basename(file)));
       for (const asset of lookup(tag).assets) {
         if (

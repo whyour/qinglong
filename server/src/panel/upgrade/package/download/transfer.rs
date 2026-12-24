@@ -176,6 +176,7 @@ fn expected(index: &Value, target: &str) -> Result<Expected> {
 }
 
 fn channel(branch: &str) -> String {
+    let branch = if branch == "rust" { "preview" } else { branch };
     format!("https://github.com/whyour/qinglong/releases/download/upgrade-rust-{branch}/latest.json")
 }
 
@@ -196,6 +197,76 @@ fn candidate(index: &Value, target: &str, official: bool) -> Result<Expected> {
         .into());
     }
     Ok(binding)
+}
+
+// The rolling preview is independent of the version advertised to stable panels.
+// Bind the asset to this channel, commit, build and platform before any transfer.
+fn preview_candidate(index: &Value, target: &str) -> Result<Expected> {
+    let binding = candidate(index, target, true)?;
+    let build = index["buildId"].as_str().ok_or("missing preview build")?;
+    let valid_id = build.split_once('-').is_some_and(|(run, attempt)| {
+        [run, attempt]
+            .iter()
+            .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+    });
+    let commit = &binding.commit;
+    let asset = format!("https://github.com/whyour/qinglong/releases/download/upgrade-rust-preview/qinglong-{commit}-{target}-{build}.tar.gz");
+    if !valid_id || index["channel"] != "rust" || index["packages"][target]["url"] != asset {
+        return Err("invalid Rust preview channel or package".into());
+    }
+    Ok(binding)
+}
+
+pub(super) fn preview_check(target: &str) -> Result<Value> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("index.json");
+    let url = env::var("QL_UPGRADE_INDEX_URL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| channel("rust"));
+    fetch(&url, &path, INDEX, None)?;
+    let index: Value = read_json(&path, INDEX)?;
+    let binding = if url == channel("rust") {
+        preview_candidate(&index, target)?
+    } else {
+        candidate(&index, target, true)?
+    };
+    let version = index["version"].as_str().ok_or("missing preview version")?;
+    let current = option_env!("QL_RUST_SOURCE_COMMIT").ok_or("missing running commit")?;
+    let commit = binding.commit;
+    Ok(json!({
+        "hasNewVersion": current != commit,
+        "nativeAvailable": true,
+        "lastVersion": version,
+        "sourceCommit": commit,
+        "lastLog": format!("Rust · {current} → {commit}"),
+        "lastLogLink": format!("https://github.com/whyour/qinglong/commit/{commit}")
+    }))
+}
+
+#[test]
+fn preview_uses_only_its_native_build() {
+    let target = "linux-x64-musl";
+    let sha = "a".repeat(40);
+    let base = "https://github.com/whyour/qinglong/releases/download/upgrade-rust-preview";
+    assert_eq!(channel("rust"), format!("{base}/latest.json"));
+    assert!(channel("develop").ends_with("/upgrade-rust-develop/latest.json"));
+    assert!(channel("master").ends_with("/upgrade-rust-master/latest.json"));
+    let mut index = json!({
+        "format":2, "channel":"rust", "sourceCommit":sha, "buildId":"10-1",
+        "packages":{(target):{
+            "size":1, "sha256":"0".repeat(64),
+            "url": format!("{base}/qinglong-{sha}-{target}-10-1.tar.gz"),
+            "rustUpgrade":{"format":1,"target":target,"sourceCommit":sha,"node":"v24.0.0",
+                "nodeSha256":"0".repeat(64),"backendSha256":"1".repeat(64),"napi":10}
+        }}
+    });
+    assert!(preview_candidate(&index, target).is_ok());
+    index["channel"] = json!("develop");
+    assert!(preview_candidate(&index, target).is_err());
+    index["channel"] = json!("rust");
+    index["buildId"] = json!("11-1");
+    assert!(preview_candidate(&index, target).is_err());
 }
 
 pub(super) fn official_available(branch: &str, target: &str) -> Result<bool> {
@@ -250,7 +321,11 @@ pub(super) fn download(
     let index: Value = read_json(&path, INDEX)?;
     let entry = &index["packages"][target];
     let size = entry["size"].as_u64().unwrap_or(0);
-    let expected = candidate(&index, target, url == channel(branch))?;
+    let expected = if branch == "rust" && url == channel(branch) {
+        preview_candidate(&index, target)?
+    } else {
+        candidate(&index, target, url == channel(branch))?
+    };
     job.publish(json!({"artifact":"qinglong-bundle"}))?;
     job.progress(0, size)?;
     let checksum = fetch(

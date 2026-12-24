@@ -24,7 +24,9 @@ const About = ({ systemInfo }: { systemInfo: SharedContext['systemInfo'] }) => {
         </span>
         <Descriptions column={1}>
           <Descriptions.Item label={intl.get('版本')}>
-            {systemInfo?.branch === 'develop'
+            {systemInfo?.branch === 'rust'
+              ? 'Rust · ' + intl.get('开发版')
+              : systemInfo?.branch === 'develop'
               ? intl.get('开发版')
               : intl.get('正式版')}{' '}
             v{systemInfo.version}
@@ -34,7 +36,11 @@ const About = ({ systemInfo }: { systemInfo: SharedContext['systemInfo'] }) => {
           </Descriptions.Item>
           <Descriptions.Item label={intl.get('更新日志')}>
             <Link
-              href={`https://qn.whyour.cn/version.yaml?t=${Date.now()}`}
+              href={
+                systemInfo?.branch === 'rust'
+                  ? 'https://github.com/whyour/qinglong/commits/rust/'
+                  : `https://qn.whyour.cn/version.yaml?t=${Date.now()}`
+              }
               target="_blank"
             >
               {intl.get('查看')}

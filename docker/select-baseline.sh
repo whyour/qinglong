@@ -7,6 +7,10 @@ trap 'rm -rf "$scratch"' EXIT
 # Only the two trusted branches can supply a production baseline. A non-release
 # push may also reuse a successful candidate from its own branch.
 branches=(develop master)
+preview=false
+if [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF_NAME == rust ]]; then
+  preview=true
+fi
 if [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF_NAME != develop && $GITHUB_REF_NAME != master ]]; then
   branches=("$GITHUB_REF_NAME" develop master)
 elif [[ $GITHUB_REF_NAME == master ]]; then
@@ -16,22 +20,29 @@ for branch in "${branches[@]}"; do
   gh api -X GET "$api/runs" -f branch="$branch" -f event=push -f status=success -F per_page=60 >"$scratch/list"
   jq -r --arg branch "$branch" '
     .workflow_runs[] | select(.head_branch == $branch and (
-      .path == ".github/workflows/build-docker-image.yml" or
+      ($branch == "rust" and .path == ".github/workflows/rust-branch.yml") or
+      ($branch != "rust" and .path == ".github/workflows/build-docker-image.yml") or
       (($branch | startswith("codex/rust-")) and .path == ".github/workflows/rust-candidate.yml")
     )) | .id
   ' "$scratch/list" >>"$scratch/ids"
 done
+# An earlier complete rust run is preferred. Never seed production with preview artifacts.
+if [[ $preview == true ]]; then
+  echo 51490136788 >>"$scratch/ids"
+fi
 # Initial cutover before either production branch has ever built Rust.
 # A reviewed, pinned run can also be supplied after a very long release gap.
 echo "${QL_BASELINE_RUN:-51280562593}" >>"$scratch/ids"
 while read -r id; do
   [[ $id =~ ^[0-9]+$ && $id -lt $GITHUB_RUN_ID ]] || continue
   gh api "$api/runs/$id" >"$scratch/run"
-  if ! jq -e --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" '
+  if ! jq -e --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" --argjson preview "$preview" '
     .head_repository.full_name==$repo and .repository.full_name==$repo and
     .event=="push" and .conclusion=="success" and .head_sha!=$sha and
     (.head_sha|test("^[0-9a-f]{40}$")) and
-    (.path==".github/workflows/build-docker-image.yml" or .path==".github/workflows/rust-candidate.yml")
+    ((.path==".github/workflows/rust-branch.yml" and $preview and .head_branch=="rust") or
+     (.path==".github/workflows/build-docker-image.yml" and .head_branch!="rust") or
+     .path==".github/workflows/rust-candidate.yml")
   ' "$scratch/run" >/dev/null; then continue; fi
   sha=$(jq -er .head_sha "$scratch/run")
   attempt=$(jq -er .run_attempt "$scratch/run")

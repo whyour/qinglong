@@ -38,6 +38,8 @@ if target == "linux-armv6-musl":
     flags.extend(["-e", "QEMU_CPU=arm1176"])
 branches = ["develop", "master"] if runner == spec["Architecture"] else [
     "master" if target.endswith("musl") else "develop"]
+if meta.get("branch") == "rust":
+    branches.append("rust")
 for branch in branches:
     # A fresh key per container, never exported, installed on the host or used for public traffic.
     with tempfile.TemporaryDirectory() as directory:
@@ -56,7 +58,11 @@ for branch in branches:
             assert index["packages"][target]["sha256"] == image["bundleSha256"]
             assert index["packages"][target]["rustUpgrade"]["backendSha256"] == image["binarySha256"]
             (folder / (label + ".json")).write_bytes(data)
+        # Pre-preview binaries map an unknown branch to master. Avoid activating
+        # one under QL_BRANCH=rust. The other lanes still exercise full rollback.
+        bootstrap = branch == "rust" and baseline.get("branch") != "rust"
         cid = docker("run", "-d", *flags, "-e", "QL_BRANCH=" + branch,
+                     "-e", "QL_CHANNEL_BOOTSTRAP=" + str(int(bootstrap)),
                      "-e", "JWT_SECRET=" + secrets.token_hex(32), meta["image"])
         try:
             container, = json.loads(docker("inspect", cid))
