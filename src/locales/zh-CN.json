@@ -945,5 +945,6 @@
   "跳转 URL": "跳转 URL",
   "可选，点击通知时打开。支持自定义协议，最多 2048 个字符。": "点击通知时打开，支持自定义协议，限 2048 个字符。",
   "请输入不超过 2048 个字符的完整链接": "请输入不超过 2048 个字符的完整链接",
-  "喵Push 使用说明": "粘贴推送密钥，或点击「连接喵Push」一键授权填入。<a href='https://docs.meowpush.com/zh/applications/' target='_blank' rel='noopener noreferrer' style='white-space:nowrap'>了解更多</a>"
+  "喵Push 使用说明": "粘贴推送密钥，或点击「连接喵Push」一键授权填入。<a href='https://docs.meowpush.com/zh/applications/' target='_blank' rel='noopener noreferrer' style='white-space:nowrap'>了解更多</a>",
+  "喵Push 手动配置说明": "粘贴推送密钥，或配置 HTTPS 访问以使用一键授权。<a href='https://docs.meowpush.com/zh/push-keys/' target='_blank' rel='noopener noreferrer' style='white-space:nowrap'>了解更多</a>"
 }

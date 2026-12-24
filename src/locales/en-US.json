@@ -945,5 +945,6 @@
   "跳转 URL": "Tap URL",
   "可选，点击通知时打开。支持自定义协议，最多 2048 个字符。": "Opens on tap. Custom schemes are allowed. Up to 2048 characters.",
   "请输入不超过 2048 个字符的完整链接": "Enter an absolute URI of up to 2048 characters",
-  "喵Push 使用说明": "Paste your push key or connect MeowPush to authorize Qinglong. <a href='https://docs.meowpush.com/en/applications/' target='_blank' rel='noopener noreferrer' style='white-space:nowrap'>Learn more</a>"
+  "喵Push 使用说明": "Paste your push key or connect MeowPush to authorize Qinglong. <a href='https://docs.meowpush.com/en/applications/' target='_blank' rel='noopener noreferrer' style='white-space:nowrap'>Learn more</a>",
+  "喵Push 手动配置说明": "Paste your push key or set up HTTPS for one-click authorization. <a href='https://docs.meowpush.com/en/push-keys/' target='_blank' rel='noopener noreferrer' style='white-space:nowrap'>Learn more</a>"
 }

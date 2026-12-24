@@ -1,7 +1,7 @@
 import intl from 'react-intl-universal';
 import React, { useEffect, useRef, useState } from 'react';
 import { Input, Form, Button, Select, message } from 'antd';
-import { connect } from '@azurdream/meowpush-app-connect';
+import { connect, isConnectSupported } from '@azurdream/meowpush-app-connect';
 import { request } from '@/utils/http';
 import config from '@/utils/config';
 
@@ -50,6 +50,7 @@ const NotificationSetting = ({ data }: any) => {
   const pending = useRef<AbortController | null>(null);
   const [connecting, setConnecting] = useState(false);
   const [authorizationUrl, setAuthorizationUrl] = useState('');
+  const canConnectMeowPush = isConnectSupported();
 
   useEffect(() => () => pending.current?.abort(), [notificationMode, data]);
 
@@ -144,11 +145,20 @@ const NotificationSetting = ({ data }: any) => {
             key={x.label}
             label={x.title || x.label}
             name={x.label}
-            extra={<span dangerouslySetInnerHTML={{ __html: x.tip }} />}
+            extra={
+              <span
+                dangerouslySetInnerHTML={{
+                  __html:
+                    x.label === 'meowpushKey' && !canConnectMeowPush
+                      ? intl.get('喵Push 手动配置说明')
+                      : x.tip,
+                }}
+              />
+            }
             rules={x.rules || [{ required: x.required }]}
             style={{ maxWidth: 400 }}
           >
-            {x.label === 'meowpushKey' ? (
+            {x.label === 'meowpushKey' && canConnectMeowPush ? (
               <MeowPushKeyField
                 disabled={loading || connecting}
                 autoSize={{ minRows: 1, maxRows: 5 }}
