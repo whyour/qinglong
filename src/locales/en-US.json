@@ -410,6 +410,7 @@
   "日志管理": "Log Management",
   "日志管理（只读）": "Logs (read only)",
   "时": "hour(s)",
+  "时区已保存，重启面板后应用到调度和脚本": "Time zone saved. Restart the panel to apply it to schedules and scripts.",
   "时区": "Timezone",
   "是": "Yes",
   "是目前检测到的最新可用版本了。": "It is the latest available version currently detected.",

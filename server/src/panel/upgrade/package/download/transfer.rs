@@ -41,12 +41,28 @@ fn protocol(url: &str) -> Result<&'static str> {
 }
 
 pub(super) fn fetch(url: &str, file: &Path, limit: u64, job: Option<&mut Job>) -> Result<String> {
-    let index = limit <= INDEX && job.is_none();
-    let timeout = if index {
+    if url == channel("rust") && limit == INDEX && job.is_none() {
+        return preview::index(file);
+    }
+    let timeout = if limit <= INDEX && job.is_none() {
         30
     } else {
         (limit / 8192).clamp(600, 7200)
     };
+    receive(url, file, limit, job, timeout, "Accept: */*")
+}
+
+mod preview;
+
+fn receive(
+    url: &str,
+    file: &Path,
+    limit: u64,
+    job: Option<&mut Job>,
+    timeout: u64,
+    accept: &str,
+) -> Result<String> {
+    let index = limit <= INDEX && job.is_none();
     let mut child = std::process::Command::new("curl")
         .args([
             "--disable",
@@ -61,6 +77,10 @@ pub(super) fn fetch(url: &str, file: &Path, limit: u64, job: Option<&mut Job>) -
             "=https",
             "--header",
             "Cache-Control: no-cache",
+            "--header",
+            accept,
+            "--user-agent",
+            "qinglong-server",
             "--connect-timeout",
             if index { "10" } else { "30" },
             "--max-time",
@@ -84,6 +104,13 @@ pub(super) fn fetch(url: &str, file: &Path, limit: u64, job: Option<&mut Job>) -
     let status = child.wait()?;
     let hash = result?;
     if !status.success() {
+        if index && matches!(status.code(), Some(5 | 6 | 7 | 18 | 28 | 52 | 55 | 56 | 92)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                format!("upgrade index transfer failed ({status})"),
+            )
+            .into());
+        }
         return Err(format!("upgrade download failed ({status})").into());
     }
     Ok(hash)
@@ -177,7 +204,9 @@ fn expected(index: &Value, target: &str) -> Result<Expected> {
 
 fn channel(branch: &str) -> String {
     let branch = if branch == "rust" { "preview" } else { branch };
-    format!("https://github.com/whyour/qinglong/releases/download/upgrade-rust-{branch}/latest.json")
+    format!(
+        "https://github.com/whyour/qinglong/releases/download/upgrade-rust-{branch}/latest.json"
+    )
 }
 
 fn candidate(index: &Value, target: &str, official: bool) -> Result<Expected> {
@@ -210,7 +239,9 @@ fn preview_candidate(index: &Value, target: &str) -> Result<Expected> {
             .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
     });
     let commit = &binding.commit;
-    let asset = format!("https://github.com/whyour/qinglong/releases/download/upgrade-rust-preview/qinglong-{commit}-{target}-{build}.tar.gz");
+    let asset = format!(
+        "https://github.com/whyour/qinglong/releases/download/upgrade-rust-preview/qinglong-{commit}-{target}-{build}.tar.gz"
+    );
     if !valid_id || index["channel"] != "rust" || index["packages"][target]["url"] != asset {
         return Err("invalid Rust preview channel or package".into());
     }

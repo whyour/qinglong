@@ -28,7 +28,7 @@ mod dashboard;
 pub(crate) mod dependencies;
 pub(crate) mod subscriptions;
 pub(crate) mod system;
-mod system_logs;
+pub(crate) mod system_logs;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 type Query = HashMap<String, String>;
 pub(crate) fn matches(path: &str) -> bool {
@@ -378,12 +378,9 @@ fn config(db: &Connection) -> Result<Value> {
         [],
         crate::record,
     )?;
-    let mut info: Value = serde_json::from_str(v["info"].as_str().unwrap_or("{}"))?;
+    let info: Value = serde_json::from_str(v["info"].as_str().unwrap_or("{}"))?;
     if !info.is_object() {
         return Err("invalid system configuration".into());
-    }
-    if info["timezone"].as_str().unwrap_or_default().is_empty() {
-        info["timezone"] = json!("Asia/Shanghai");
     }
     v["info"] = info;
     Ok(v)
@@ -427,6 +424,14 @@ impl Call {
             "/api/system/log" => system_logs::clear(&self.data),
             "/api/system/config" => {
                 let mut doc = config(db)?;
+                // Present a default without persisting it during unrelated saves.
+                if doc["info"]["timezone"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .is_empty()
+                {
+                    doc["info"]["timezone"] = json!(system::default_timezone());
+                }
                 let limit = doc["info"]["cronConcurrency"].as_i64().unwrap_or(0);
                 doc["effectiveCronConcurrency"] = json!(if limit > 0 {
                     limit

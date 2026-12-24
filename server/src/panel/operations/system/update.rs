@@ -55,12 +55,34 @@ fn compare(local: &str, remote: &str) -> Option<Value> {
     }
     Some(result)
 }
+// Coalesce only overlapping callers. A later check must see new releases
+// immediately, including a channel rollback or a missing asset.
+async fn preview() -> Option<Value> {
+    use std::sync::{Arc, Mutex, Weak};
+    type Check = tokio::sync::OnceCell<Option<Value>>;
+    static IN_FLIGHT: Mutex<Weak<Check>> = Mutex::new(Weak::new());
+    let shared = {
+        let mut current = IN_FLIGHT.lock().ok()?;
+        current.upgrade().unwrap_or_else(|| {
+            let check = Arc::new(Check::new());
+            *current = Arc::downgrade(&check);
+            check
+        })
+    };
+    shared
+        .get_or_init(|| async {
+            tokio::task::spawn_blocking(release::download::preview_check)
+                .await
+                .ok()
+                .flatten()
+        })
+        .await
+        .clone()
+}
+
 async fn check(admin: &Admin) -> Option<Value> {
     if std::env::var("QL_BRANCH").as_deref() == Ok("rust") {
-        return tokio::task::spawn_blocking(release::download::preview_check)
-            .await
-            .ok()
-            .flatten();
+        return preview().await;
     }
     let current = tokio::fs::read_to_string(admin.root.join("version.yaml"))
         .await
@@ -194,7 +216,18 @@ pub(super) async fn execute(admin: &Admin, route: &str, body: &Value) -> Result<
     let action = match route {
         "update-status" => return Ok(reply(success(status(&admin.root.join(".tmp"))?))),
         "update-check" => {
-            return Ok(match check(admin).await {
+            let result = check(admin).await;
+            if result.is_none() {
+                let data = admin.data.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::panel::operations::system_logs::warn(
+                        &data,
+                        "Update check failed during index transfer or validation",
+                    )
+                })
+                .await;
+            }
+            return Ok(match result {
                 Some(v) => reply(success(v)),
                 None => fail(
                     admin.en,

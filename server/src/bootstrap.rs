@@ -1,6 +1,7 @@
 //! First start and reopen for the foreground panel. The schema is a
 //! snapshot of develop after sequelize.sync() and migrateSchema().
 mod migrations;
+mod paths;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{Value, json};
 use std::{env, error::Error, fs, path::Path, time::Duration};
@@ -121,6 +122,9 @@ pub(crate) fn prepare(path: &Path, target: Target) -> Result<(), Box<dyn Error>>
         }
     }
     tx.execute("INSERT OR IGNORE INTO CrontabViews(name,type,position,createdAt,updatedAt) SELECT '全部任务',1,2250000000000000,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP WHERE NOT EXISTS(SELECT 1 FROM CrontabViews WHERE name='全部任务')",[])?;
+    if !fresh && matches!(target, Target::Live) {
+        paths::restore(&tx, data)?;
+    }
     // Only the owner of the live volume may replace task inputs. Restoring a
     // backup also prepares a candidate database while current tasks can run.
     match target {

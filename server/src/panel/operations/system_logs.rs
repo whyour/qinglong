@@ -1,4 +1,5 @@
 //! Bound the response before reading and leave open writer inodes intact on clear.
+mod writer;
 use super::{Call, Result};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
@@ -12,6 +13,7 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     time::UNIX_EPOCH,
 };
+pub(crate) use writer::{info, warn};
 fn files(root: &Path) -> Result<Vec<(u64, PathBuf)>> {
     let mut out = vec![];
     if !root.symlink_metadata()?.is_dir() {

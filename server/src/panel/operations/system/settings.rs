@@ -44,7 +44,7 @@ async fn write_system(path: &Path, contents: &str) -> Result<()> {
     }
     Ok(())
 }
-async fn timezone(value: &str) -> Result<bool> {
+fn valid_timezone(value: &str) -> bool {
     if value.is_empty()
         || !value.split('/').all(|s| {
             !s.is_empty()
@@ -52,10 +52,21 @@ async fn timezone(value: &str) -> Result<bool> {
                     .all(|c| c.is_ascii_alphanumeric() || b"_+-".contains(&c))
         })
     {
-        return Ok(false);
+        return false;
     }
+    Path::new("/usr/share/zoneinfo").join(value).is_file()
+}
+
+pub(crate) fn default_timezone() -> String {
+    std::env::var("TZ")
+        .ok()
+        .filter(|v| valid_timezone(v))
+        .unwrap_or_else(|| "Asia/Shanghai".into())
+}
+
+async fn timezone(value: &str) -> Result<bool> {
     let zone = Path::new("/usr/share/zoneinfo").join(value);
-    if !zone.is_file() {
+    if !valid_timezone(value) {
         return Ok(false);
     }
     if !tool("ln")
@@ -94,8 +105,8 @@ fn private_dir(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn ssh(admin: &Admin, value: &str) -> Result<()> {
-    let dir = admin.data.join("ssh.d");
+fn ssh(data: &Path, value: &str) -> Result<()> {
+    let dir = data.join("ssh.d");
     private_dir(&dir)?;
     let key = dir.join("~global_global");
     let conf = dir.join("~global_global.config");
@@ -138,6 +149,49 @@ fn ssh(admin: &Admin, value: &str) -> Result<()> {
     )?;
     if !previous.lines().any(|s| s.trim() == header) {
         file(&include, &format!("{header}\n\n{previous}"))?;
+    }
+    Ok(())
+}
+
+// Restore process-local settings only for the live owner, before starting
+// the listener, task execution or the subscription workers. Database restore
+// may have replaced the config since the container entrypoint ran.
+pub(crate) async fn restore_host(database: &Path) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let data = database
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("missing panel data")?;
+    let document = super::config(&crate::open(database)?)?;
+    let info = &document["info"];
+    if std::env::var("QL_CONTAINER").as_deref() == Ok("true") {
+        let saved = info["timezone"].as_str().filter(|s| valid_timezone(s));
+        let zone = saved.map(str::to_owned).unwrap_or_else(default_timezone);
+        // localtime_r, SQLite, crond and subprocesses must inherit the same
+        // zone. Do not mutate environ after Tokio has started other threads.
+        if std::env::var("TZ").as_deref() != Ok(zone.as_str()) {
+            let err = std::process::Command::new(std::env::current_exe()?)
+                .args(std::env::args_os().skip(1))
+                .env("TZ", &zone)
+                .exec();
+            return Err(err.into());
+        }
+        if (fs::read_to_string("/etc/timezone")
+            .unwrap_or_default()
+            .trim()
+            != zone
+            || fs::canonicalize("/etc/localtime").ok()
+                != fs::canonicalize(Path::new("/usr/share/zoneinfo").join(&zone)).ok())
+            && !matches!(timezone(&zone).await, Ok(true))
+        {
+            super::super::system_logs::warn(data, "Could not restore system time zone files");
+        }
+    }
+    if let Some(key) = info["globalSshKey"].as_str().filter(|s| !s.is_empty())
+        && !crate::panel::demo()
+        && ssh(data, key).is_err()
+    {
+        super::super::system_logs::warn(data, "Could not restore the global SSH identity");
     }
     Ok(())
 }
@@ -525,14 +579,17 @@ pub(super) async fn set(admin: &Admin, route: &str, body: &Value) -> Result<Resp
         "nodeMirror" | "linuxMirror" => {
             return mirror(admin, key == "nodeMirror", text, value.clone(), guard).await;
         }
-        "globalSshKey" => ssh(admin, text)?,
+        "globalSshKey" => ssh(&admin.data, text)?,
         _ => return Ok(bad()),
     }
     let Some(saved) = admin.save(key, value.clone()).await? else {
         return Ok(denied());
     };
+    super::super::system_logs::info(&admin.data, "Panel setting saved");
     Ok(reply(success(if key == "globalSshKey" {
         saved
+    } else if key == "timezone" {
+        json!({"timezone":value,"restartRequired":value.as_str()!=Some(default_timezone().as_str())})
     } else {
         json!({(key):value})
     })))

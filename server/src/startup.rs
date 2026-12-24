@@ -145,6 +145,9 @@ async fn run_panel() -> Result<(), Box<dyn Error>> {
         if !drain {
             panel::upgrade::boot().map_err(|e| e.to_string())?;
             bootstrap::prepare(&path, bootstrap::Target::Live)?;
+            panel::operations::system::restore_host(&path)
+                .await
+                .map_err(|e| e.to_string())?;
         }
         maintenance.spawn(
             panel::maintain_system_token(&path)
@@ -192,6 +195,11 @@ async fn run_panel() -> Result<(), Box<dyn Error>> {
             _ = async { server.await } => Err("interrupted legacy drain".into()),
         };
     }
+    let data = path
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("missing panel data")?;
+    panel::operations::system_logs::info(data, "HTTP panel started");
     tokio::try_join!(
         async {
             // Dropping this branch on startup failure also aborts the
@@ -212,6 +220,7 @@ async fn run_panel() -> Result<(), Box<dyn Error>> {
                 .map_err(|e| e.to_string())
         }
     )?;
+    panel::operations::system_logs::info(data, "HTTP panel stopped");
     panel::operations::system::restore::restart()?;
     Ok(())
 }
