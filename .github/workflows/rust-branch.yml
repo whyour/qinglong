@@ -1,0 +1,98 @@
+name: Rust branch validation and preview
+
+on:
+  push:
+    branches: [rust]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: rust-branch-validation
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/rust' && !github.event.deleted
+    uses: ./.github/workflows/rust-candidate.yml
+
+  publish-images:
+    needs: build
+    if: github.repository == 'whyour/qinglong' && github.event_name == 'push' && github.ref == 'refs/heads/rust' && !github.event.deleted
+    runs-on: ubuntu-22.04
+    timeout-minutes: 65
+    concurrency:
+      group: rust-preview-tags
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    services:
+      registry:
+        image: registry:2.8.3
+        ports:
+          - '127.0.0.1:5000:5000'
+          - '127.0.0.1:5001:5000'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v4
+        with:
+          driver-opts: network=host
+          buildkitd-config-inline: |
+            [registry."127.0.0.1:5000"]
+              http = true
+            [registry."127.0.0.1:5001"]
+              http = true
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: rust-*-${{ github.sha }}
+          path: artifacts
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: python311-*-${{ github.sha }}
+          path: artifacts
+      - uses: actions/download-artifact@v7
+        with:
+          name: release-inventory-${{ github.sha }}
+          path: verified
+      - name: Reassemble the verified archives in the private registry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/rust" --jq .object.sha)" = "$GITHUB_SHA"
+          bash docker/check-release.sh artifacts
+          cmp release-inventory.json verified/release-inventory.json
+          bash docker/release-images.sh rehearse artifacts develop
+      - name: Publish only the four Rust image tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HUB_USER: ${{ secrets.DOCKER_USERNAME }}
+          HUB_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == whyour/qinglong && "$GITHUB_REF" == refs/heads/rust && "$GITHUB_EVENT_NAME" == push ]]
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          auth="$work/auth.json"
+          printf '%s' "$HUB_PASSWORD" | skopeo login --authfile "$auth" --username "$HUB_USER" --password-stdin docker.io
+          printf '%s' "$GH_TOKEN" | skopeo login --authfile "$auth" --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          unset HUB_PASSWORD
+          for pair in develop:rust develop-311:rust-311 debian-dev:debian-rust debian-dev-311:debian-rust-311; do
+            source="docker://127.0.0.1:5000/test/hub:${pair%:*}"
+            skopeo inspect --raw --tls-verify=false "$source" >"$work/index"
+            for host in docker.io ghcr.io; do
+              test "$(gh api repos/whyour/qinglong/git/ref/heads/rust --jq .object.sha)" = "$GITHUB_SHA"
+              target="docker://$host/whyour/qinglong:${pair#*:}"
+              skopeo copy --authfile "$auth" --src-tls-verify=false --all "$source" "$target"
+              skopeo inspect --authfile "$auth" --raw "$target" >"$work/remote"
+              cmp "$work/index" "$work/remote"
+              echo "Verified $target $(sha256sum "$work/remote" | cut -d' ' -f1)"
+            done
+          done
