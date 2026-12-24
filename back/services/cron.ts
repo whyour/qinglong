@@ -40,7 +40,6 @@ import {
   col as colFn,
   literal,
   FindOptions,
-  fn,
   Order,
 } from 'sequelize';
 import path from 'path';
@@ -50,7 +49,7 @@ import pickBy from 'lodash/pickBy';
 import { writeFileWithLock } from '../shared/utils';
 import { t } from '../shared/i18n';
 import { asError } from '../shared/childProcess';
-import { isEmpty } from 'lodash';
+import { flattenDeep, isEmpty } from 'lodash';
 import {
   CronLogReader,
   CronLogOptions,
@@ -82,6 +81,29 @@ function statusFilter(
   return disabled
     ? { [Op.or]: [matches, { isDisabled: 1 }] }
     : { [Op.and]: [matches, { isDisabled: 0 }] };
+}
+
+// Malformed or non-array labels count as no labels.
+const labelMembers = `SELECT 1 FROM json_each(
+  CASE WHEN json_valid("Crontab"."labels") THEN
+    CASE WHEN json_type("Crontab"."labels") = 'array' THEN "Crontab"."labels" ELSE '[]' END
+  ELSE '[]' END)`;
+
+// Older views can hold a nested value such as [["label"]].
+function labelFilter(
+  value: unknown,
+  exclude: boolean,
+  replacements: Record<string, string[]>,
+) {
+  const labels = flattenDeep([value]).map(String);
+  if (!labels.length) return literal(exclude ? '1 = 1' : '1 = 0');
+  const key = `labels${Object.keys(replacements).length}`;
+  replacements[key] = labels;
+  return literal(
+    `${
+      exclude ? 'NOT EXISTS' : 'EXISTS'
+    } (${labelMembers} WHERE type = 'text' AND value IN (:${key}))`,
+  );
 }
 
 @Service()
@@ -461,7 +483,12 @@ export default class CronService {
     }
   }
 
-  private formatViewQuery(query: any, viewQuery: any, forDisplay: boolean) {
+  private formatViewQuery(
+    query: any,
+    viewQuery: any,
+    forDisplay: boolean,
+    replacements: Record<string, string[]>,
+  ) {
     if (viewQuery.filters && viewQuery.filters.length > 0) {
       const primaryOperate = viewQuery.filterRelation === 'or' ? Op.or : Op.and;
       if (!query[primaryOperate]) {
@@ -482,6 +509,15 @@ export default class CronService {
               operation === 'Nin',
               forDisplay,
             ),
+          );
+          continue;
+        }
+        if (
+          property === 'labels' &&
+          (operation === 'In' || operation === 'Nin')
+        ) {
+          query[primaryOperate].push(
+            labelFilter(value, operation === 'Nin', replacements),
           );
           continue;
         }
@@ -646,7 +682,8 @@ export default class CronService {
       ['createdAt', 'DESC'],
     ];
 
-    this.formatViewQuery(query, viewQuery, forDisplay);
+    const replacements: Record<string, string[]> = {};
+    this.formatViewQuery(query, viewQuery, forDisplay, replacements);
     this.formatSearchText(query, searchText);
     this.formatFilterQuery(query, filterQuery, forDisplay);
     this.formatViewSort(order, viewQuery);
@@ -657,8 +694,9 @@ export default class CronService {
         order.unshift([field, type]);
       }
     }
+    const filter = { where: query, replacements };
     let condition: FindOptions<Crontab> = {
-      where: query,
+      ...filter,
       order: (forDisplay
         ? order.map(([field, dir]) => [
             field === 'status' ? visibleStatus : field,
@@ -673,7 +711,7 @@ export default class CronService {
     }
     try {
       const result = await CrontabModel.findAll(condition);
-      const count = await CrontabModel.count({ where: query });
+      const count = await CrontabModel.count(filter);
       return { data: result.map((x) => x.get({ plain: true })), total: count };
     } catch (error) {
       throw error;
