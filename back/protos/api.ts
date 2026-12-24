@@ -46,6 +46,7 @@ export enum NotificationMode {
   wxPusherSpt = 21,
   wpush = 22,
   opush = 23,
+  meowpush = 24,
   UNRECOGNIZED = -1,
 }
 
@@ -123,6 +124,9 @@ export function notificationModeFromJSON(object: any): NotificationMode {
     case 23:
     case 'opush':
       return NotificationMode.opush;
+    case 24:
+    case 'meowpush':
+      return NotificationMode.meowpush;
     case -1:
     case 'UNRECOGNIZED':
     default:
@@ -180,6 +184,8 @@ export function notificationModeToJSON(object: NotificationMode): string {
       return 'wpush';
     case NotificationMode.opush:
       return 'opush';
+    case NotificationMode.meowpush:
+      return 'meowpush';
     case NotificationMode.UNRECOGNIZED:
     default:
       return 'UNRECOGNIZED';
@@ -419,6 +425,10 @@ export interface NotificationInfo {
   opushGroup?: string | undefined;
   opushLevel?: string | undefined;
   opushUrl?: string | undefined;
+  meowpushKey?: string | undefined;
+  meowpushGroup?: string | undefined;
+  meowpushLevel?: string | undefined;
+  meowpushUrl?: string | undefined;
 }
 
 export interface SystemNotifyRequest {
@@ -3371,6 +3381,10 @@ function createBaseNotificationInfo(): NotificationInfo {
     opushGroup: undefined,
     opushLevel: undefined,
     opushUrl: undefined,
+    meowpushKey: undefined,
+    meowpushGroup: undefined,
+    meowpushLevel: undefined,
+    meowpushUrl: undefined,
   };
 }
 
@@ -3609,6 +3623,18 @@ export const NotificationInfo: MessageFns<NotificationInfo> = {
     }
     if (message.opushUrl !== undefined) {
       writer.uint32(618).string(message.opushUrl);
+    }
+    if (message.meowpushKey !== undefined) {
+      writer.uint32(626).string(message.meowpushKey);
+    }
+    if (message.meowpushGroup !== undefined) {
+      writer.uint32(634).string(message.meowpushGroup);
+    }
+    if (message.meowpushLevel !== undefined) {
+      writer.uint32(642).string(message.meowpushLevel);
+    }
+    if (message.meowpushUrl !== undefined) {
+      writer.uint32(650).string(message.meowpushUrl);
     }
     return writer;
   },
@@ -4237,6 +4263,38 @@ export const NotificationInfo: MessageFns<NotificationInfo> = {
           message.opushUrl = reader.string();
           continue;
         }
+        case 78: {
+          if (tag !== 626) {
+            break;
+          }
+
+          message.meowpushKey = reader.string();
+          continue;
+        }
+        case 79: {
+          if (tag !== 634) {
+            break;
+          }
+
+          message.meowpushGroup = reader.string();
+          continue;
+        }
+        case 80: {
+          if (tag !== 642) {
+            break;
+          }
+
+          message.meowpushLevel = reader.string();
+          continue;
+        }
+        case 81: {
+          if (tag !== 650) {
+            break;
+          }
+
+          message.meowpushUrl = reader.string();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -4477,6 +4535,18 @@ export const NotificationInfo: MessageFns<NotificationInfo> = {
       opushUrl: isSet(object.opushUrl)
         ? globalThis.String(object.opushUrl)
         : undefined,
+      meowpushKey: isSet(object.meowpushKey)
+        ? globalThis.String(object.meowpushKey)
+        : undefined,
+      meowpushGroup: isSet(object.meowpushGroup)
+        ? globalThis.String(object.meowpushGroup)
+        : undefined,
+      meowpushLevel: isSet(object.meowpushLevel)
+        ? globalThis.String(object.meowpushLevel)
+        : undefined,
+      meowpushUrl: isSet(object.meowpushUrl)
+        ? globalThis.String(object.meowpushUrl)
+        : undefined,
     };
   },
 
@@ -4713,6 +4783,18 @@ export const NotificationInfo: MessageFns<NotificationInfo> = {
     if (message.opushUrl !== undefined) {
       obj.opushUrl = message.opushUrl;
     }
+    if (message.meowpushKey !== undefined) {
+      obj.meowpushKey = message.meowpushKey;
+    }
+    if (message.meowpushGroup !== undefined) {
+      obj.meowpushGroup = message.meowpushGroup;
+    }
+    if (message.meowpushLevel !== undefined) {
+      obj.meowpushLevel = message.meowpushLevel;
+    }
+    if (message.meowpushUrl !== undefined) {
+      obj.meowpushUrl = message.meowpushUrl;
+    }
     return obj;
   },
 
@@ -4802,6 +4884,10 @@ export const NotificationInfo: MessageFns<NotificationInfo> = {
     message.opushGroup = object.opushGroup ?? undefined;
     message.opushLevel = object.opushLevel ?? undefined;
     message.opushUrl = object.opushUrl ?? undefined;
+    message.meowpushKey = object.meowpushKey ?? undefined;
+    message.meowpushGroup = object.meowpushGroup ?? undefined;
+    message.meowpushLevel = object.meowpushLevel ?? undefined;
+    message.meowpushUrl = object.meowpushUrl ?? undefined;
     return message;
   },
 };
