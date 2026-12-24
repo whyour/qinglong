@@ -113,6 +113,8 @@ mod tests {
             let mut invalid = cfg.clone();
             invalid[key] = value;
             assert!(request(&invalid, "t", "b").is_err());
+            invalid["type"] = json!("meowpush");
+            assert!(!super::super::deliver(&invalid, "t", "b", false).unwrap());
         }
     }
 

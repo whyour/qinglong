@@ -471,7 +471,14 @@ pub(super) fn deliver(config: &Value, title: &str, body: &str, en: bool) -> Sent
             }
             Http::post("https://api.wpush.cn/api/v1/send").json(data)
         }
-        "meowpush" => meowpush::request(config, title, body)?,
+        "meowpush" => {
+            // As in NotificationService.testNotify, a rejected payload or delivery
+            // is a negative probe. Saving must keep the previous settings and
+            // return the existing code 400 response, not a database failure.
+            return Ok(meowpush::request(config, title, body)
+                .and_then(Http::send)
+                .is_ok_and(|reply| meowpush::accepted(&reply)));
+        }
         "opush" => {
             let key = get("opushKey");
             let url = if key.starts_with("http") {
@@ -503,7 +510,6 @@ pub(super) fn deliver(config: &Value, title: &str, body: &str, en: bool) -> Sent
 fn accepted(mode: &str, response: &Reply) -> bool {
     let value = &response.json;
     match mode {
-        "meowpush" => meowpush::accepted(response),
         "gotify" => value["id"].is_number(),
         "goCqHttpBot" => value["retcode"] == 0,
         "serverChan" => value["errno"] == 0 || value["code"] == 0 || value["data"]["errno"] == 0,
