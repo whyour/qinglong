@@ -12,7 +12,15 @@ const readExpected = (relative) =>
     ? readFile(path.resolve(wanted, relative))
     : execFileSync(
         'docker',
-        ['exec', container, 'cat', '/ql/static/dist/' + relative],
+        [
+          'exec',
+          container,
+          'sh',
+          '-ec',
+          'if [ -f "$1" ]; then cat "$1"; else gzip -dc "$1.gz"; fi',
+          'verify-ui',
+          '/ql/static/dist/' + relative,
+        ],
         { maxBuffer: 48 * 1024 * 1024 },
       );
 const page = await fetch(base + '/');
