@@ -685,6 +685,9 @@ const Crontab = () => {
   const rowSelection = {
     // Prevent the virtual table from assigning remaining width to the checkbox column.
     columnWidth: 32,
+    // Only the current server page is present in dataSource. Keep explicit
+    // selections from other pages until the search/filter/view scope changes.
+    preserveSelectedRowKeys: true,
     selectedRowKeys: selectedRowIds,
     onChange: onSelectChange,
   };
@@ -1041,6 +1044,9 @@ const Crontab = () => {
           rowClassName={getRowClassName}
           onChange={onPageChange}
           virtual={!isPhone && pageConf.size >= 50}
+          // Match the desktop virtual-row minimum in index.less so the scroll
+          // height does not jump as unmeasured rows enter a large page.
+          {...(!isPhone && pageConf.size >= 50 ? { listItemHeight: 69 } : {})}
         />
       </div>
       {logCron && (
