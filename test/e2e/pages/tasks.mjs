@@ -95,6 +95,18 @@ export const cases = ({
     await action(pg, '/api/envs', 'PUT', () => primary(pg).click());
     await pg.reload();
     await visible(row.getByText('saved-value', { exact: true }));
+    for (const op of ['pin', 'unpin']) {
+      await row.locator('[aria-label="pushpin"]').click();
+      const rows = await action(pg, '/api/envs', 'GET', () =>
+        action(pg, `/api/envs/${op}`, 'PUT', () => primary(pg).click()),
+      );
+      assert.equal(
+        rows.find((item) => item.name === name)?.isPinned,
+        op === 'pin' ? 1 : 0,
+      );
+      await pg.reload();
+      await visible(row.getByText('saved-value', { exact: true }));
+    }
     await ss(pg, 'env-' + (mob ? 'mobile' : 'desktop'));
     return { created: true, edited: true, persisted: 'saved-value' };
   },
