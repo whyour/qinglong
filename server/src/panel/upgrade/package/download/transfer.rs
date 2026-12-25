@@ -63,9 +63,13 @@ fn receive(
     accept: &str,
 ) -> Result<String> {
     let index = limit <= INDEX && job.is_none();
+    // The preview release lists every retained asset. Only negotiate
+    // compression for that metadata. snapshot still bounds decoded bytes.
+    let metadata = index && accept == "Accept: application/vnd.github+json";
     let mut child = std::process::Command::new("curl")
+        .arg("--disable")
+        .args(metadata.then_some("--compressed"))
         .args([
-            "--disable",
             "--globoff",
             "--fail",
             "--silent",
