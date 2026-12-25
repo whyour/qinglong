@@ -20,6 +20,7 @@ import {
   Modal,
   Space,
   Table,
+  TableProps,
   Tag,
   Tooltip,
   Typography,
@@ -68,31 +69,40 @@ const type = 'DragableBodyRow';
 
 const DragableBodyRow = React.forwardRef<HTMLDivElement, any>(
   (props, forwardedRef) => {
-    const { index, moveRow, className, style, ...restProps } = props;
-    const [{ isOver, dropClassName }, drop] = useDrop({
-      accept: type,
-      collect: (monitor) => {
-        const { index: dragIndex } = (monitor.getItem() as any) || {};
-        if (dragIndex === index) {
-          return {};
-        }
-        return {
-          isOver: monitor.isOver(),
-          dropClassName:
-            dragIndex < index ? ' drop-over-downward' : ' drop-over-upward',
-        };
+    const { index, envId, moveRow, canMove, className, style, ...restProps } =
+      props;
+    const [{ isOver, dropClassName }, drop] = useDrop(
+      {
+        accept: type,
+        canDrop: () => canMove,
+        collect: (monitor) => {
+          const { index: dragIndex } = (monitor.getItem() as any) || {};
+          if (dragIndex === index) {
+            return {};
+          }
+          return {
+            isOver: canMove && monitor.canDrop() && monitor.isOver(),
+            dropClassName:
+              dragIndex < index ? ' drop-over-downward' : ' drop-over-upward',
+          };
+        },
+        drop: (item: any) => {
+          moveRow(item.index, index, item.envId, envId);
+        },
       },
-      drop: (item: any) => {
-        moveRow(item.index, index);
+      [canMove, index, envId, moveRow],
+    );
+    const [, drag] = useDrag(
+      {
+        type,
+        canDrag: () => canMove,
+        item: { index, envId },
+        collect: (monitor) => ({
+          isDragging: monitor.isDragging(),
+        }),
       },
-    });
-    const [, drag] = useDrag({
-      type,
-      item: { index },
-      collect: (monitor) => ({
-        isDragging: monitor.isDragging(),
-      }),
-    });
+      [canMove, index, envId],
+    );
 
     const attach = useCallback(
       (node: HTMLDivElement | null) => {
@@ -107,7 +117,7 @@ const DragableBodyRow = React.forwardRef<HTMLDivElement, any>(
       <div
         ref={attach}
         className={`${className}${isOver ? dropClassName : ''}`}
-        style={{ cursor: 'move', ...style }}
+        style={{ cursor: canMove ? 'move' : undefined, ...style }}
         {...restProps}
       />
     );
@@ -179,7 +189,7 @@ const Env = () => {
       render: (labels: string[] | null) => {
         const envLabels = Array.isArray(labels) ? labels : [];
         return (
-          <Space size={[0, 4]} wrap>
+          <Space size={[4, 4]} wrap>
             {envLabels
               .filter((label) => label)
               .map((label) => (
@@ -259,7 +269,7 @@ const Env = () => {
       key: 'action',
       fixed: isPhone ? undefined : 'end',
       width: 160,
-      render: (text: string, record: any, index: number) => {
+      render: (text: string, record: any) => {
         const isPc = !isPhone;
         const isBlockedEnable =
           record.status === Status.已禁用 && record.securityBlocked;
@@ -281,7 +291,7 @@ const Env = () => {
                   : ''
               }
             >
-              <a onClick={() => enabledOrDisabledEnv(record, index)}>
+              <a onClick={() => enabledOrDisabledEnv(record)}>
                 {record.status === Status.已禁用 ? (
                   <CheckCircleOutlined />
                 ) : (
@@ -307,7 +317,7 @@ const Env = () => {
               </a>
             </Tooltip>
             <Tooltip title={isPc ? intl.get('删除') : ''}>
-              <a onClick={() => deleteEnv(record, index)}>
+              <a onClick={() => deleteEnv(record)}>
                 <DeleteOutlined />
               </a>
             </Tooltip>
@@ -322,25 +332,56 @@ const Env = () => {
   const [isEditNameModalVisible, setIsEditNameModalVisible] = useState(false);
   const [isLabelModalVisible, setIsLabelModalVisible] = useState(false);
   const [editedEnv, setEditedEnv] = useState();
-  const [selectedRowIds, setSelectedRowIds] = useState<string[]>([]);
+  const [selectedKeys, setSelectedRowIds] = useState<string[]>([]);
   const [searchText, setSearchText] = useState('');
+  const [statusFilter, setStatusFilter] = useState<number[]>([]);
+  const [sorted, setSorted] = useState(false);
+  const [moving, setMoving] = useState(false);
+  const [rowsReady, setRowsReady] = useState(false);
+  const movePending = useRef(false);
+  const searchRef = useRef('');
+  const requestSequence = useRef(0);
+  const visibleIds = new Set(
+    value
+      .filter(
+        (row) => !statusFilter.length || statusFilter.includes(row.status),
+      )
+      .map((row) => row.id),
+  );
+  const selectedRowIds = selectedKeys.filter((id) => visibleIds.has(id));
+  useEffect(() => {
+    if (selectedRowIds.length !== selectedKeys.length) {
+      setSelectedRowIds(selectedRowIds);
+    }
+  }, [selectedKeys, value, statusFilter]);
   const [importLoading, setImportLoading] = useState(false);
   const tableRef = useRef<HTMLDivElement>(null);
   const tableScrollHeight = useTableScrollHeight(tableRef, 59);
 
   const getEnvs = () => {
+    const sequence = ++requestSequence.current;
+    moveContext.current.canMoveRows = false;
+    setRowsReady(false);
     setLoading(true);
-    request
-      .get(`${config.apiPrefix}envs?searchValue=${searchText}`)
+    return request
+      .get(
+        `${config.apiPrefix}envs?searchValue=${encodeURIComponent(
+          searchRef.current,
+        )}`,
+      )
       .then(({ code, data }) => {
-        if (code === 200) {
+        if (code === 200 && sequence === requestSequence.current) {
           setValue(data);
+          setRowsReady(true);
         }
       })
-      .finally(() => setLoading(false));
+      .catch(() => {})
+      .finally(() => {
+        if (sequence === requestSequence.current) setLoading(false);
+      });
   };
 
-  const enabledOrDisabledEnv = (record: any, index: number) => {
+  const enabledOrDisabledEnv = (record: any) => {
     if (record.status === Status.已禁用 && record.securityBlocked) {
       message.error(intl.get('请先修改环境变量名称'));
       return;
@@ -389,12 +430,12 @@ const Env = () => {
               );
               const newStatus =
                 record.status === Status.已禁用 ? Status.已启用 : Status.已禁用;
-              const result = [...value];
-              result.splice(index, 1, {
-                ...record,
-                status: newStatus,
-              });
-              setValue(result);
+              setValue((previous) =>
+                previous.map((env) =>
+                  env.id === record.id ? { ...env, status: newStatus } : env,
+                ),
+              );
+              getEnvs();
             }
           });
       },
@@ -459,7 +500,7 @@ const Env = () => {
     });
   };
 
-  const deleteEnv = (record: any, index: number) => {
+  const deleteEnv = (record: any) => {
     Modal.confirm({
       title: intl.get('确认删除'),
       content: (
@@ -482,9 +523,10 @@ const Env = () => {
           .then(({ code, data }) => {
             if (code === 200) {
               message.success(intl.get('删除成功'));
-              const result = [...value];
-              result.splice(index, 1);
-              setValue(result);
+              setValue((previous) =>
+                previous.filter((env) => env.id !== record.id),
+              );
+              getEnvs();
             }
           });
       },
@@ -508,31 +550,74 @@ const Env = () => {
     }
   };
 
+  // The server's move API indexes the complete, naturally ordered list.
+  const canMoveRows =
+    rowsReady &&
+    !searchText &&
+    !statusFilter.length &&
+    !sorted &&
+    !loading &&
+    !moving;
+  const moveContext = useRef({ value, canMoveRows });
+  moveContext.current = { value, canMoveRows };
+
   const moveRow = useCallback(
-    (dragIndex: number, hoverIndex: number) => {
-      if (dragIndex === hoverIndex) {
+    (
+      dragIndex: number,
+      hoverIndex: number,
+      dragId: unknown,
+      hoverId: unknown,
+    ) => {
+      const { value: rows, canMoveRows: allowed } = moveContext.current;
+      if (
+        !allowed ||
+        searchRef.current ||
+        movePending.current ||
+        dragIndex === hoverIndex ||
+        !rows[dragIndex] ||
+        !rows[hoverIndex] ||
+        rows[dragIndex].id !== dragId ||
+        rows[hoverIndex].id !== hoverId
+      ) {
         return;
       }
-      const dragRow = value[dragIndex];
+      movePending.current = true;
+      setMoving(true);
       request
-        .put(`${config.apiPrefix}envs/${dragRow.id}/move`, {
+        .put(`${config.apiPrefix}envs/${dragId}/move`, {
           fromIndex: dragIndex,
           toIndex: hoverIndex,
         })
-        .then(({ code, data }) => {
-          if (code === 200) {
-            const newData = [...value];
-            newData.splice(dragIndex, 1);
-            newData.splice(hoverIndex, 0, { ...dragRow, ...data });
-            setValue([...newData]);
-          }
+        .then(({ code }) => {
+          if (code === 200) return getEnvs();
+        })
+        .catch(() => {})
+        .finally(() => {
+          movePending.current = false;
+          setMoving(false);
         });
     },
-    [value],
+    [],
   );
 
   const onSelectChange = (selectedIds: any[]) => {
-    setSelectedRowIds(selectedIds);
+    setSelectedRowIds(selectedIds.filter((id) => visibleIds.has(id)));
+  };
+
+  const onTableChange: TableProps<any>['onChange'] = (
+    _,
+    filters,
+    sorter,
+    extra,
+  ) => {
+    const status = (filters.status || []) as number[];
+    if (extra.action === 'filter') setSelectedRowIds([]);
+    setStatusFilter(status);
+    const activeSort = Array.isArray(sorter)
+      ? sorter.some((entry) => !!entry.order)
+      : !!sorter.order;
+    setSorted(activeSort);
+    if (status.length || activeSort) moveContext.current.canMoveRows = false;
   };
 
   const rowSelection = {
@@ -618,7 +703,19 @@ const Env = () => {
   };
 
   const onSearch = (value: string) => {
-    setSearchText(value.trim());
+    const next = value.trim();
+    if (next === searchRef.current) {
+      if (!rowsReady && !loading) getEnvs();
+      return;
+    }
+    searchRef.current = next;
+    ++requestSequence.current;
+    moveContext.current.canMoveRows = false;
+    setSelectedRowIds([]);
+    setValue([]);
+    setRowsReady(false);
+    setLoading(true);
+    setSearchText(next);
   };
 
   const uploadProps: UploadProps = {
@@ -757,9 +854,12 @@ const Env = () => {
             virtual
             components={virtualRows}
             loading={loading}
+            onChange={onTableChange}
             onRow={(record: any, index: number | undefined) => {
               return {
                 index,
+                envId: record.id,
+                canMove: canMoveRows,
                 moveRow,
               } as any;
             }}

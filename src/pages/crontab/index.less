@@ -224,10 +224,15 @@ body[data-mode='desktop'] {
     tbody .ant-table-cell {
       height: 69px !important;
     }
+
+    .ant-table-tbody-virtual .ant-table-row {
+      min-height: 69px;
+    }
   }
 }
 
-.cron.pinned-cron > td {
+.cron.pinned-cron:not(.ant-table-row-selected)
+  > .ant-table-cell:not(.ant-table-cell-row-hover) {
   background: var(--ant-color-fill-quaternary);
 }
 

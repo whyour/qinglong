@@ -672,6 +672,7 @@ const Crontab = () => {
   const onSearch = (value: string) => {
     const text = value.trim();
     if (text !== searchText) {
+      setSelectedRowIds([]);
       setPageConf((previous) => ({ ...previous, page: 1 }));
       setSearchText(text);
     }
@@ -744,6 +745,20 @@ const Crontab = () => {
     filters: Record<string, FilterValue | null>,
     sorter: SorterResult<any> | SorterResult<any>[],
   ) => {
+    const previousFilters = pageConf.filters || {};
+    const filterKeys = new Set([
+      ...Object.keys(previousFilters),
+      ...Object.keys(filters),
+    ]);
+    const filtersChanged = [...filterKeys].some((key) => {
+      const previous: FilterValue = previousFilters[key] || [];
+      const next = filters[key] || [];
+      return (
+        previous.length !== next.length ||
+        previous.some((value) => !next.includes(value))
+      );
+    });
+    if (filtersChanged) setSelectedRowIds([]);
     const { current, pageSize } = pagination;
     setPageConf({
       page: current as number,
@@ -859,6 +874,7 @@ const Crontab = () => {
             name: x.name === '全部任务' ? intl.get('全部任务') : x.name,
           }));
         setEnabledCronViews(firstEnableView);
+        setSelectedRowIds([]);
         setPageConf({
           page: 1,
           size: parseInt(localStorage.getItem('pageSize') || '20'),

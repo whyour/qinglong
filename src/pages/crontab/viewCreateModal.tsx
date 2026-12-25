@@ -275,9 +275,9 @@ const ViewCreateModal = ({
                           { required: true, message: intl.get('请输入内容') },
                         ]}
                       >
-                        {EOperation[filtersValue?.[name]['operation']] ===
+                        {EOperation[filtersValue?.[name]?.operation] ===
                         'select' ? (
-                          statusElement(filtersValue?.[name]['property'])
+                          statusElement(filtersValue?.[name]?.property)
                         ) : (
                           <Input placeholder={intl.get('请输入内容')} />
                         )}
