@@ -53,7 +53,14 @@ const EditableTagGroup = ({
     );
 
     return (
-      <span key={tag} style={{ display: 'inline-block', marginBottom: 8 }}>
+      <span
+        key={tag}
+        style={{
+          display: 'inline-block',
+          marginInlineEnd: 4,
+          marginBottom: 8,
+        }}
+      >
         {tagElem}
       </span>
     );

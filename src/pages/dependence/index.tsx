@@ -598,6 +598,7 @@ const Dependence = () => {
     const trimmed = value.trim();
     if (trimmed !== searchText) {
       latestListRequest.current += 1;
+      setSelectedRowIds([]);
       setSearchText(trimmed);
     }
   };
@@ -702,6 +703,12 @@ const Dependence = () => {
           loading={loading}
           onChange={(pagination, filters) => {
             const status = (filters?.status as number[]) || [];
+            if (
+              statusFilter.length !== status.length ||
+              statusFilter.some((value) => !status.includes(value))
+            ) {
+              setSelectedRowIds([]);
+            }
             setStatusFilter(status);
             getDependencies(status);
           }}

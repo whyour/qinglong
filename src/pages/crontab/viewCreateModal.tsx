@@ -1,5 +1,5 @@
 import intl from 'react-intl-universal';
-import React, { useEffect, useState } from 'react';
+import React, { useLayoutEffect, useRef, useState } from 'react';
 import {
   Modal,
   message,
@@ -12,8 +12,11 @@ import {
 } from 'antd';
 import { request } from '@/utils/http';
 import config from '@/utils/config';
-import { MinusCircleOutlined, PlusOutlined } from '@ant-design/icons';
-import IconFont from '@/components/iconfont';
+import {
+  CaretDownOutlined,
+  MinusCircleOutlined,
+  PlusOutlined,
+} from '@ant-design/icons';
 import { CrontabStatus } from './type';
 import { useRequest } from 'ahooks';
 
@@ -52,6 +55,63 @@ enum ViewFilterRelation {
   'and' = '且',
   'or' = '或',
 }
+
+const ViewRelationBracket = ({
+  count,
+  relation,
+  onToggle,
+}: {
+  count: number;
+  relation: 'and' | 'or';
+  onToggle?: () => void;
+}) => {
+  const bracketRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    const bracket = bracketRef.current;
+    const container = bracket?.parentElement;
+    if (!bracket || !container) return;
+
+    const rows = [...container.querySelectorAll<HTMLElement>('.filter-item')];
+    const controls = rows
+      .map((row) => row.querySelector<HTMLElement>('.view-filter-property'))
+      .filter((control): control is HTMLElement => control !== null);
+    if (controls.length < 2) return;
+
+    const position = () => {
+      const bounds = container.getBoundingClientRect();
+      const scale = bounds.height / container.offsetHeight || 1;
+      const first = controls[0].getBoundingClientRect();
+      const last = controls[controls.length - 1].getBoundingClientRect();
+      const top = (first.top + first.height / 2 - bounds.top) / scale;
+      const bottom = (last.top + last.height / 2 - bounds.top) / scale;
+      bracket.style.top = `${top}px`;
+      bracket.style.height = `${bottom - top}px`;
+      bracket.style.visibility = 'visible';
+    };
+
+    position();
+    const observer = new ResizeObserver(position);
+    observer.observe(container);
+    rows.forEach((row) => observer.observe(row));
+    controls.forEach((control) => observer.observe(control));
+    return () => observer.disconnect();
+  }, [count]);
+
+  return (
+    <div ref={bracketRef} className="view-relation-bracket">
+      <Button
+        type="primary"
+        size="small"
+        className="view-relation-button"
+        onClick={onToggle}
+      >
+        <span>{ViewFilterRelation[relation]}</span>
+        {onToggle && <CaretDownOutlined />}
+      </Button>
+    </div>
+  );
+};
 
 const ViewCreateModal = ({
   view,
@@ -121,7 +181,7 @@ const ViewCreateModal = ({
 
   const propertyElement = (props: any, style: React.CSSProperties = {}) => {
     return (
-      <Select style={style}>
+      <Select className="view-filter-property" style={style}>
         {props.map((x) => (
           <Select.Option key={x.name} value={x.value}>
             {x.name}
@@ -204,40 +264,13 @@ const ViewCreateModal = ({
               }`}
             >
               {fields.length > 1 && (
-                <div
-                  style={{
-                    position: 'absolute',
-                    width: 50,
-                    borderRadius: 10,
-                    border: '1px solid rgb(190, 220, 255)',
-                    borderRight: 'none',
-                    height: 56 * (fields.length - 1),
-                    top: 46,
-                    left: 15,
-                  }}
-                >
-                  <Button
-                    type="primary"
-                    size="small"
-                    style={{
-                      position: 'absolute',
-                      top: '50%',
-                      translate: '-50% -50%',
-                      padding: '0 3px',
-                      cursor: 'pointer',
-                    }}
-                    onClick={() => {
-                      setFilterRelation(
-                        filterRelation === 'and' ? 'or' : 'and',
-                      );
-                    }}
-                  >
-                    <>
-                      <span>{ViewFilterRelation[filterRelation]}</span>
-                      <IconFont type="ql-icon-d-caret" />
-                    </>
-                  </Button>
-                </div>
+                <ViewRelationBracket
+                  count={fields.length}
+                  relation={filterRelation}
+                  onToggle={() =>
+                    setFilterRelation(filterRelation === 'and' ? 'or' : 'and')
+                  }
+                />
               )}
               <div>
                 {fields.map(({ key, name, ...restField }) => (
@@ -275,9 +308,9 @@ const ViewCreateModal = ({
                           { required: true, message: intl.get('请输入内容') },
                         ]}
                       >
-                        {EOperation[filtersValue?.[name]['operation']] ===
+                        {EOperation[filtersValue?.[name]?.operation] ===
                         'select' ? (
-                          statusElement(filtersValue?.[name]['property'])
+                          statusElement(filtersValue?.[name]?.property)
                         ) : (
                           <Input placeholder={intl.get('请输入内容')} />
                         )}
@@ -312,34 +345,10 @@ const ViewCreateModal = ({
               }`}
             >
               {fields.length > 1 && (
-                <div
-                  style={{
-                    position: 'absolute',
-                    width: 50,
-                    borderRadius: 10,
-                    border: '1px solid rgb(190, 220, 255)',
-                    borderRight: 'none',
-                    height: 56 * (fields.length - 1),
-                    top: 46,
-                    left: 15,
-                  }}
-                >
-                  <Button
-                    type="primary"
-                    size="small"
-                    style={{
-                      position: 'absolute',
-                      top: '50%',
-                      translate: '-50% -50%',
-                      padding: '0 3px',
-                      cursor: 'pointer',
-                    }}
-                  >
-                    <>
-                      <span>{ViewFilterRelation[filterRelation]}</span>
-                    </>
-                  </Button>
-                </div>
+                <ViewRelationBracket
+                  count={fields.length}
+                  relation={filterRelation}
+                />
               )}
               <div>
                 {fields.map(({ key, name, ...restField }) => (

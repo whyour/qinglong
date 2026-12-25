@@ -16,6 +16,7 @@ import {
   Table,
   Tabs,
   Tag,
+  Space,
   Empty,
 } from 'antd';
 import {
@@ -1096,7 +1097,7 @@ const Dashboard = () => {
             title={intl.get('实时运行态')}
             size="small"
             extra={
-              <>
+              <Space size={4} wrap>
                 <Tag color="processing">
                   {intl.get('运行中')} {runtime?.runningCount || 0}
                 </Tag>
@@ -1106,7 +1107,7 @@ const Dashboard = () => {
                     tasks: runtime?.queuedTasks || 0,
                   })}
                 </Tag>
-              </>
+              </Space>
             }
           >
             {!!runtime?.oldestQueued?.length && (
