@@ -92,9 +92,20 @@ impl Spool {
         }
     }
     pub(super) fn write(&self, name: &str, text: &str) -> Result<()> {
+        self.write_if(name, text, || Ok(()))
+    }
+    pub(super) fn write_if(
+        &self,
+        name: &str,
+        text: &str,
+        verify: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let mut temp = tempfile::NamedTempFile::new_in(&self.dir)?;
         temp.write_all(text.as_bytes())?;
         temp.as_file().sync_all()?;
+        // An external crontab writer does not share our directory lock.
+        // Recheck after the slow write/fsync, immediately before rename.
+        verify()?;
         temp.persist(self.dir.join(name))?;
         self._lock.sync_all()?;
         Ok(())

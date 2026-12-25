@@ -384,8 +384,16 @@ fn external_edit(current: &str, installed: &str) -> Result<String> {
     let start = installed
         .find(marker)
         .ok_or("missing installed pulse block")?;
+    // The pre-rename snapshot may already have external lines appended
+    // after the pulses. Only the recorded marker and pulses are managed.
+    let pulses = &installed[start + marker.len()..];
+    let len: usize = pulses
+        .split_inclusive('\n')
+        .take_while(|line| line.contains("/.pulse-"))
+        .map(str::len)
+        .sum();
     let (before, after) = current
-        .split_once(&installed[start..])
+        .split_once(&installed[start..start + marker.len() + len])
         .ok_or("modified managed crontab")?;
     if !before.is_empty() && !before.ends_with('\n') {
         return Err("invalid managed crontab boundary".into());
@@ -442,11 +450,22 @@ pub(super) fn external_plan(
     {
         return Ok(external);
     }
-    let baseline = pending
-        .as_deref()
-        .or(installed.as_deref())
-        .ok_or("unrecognized root plan")?;
-    external_edit(current.ok_or("missing root plan")?, baseline)
+    let current = current.ok_or("missing root plan")?;
+    // A concurrent external edit can abort publication after the intent
+    // commit but before rename. In that case the old pulses are still live.
+    // Never splice fragments from the two versions into one accepted block.
+    if let Some(old) = installed.as_deref()
+        && let Ok(edited) = external_edit(current, old)
+    {
+        let previous = external_edit(old, old)?;
+        if previous != external && previous.strip_suffix('\n') != Some(external.as_str()) {
+            // Import has transferred lines to panel tasks. Adopting the old
+            // external text here would run those commands a second time.
+            return Err("root plan changed during transfer".into());
+        }
+        return Ok(edited);
+    }
+    external_edit(current, pending.as_deref().ok_or("unrecognized root plan")?)
 }
 
 pub(super) fn publish(db: &Connection, spool: &Spool, pulses: &str) -> Result<()> {
@@ -464,10 +483,12 @@ pub(super) fn publish(db: &Connection, spool: &Spool, pulses: &str) -> Result<()
         params![current, text, external],
     )?;
     if current.as_ref() != Some(&text) {
-        if spool.read()? != current {
-            return Err("root plan changed".into());
-        }
-        spool.write("root", &text)?;
+        spool.write_if("root", &text, || {
+            if spool.read()? != current {
+                return Err("root plan changed".into());
+            }
+            Ok(())
+        })?;
     }
     if spool.read()?.as_ref() != Some(&text) {
         return Err("root plan verification failed".into());
@@ -533,6 +554,40 @@ mod cold_tests {
     }
 
     const LEGACY: &str = "INSERT INTO CronTriggers(id,cron_id,source,owner,state,observed_at) VALUES(hex(randomblob(16)),1,'system','legacy','queued',1)";
+
+    #[test]
+    fn recover_external_edits_for_either_side_of_rename() -> Result<()> {
+        let db = database()?;
+        let marker = super::super::spool::MARKER;
+        let first = "* * * * * : > /etc/crontabs/.pulse-1\n";
+        let second = "0 0 * * * : > /etc/crontabs/.pulse-2\n";
+        let old = format!("{marker}{first}# user\n");
+        let new = format!("# user\n{marker}{first}{second}");
+        db.execute(
+            "UPDATE RustCronProduction SET installed=?1, pending=?2, external=?3",
+            params![old, new, "# user\n"],
+        )?;
+        for startup in [true, false] {
+            for live in [&old, &new] {
+                let edited = format!("{live}# added\n");
+                assert_eq!(
+                    external_plan(&db, Some(&edited), startup)?,
+                    "# user\n# added\n"
+                );
+            }
+            for damaged in [
+                format!("{marker}{second}"),
+                format!("{old}{new}"),
+                format!("{old}* * * * * bash system-cron.sh\n"),
+            ] {
+                assert!(external_plan(&db, Some(&damaged), startup).is_err());
+            }
+        }
+        db.execute("UPDATE RustCronProduction SET external=''", [])?;
+        let changed = format!("{old}# concurrent\n");
+        assert!(external_plan(&db, Some(&changed), true).is_err());
+        Ok(())
+    }
 
     #[test]
     fn pre_wrapper_plan_requires_offline_and_exact_current_command() -> Result<()> {
