@@ -17,6 +17,38 @@ const INVALID: &str = "升级包分段响应不匹配，已停止下载";
 const TIMEOUT: &str = "下载超时，已保留完整分段，请重试";
 const INTERRUPTED: &str = "下载连接中断，已保留完整分段，请重试";
 
+// Older curl builds do not implement %header{...}. Keep headers in memory,
+// never in logs or the cache (redirects can include temporary credentials).
+fn final_range(headers: &[u8]) -> Result<Option<&str>> {
+    let mut value = None;
+    for line in headers.rsplit(|&b| b == b'\n') {
+        if line.starts_with(b"HTTP/") {
+            return Ok(value);
+        }
+        if let Some((name, rest)) = line.split_at_checked(b"Content-Range:".len())
+            && name.eq_ignore_ascii_case(b"Content-Range:")
+        {
+            if value.is_some() {
+                return Err(INVALID.into());
+            }
+            value = Some(std::str::from_utf8(rest).map_err(|_| INVALID)?.trim());
+        }
+    }
+    Ok(None)
+}
+
+#[test]
+fn range_metadata_belongs_to_the_last_response() {
+    let redirect =
+        b"HTTP/1.1 302 Found\r\nContent-Range: bytes 0-2/6\r\n\r\nHTTP/1.1 200 OK\r\n\r\n";
+    assert_eq!(final_range(redirect).unwrap(), None);
+    assert_eq!(
+        final_range(b"HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 3-5/6\r\n\r\n").unwrap(),
+        Some("bytes 3-5/6")
+    );
+    assert!(final_range(b"HTTP/1.1 206\r\ncontent-range: a\r\nContent-Range: b\r\n\r\n").is_err());
+}
+
 struct Package<'a> {
     url: &'a str,
     cache: &'a Path,
@@ -42,13 +74,13 @@ impl Package<'_> {
         let n = self.length(start);
         let end = start + n - 1;
         let to = self.cache.join(start.to_string());
-        let tmp = tempfile::NamedTempFile::new_in(self.cache)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(self.cache)?;
         for attempt in 0..3 {
             // Reuse an interrupted prefix only inside this worker, only after
             // checking the exact 206 header. Never publish a partial cache file.
             let prefix = tmp.as_file().metadata()?.len();
             let span = format!("{}-{end}", start + prefix);
-            let sink = fs::OpenOptions::new().append(true).open(tmp.path())?;
+            let piece = tempfile::NamedTempFile::new_in(self.cache)?;
             let out = Command::new("curl")
                 .args([
                     "--disable",
@@ -75,31 +107,38 @@ impl Package<'_> {
                     &(n - prefix).to_string(),
                     "--range",
                     &span,
+                    "--dump-header",
+                    "-",
                     "--write-out",
-                    "%{stderr}%{http_code}\n%header{content-range}",
-                    "--url",
-                    self.url,
+                    "%{http_code}",
+                    "--output",
                 ])
+                .arg(piece.path())
+                .args(["--url", self.url])
                 .stdin(Stdio::null())
-                .stdout(Stdio::from(sink))
-                .stderr(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
                 .output()?;
-            let reply = std::str::from_utf8(&out.stderr).map_err(|_| INVALID)?;
-            let (status, range) = reply.split_once('\n').ok_or(INVALID)?;
-            if status == "200"
-                && range.is_empty()
+            let (headers, status) = out.stdout.split_last_chunk::<3>().ok_or(INVALID)?;
+            let range = final_range(headers)?;
+            if status == b"200"
+                && range.is_none()
                 && (out.status.success() || out.status.code() == Some(63))
             {
                 return Ok(false);
             }
-            let received = tmp.as_file().metadata()?.len();
-            let exact = status == "206" && range == format!("bytes {span}/{}", self.size);
+            let received = piece.as_file().metadata()?.len();
+            let expected = format!("bytes {span}/{}", self.size);
+            let exact = status == b"206" && range == Some(expected.as_str());
             if !out.status.success() {
                 if super::interrupted(out.status.code()) {
-                    if received != prefix && (!exact || received >= n) {
+                    if received > 0 && (!exact || received >= n - prefix) {
                         return Err(INVALID.into());
                     }
                     if attempt < 2 {
+                        if received > 0 {
+                            io::copy(&mut piece.as_file(), tmp.as_file_mut())?;
+                        }
                         continue;
                     }
                     return Err(if out.status.code() == Some(28) {
@@ -111,10 +150,15 @@ impl Package<'_> {
                 }
                 return Err(transfer_error(out.status.code(), false));
             }
-            if !exact || received != n {
+            if !exact || received != n - prefix {
                 return Err(INVALID.into());
             }
-            tmp.persist(&to)?;
+            if prefix == 0 {
+                piece.persist(&to)?;
+            } else {
+                io::copy(&mut piece.as_file(), tmp.as_file_mut())?;
+                tmp.persist(&to)?;
+            }
             return Ok(true);
         }
         Err(INTERRUPTED.into())
