@@ -285,6 +285,37 @@ fn folder(paths: &Paths, row: &Value, n: i64) -> Option<String> {
 
 const STAMP: &str = "strftime('%Y-%m-%d %H:%M:%f +00:00','now')";
 impl Change {
+    pub(super) fn check_spool(&mut self, db: &Connection, current: Option<&str>) -> Result<()> {
+        use super::super::production;
+        if matches!(self.op, Op::Import) {
+            let source = self.body["source"]
+                .as_str()
+                .ok_or("invalid import source")?;
+            if current.unwrap_or_default() != source {
+                // A second import may read the old user file just before
+                // our first publication renames it. Only accept a replay
+                // against the exact installed image. The transaction must
+                // still find every requested row, without creating any.
+                if current.is_some() && db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM RustCronProduction WHERE id=1 AND installed=?1 AND pending IS NULL)",
+                    [current], |row| row.get::<_,bool>(0),
+                )? {
+                    self.body["replay"]=Value::Bool(true);
+                    return Ok(());
+                }
+                return Err("crontab changed during import".into());
+            }
+            let keep = self.body["retained"]
+                .as_str()
+                .ok_or("invalid import remainder")?;
+            let external = production::import_external(db, source, keep)?;
+            self.body["transfer"] = Value::String(external);
+        } else {
+            production::external_plan(db, current, false)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn affects_timers(&self) -> bool {
         !matches!(self.op, Op::Pin(_) | Op::Labels(_))
     }

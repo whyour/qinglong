@@ -279,6 +279,20 @@ pub(super) fn withdraw(
     if tx.query_row("SELECT EXISTS(SELECT 1 FROM RustCronProduction)", [], |r| {
         r.get::<_, bool>(0)
     })? {
+        // An older Alpine preview defaulted to the internal timer. Only an
+        // automatic first adoption may attach a spool to such a volume.
+        if let Some(system) = spool
+            && env::var("QL_RUST_AUTO_CROND").as_deref() == Ok("1")
+            && tx.query_row(
+                "SELECT directory='' AND pending IS NULL AND installed IS NULL FROM RustCronProduction WHERE id=1",
+                [], |r| r.get::<_, bool>(0),
+            )?
+        {
+            let original = system.read()?;
+            let external = filter(original.as_deref().unwrap_or_default(), &known_plans(&tx, offline)?, false)?;
+            check_external(&external)?;
+            tx.execute("UPDATE RustCronProduction SET directory=?1,original=?2,external=?3 WHERE id=1", params![dir, original, external])?;
+        }
         if !tx.query_row(
             "SELECT directory=?1 FROM RustCronProduction WHERE id=1",
             [&dir],
@@ -298,9 +312,7 @@ pub(super) fn withdraw(
             .as_deref()
             .map(|s| filter(s, &known, true))
             .transpose()?;
-        if external.contains(super::spool::MARKER) {
-            return Err("untracked managed spool".into());
-        }
+        check_external(&external)?;
         if tx.query_row("SELECT EXISTS(SELECT 1 FROM CronTriggers WHERE state IN ('queued','running') AND owner IS NOT 'rust-timer')",[],|r|r.get::<_,bool>(0))?{
             return Err("legacy jobs still draining".into())
         }
@@ -358,16 +370,89 @@ pub(super) fn retire(db: &Connection, path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn check_external(text: &str) -> Result<()> {
+    if text.contains(super::spool::MARKER.trim_end()) || text.contains("/.pulse-") {
+        return Err("untracked managed spool".into());
+    }
+    Ok(())
+}
+
+// Preserve hand-edited external lines only when the complete last managed
+// block is still present, including every pulse. Never interpret shell text.
+fn external_edit(current: &str, installed: &str) -> Result<String> {
+    let marker = super::spool::MARKER;
+    let start = installed
+        .find(marker)
+        .ok_or("missing installed pulse block")?;
+    let (before, after) = current
+        .split_once(&installed[start..])
+        .ok_or("modified managed crontab")?;
+    if !before.is_empty() && !before.ends_with('\n') {
+        return Err("invalid managed crontab boundary".into());
+    }
+    let external = format!("{before}{after}");
+    check_external(&external)?;
+    filter(&external, &BTreeSet::new(), false)
+}
+
+pub(super) fn unmanaged_plan(text: &str) -> Result<String> {
+    check_external(text)?;
+    filter(text, &BTreeSet::new(), false)
+}
+
+// Explicit import is the only operation that may adopt a fully replaced
+// user crontab. Never accept stale Qinglong wrappers or partial pulse blocks.
+pub(super) fn import_external(db: &Connection, source: &str, keep: &str) -> Result<String> {
+    filter(source, &BTreeSet::new(), false)?;
+    if source.contains(super::spool::MARKER) {
+        let installed: String = db.query_row(
+            "SELECT installed FROM RustCronProduction WHERE id=1 AND pending IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        external_edit(source, &installed)?;
+        return external_edit(keep, &installed);
+    }
+    check_external(source)?;
+    Ok(keep.to_owned())
+}
+
+// A live edit may only extend an intact managed block. On startup the
+// container can also have a fresh spool, or either side of a pending rename.
+pub(super) fn external_plan(
+    db: &Connection,
+    current: Option<&str>,
+    startup: bool,
+) -> Result<String> {
+    let (external, original, installed, pending): (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = db.query_row(
+        "SELECT external, original, installed,pending FROM RustCronProduction WHERE id=1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    if current == installed.as_deref() && installed.is_some()
+        || startup
+            && (current.is_none()
+                || current == original.as_deref()
+                || current == pending.as_deref())
+    {
+        return Ok(external);
+    }
+    let baseline = pending
+        .as_deref()
+        .or(installed.as_deref())
+        .ok_or("unrecognized root plan")?;
+    external_edit(current.ok_or("missing root plan")?, baseline)
+}
+
 pub(super) fn publish(db: &Connection, spool: &Spool, pulses: &str) -> Result<()> {
     let current = spool.read()?;
-    let mut text: String = db
-        .query_row(
-            "SELECT external FROM RustCronProduction WHERE id=1
-        AND (?1 IS NULL OR ?1 IS original OR ?1 IS installed OR ?1 IS pending)",
-            [&current],
-            |r| r.get(0),
-        )
-        .map_err(|_| "unrecognized root plan; refusing to overwrite concurrent changes")?;
+    let external = external_plan(db, current.as_deref(), true)?;
+    let mut text = external.clone();
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n')
     }
@@ -375,8 +460,8 @@ pub(super) fn publish(db: &Connection, spool: &Spool, pulses: &str) -> Result<()
     // Both sides of the atomic rename are valid recovery images. A second
     // interruption must not erase the only record of the on-disk version.
     db.execute(
-        "UPDATE RustCronProduction SET installed=?1,pending=?2 WHERE id=1",
-        params![current, text],
+        "UPDATE RustCronProduction SET installed=?1,pending=?2,external=?3 WHERE id=1",
+        params![current, text, external],
     )?;
     if current.as_ref() != Some(&text) {
         if spool.read()? != current {
@@ -601,5 +686,32 @@ mod cold_tests {
         )?);
         assert_eq!(db.execute(dispatch, [240030])?, 1);
         Ok(())
+    }
+}
+
+#[test]
+fn preserves_only_external_crontab_edits() {
+    let block = format!(
+        "{}* * * * * : > /etc/crontabs/.pulse-7\n",
+        super::spool::MARKER
+    );
+    let installed = format!("# keep\n{block}");
+    let added = "* * * * * date >> /tmp/log\n";
+    assert_eq!(
+        external_edit(&format!("{installed}{added}"), &installed).unwrap(),
+        format!("# keep\n{added}")
+    );
+    assert_eq!(
+        external_edit(&format!("{added}{block}"), &installed).unwrap(),
+        added
+    );
+    for bad in [
+        installed.replace("pulse-7", "pulse-8"),
+        format!("{block}{block}"),
+        format!("# {block}"),
+        format!("{block}* * * * * bash system-cron.sh\n"),
+        format!("{block}* * * * * : > /etc/crontabs/.pulse-8\n"),
+    ] {
+        assert!(external_edit(&bad, &installed).is_err());
     }
 }

@@ -115,16 +115,17 @@ async fn check(admin: &Admin) -> Option<Value> {
             .ok()?
             .strip_suffix("\n200")?,
     )?;
-    // Only advertise a newer public version if its native target exists.
-    // A manual download always verifies the index again in the worker.
-    if latest["hasNewVersion"] == true
-        && let Some(available) = tokio::task::spawn_blocking(release::download::official_available)
-            .await
-            .ok()
-            .flatten()
-    {
+    // An unavailable index is different from a verified missing package.
+    // Neither condition should advertise an installable official release.
+    if latest["hasNewVersion"] == true {
+        let version = latest["lastVersion"].as_str()?.to_owned();
+        let available =
+            tokio::task::spawn_blocking(move || release::download::official_available(&version))
+                .await
+                .ok()
+                .flatten();
         latest["nativeAvailable"] = json!(available);
-        latest["hasNewVersion"] = json!(available);
+        latest["hasNewVersion"] = json!(available == Some(true));
     }
     Some(latest)
 }

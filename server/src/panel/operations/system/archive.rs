@@ -37,6 +37,14 @@ pub(super) fn scratch(admin: &Admin) -> Result<PathBuf> {
     Ok(root)
 }
 pub(super) fn snapshot(dir: &Path, to: &Path) -> io::Result<()> {
+    let links = matches!(
+        dir.file_name().and_then(|n| n.to_str()),
+        Some("scripts" | "repo" | "deps" | "dep_cache")
+    );
+    copy_tree(dir, to, links.then_some(dir))
+}
+
+fn copy_tree(dir: &Path, to: &Path, links: Option<&Path>) -> io::Result<()> {
     if !dir.symlink_metadata()?.is_dir() {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -48,7 +56,34 @@ pub(super) fn snapshot(dir: &Path, to: &Path) -> io::Result<()> {
         let name = entry.file_name();
         let dest = to.join(&name);
         if ty.is_dir() {
-            snapshot(&entry.path(), &dest)?;
+            copy_tree(&entry.path(), &dest, links)?;
+        } else if ty.is_symlink()
+            && let Some(root) = links
+        {
+            // The upload can be staged for a long time. Check it again and
+            // never follow a symlink to copy its target into the live volume.
+            use std::path::Component;
+            let link = fs::read_link(entry.path())?;
+            let mut target = dir.to_path_buf();
+            for part in link.components() {
+                match part {
+                    Component::Normal(name) => {
+                        target.push(name);
+                        if target.symlink_metadata()?.is_symlink() {
+                            return Err(io::ErrorKind::InvalidData.into());
+                        }
+                    }
+                    Component::ParentDir if target != root => {
+                        target.pop();
+                    }
+                    Component::CurDir => (),
+                    _ => return Err(io::ErrorKind::InvalidData.into()),
+                }
+            }
+            if dir.starts_with(&target) || !target.starts_with(root) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            std::os::unix::fs::symlink(link, dest)?;
         } else if ty.is_file() {
             let mut input = fs::OpenOptions::new()
                 .read(true)
@@ -116,7 +151,7 @@ pub(super) async fn export(admin: &Admin, body: &Value) -> Result<Response> {
     }
     let out = temp.path().join("data.tgz");
     let result = Command::new("python3")
-        .args(["-I", "-c", PACK])
+        .args(["-I", "-c", ARCHIVE, "pack"])
         .arg(&out)
         .arg(&admin.data)
         .args(dirs)
@@ -145,53 +180,7 @@ pub(super) async fn export(admin: &Admin, body: &Value) -> Result<Response> {
     );
     Ok(res)
 }
-const PACK: &str = r#"import sys,tarfile,pathlib
-out=pathlib.Path(sys.argv[1])
-root=pathlib.Path(sys.argv[2])
-def regular(info):
- if not (info.isdir() or info.isfile()): raise ValueError('unsupported file')
- return info
-with tarfile.open(out,'x:gz',dereference=False) as tar:
- for folder in sys.argv[3:]:
-  src=(out.parent if folder=='db' else root)/folder
-  tar.add(src,arcname='data/'+folder,filter=regular)
-"#;
-const UNPACK: &str = r#"import sys,tarfile,pathlib,os,shutil,resource
-root=pathlib.Path(sys.argv[1])
-allowed=set(sys.argv[2:])
-# On emulators the interpreter can already map more than 192 MiB.
-# Account for those mappings without giving the unpacker unbounded growth.
-mib=1024**2
-limit=192*mib
-try:
- pages=int(pathlib.Path('/proc/self/statm').read_text().split()[0])
- mapped=pages*os.sysconf('SC_PAGE_SIZE')
- limit=max(limit,min(mapped+128*mib,384*mib))
-except (OSError,ValueError,IndexError):
- pass
-for bound in resource.getrlimit(resource.RLIMIT_AS):
- if bound!=resource.RLIM_INFINITY:limit=min(limit,bound)
-resource.setrlimit(resource.RLIMIT_AS,(limit,limit))
-remaining=2*1024**3
-seen=set()
-with tarfile.open(root/'data.tgz','r|gz') as tar:
- for m in tar:
-  path=pathlib.PurePosixPath(m.name)
-  parts=path.parts
-  if not parts or parts[0]!='data' or '..' in parts or '\\' in m.name or (len(parts)>1 and parts[1] not in allowed) or len(parts)>64 or len(m.name)>1024 or len(seen)>=50000 or path in seen: raise ValueError('bad member')
-  seen.add(path)
-  remaining-=m.size
-  if m.size<0 or remaining<0 or m.issparse(): raise ValueError('invalid size')
-  dest=root/path
-  if m.isdir():dest.mkdir(parents=True,exist_ok=True,mode=0o700)
-  elif m.isfile() and len(parts)>2:
-   dest.parent.mkdir(parents=True,exist_ok=True)
-   with tar.extractfile(m) as src,dest.open('xb') as dst:shutil.copyfileobj(src,dst)
-   os.chmod(dest,m.mode&0o777)
-  else:raise ValueError('unsupported member')
-  print(str(path)+('/' if m.isdir() else ''))
-if not seen:raise ValueError('empty')
-"#;
+const ARCHIVE: &str = include_str!("archive.py");
 pub(super) async fn import(admin: &Admin, req: Request) -> Result<Response> {
     let _guard = IMPORT.lock().await;
     let Ok(mut form) = Multipart::from_request(req, &()).await else {
@@ -222,7 +211,7 @@ pub(super) async fn import(admin: &Admin, req: Request) -> Result<Response> {
         return Ok(bad());
     }
     let result = Command::new("python3")
-        .args(["-I", "-c", UNPACK])
+        .args(["-I", "-c", ARCHIVE, "unpack"])
         .arg(staging.path())
         .args(ALLOWED)
         .kill_on_drop(true)

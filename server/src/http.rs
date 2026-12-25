@@ -24,6 +24,7 @@ struct HttpState {
     prefix: String,
     env_js: Arc<str>,
     english_default: bool,
+    cors_origins: Arc<[String]>,
 }
 
 pub(crate) fn default_english() -> bool {
@@ -65,6 +66,13 @@ pub(super) fn router(db: Database) -> Result<Router, Box<dyn Error>> {
         prefix,
         env_js: lines.join("\n").into(),
         english_default: default_english(),
+        cors_origins: env::var("CORS_ORIGIN")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect(),
     };
     let env_js = state.env_js.clone();
     let app = panel::router(db)?
@@ -213,10 +221,16 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
             return crate::frontend::page(route, request.headers(), head).await;
         }
     }
+    let origin = request.headers().get(header::ORIGIN).cloned();
+    let preflight = request.method() == Method::OPTIONS;
+    let headers = request
+        .headers()
+        .get(header::ACCESS_CONTROL_REQUEST_HEADERS)
+        .cloned();
     let lower = path.to_ascii_lowercase();
-    let mut response = if path != lower
-        && (lower.starts_with("/api/") || lower.starts_with("/open/"))
-    {
+    let mut response = if preflight {
+        StatusCode::NO_CONTENT.into_response()
+    } else if path != lower && (lower.starts_with("/api/") || lower.starts_with("/open/")) {
         (
             StatusCode::BAD_REQUEST,
             Json(json!({"code":400, "message":"Invalid path format"})),
@@ -440,13 +454,12 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
         }
         res
     };
-    response.headers_mut().insert(
-        header::ACCESS_CONTROL_ALLOW_ORIGIN,
-        HeaderValue::from_static("*"),
-    );
-    response.headers_mut().insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
+    api_headers(
+        response.headers_mut(),
+        &state.cors_origins,
+        origin,
+        preflight,
+        headers,
     );
     // Streaming files already carry a metadata-based ETag.
     // ETags need the whole body. A caller must be able to read the task PID
@@ -505,4 +518,75 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
             Body::from(bytes)
         },
     )
+}
+
+fn api_headers(
+    h: &mut axum::http::HeaderMap,
+    allow: &[String],
+    origin: Option<HeaderValue>,
+    preflight: bool,
+    requested: Option<HeaderValue>,
+) {
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("SAMEORIGIN"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    h.append(
+        header::VARY,
+        HeaderValue::from_static("Origin, Accept-Encoding"),
+    );
+    h.remove(header::ACCESS_CONTROL_ALLOW_ORIGIN);
+    if allow.iter().any(|v| v == "*") || origin.is_none() && allow.is_empty() {
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        );
+    } else if let Some(origin) = origin
+        && allow.iter().any(|s| s.as_bytes() == origin.as_bytes())
+    {
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+    }
+    if preflight {
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET,POST,PUT,DELETE,OPTIONS"),
+        );
+        h.append(
+            header::VARY,
+            HeaderValue::from_static("Access-Control-Request-Headers"),
+        );
+        if let Some(value) = requested {
+            h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, value);
+        }
+    }
+}
+
+#[test]
+fn origin_allowlist_is_exact_and_varies_by_request() {
+    use axum::http::HeaderMap;
+    let origins = ["https://app.invalid".to_owned()];
+    for (domain, ok) in [
+        ("https://app.invalid", true),
+        ("https://other.invalid", false),
+    ] {
+        let mut h = HeaderMap::new();
+        api_headers(
+            &mut h,
+            &origins,
+            Some(HeaderValue::from_static(domain)),
+            true,
+            Some(HeaderValue::from_static("authorization")),
+        );
+        assert_eq!(h.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN), ok);
+        assert_eq!(h[header::ACCESS_CONTROL_ALLOW_HEADERS], "authorization");
+        assert!(h.contains_key(header::VARY));
+    }
 }

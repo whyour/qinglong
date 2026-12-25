@@ -140,7 +140,16 @@ pub(crate) async fn validate_body(
         .path()
         .strip_prefix("/api/crons")
         .or_else(|| request.uri().path().strip_prefix("/open/crons"));
+    // Never buffer the restore multipart stream here. Other administrative
+    // requests share the same bounded parser as task and account writes.
+    let operation = super::super::operations::matches(request.uri().path())
+        && request.uri().path() != "/api/system/data/import"
+        && matches!(
+            *request.method(),
+            Method::PUT | Method::POST | Method::DELETE
+        );
     let write = setup
+        || operation
         || matches!(
             (request.method(), cron),
             (
@@ -189,7 +198,9 @@ pub(crate) async fn validate_body(
     if !write {
         return next.run(request).await;
     }
-    request.extensions_mut().insert(Input(json!({})));
+    if !operation {
+        request.extensions_mut().insert(Input(json!({})));
+    }
     let content_type = request
         .headers()
         .get(header::CONTENT_TYPE)

@@ -76,7 +76,10 @@ pub(super) async fn files(State(db): State<Database>) -> Reply {
                 .file_name()
                 .to_string_lossy()
                 .into_owned();
-            if !files::CONFIG_SECRETS.contains(&name.as_str()) {
+            if !files::CONFIG_SECRETS
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(&name))
+            {
                 entries.push(name);
             }
         }

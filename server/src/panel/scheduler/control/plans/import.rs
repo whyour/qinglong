@@ -69,9 +69,13 @@ fn entry(line: &str) -> Option<(&str, &str)> {
 fn entries(source: &str) -> Value {
     let mut seen = HashSet::new();
     let mut rows = Vec::new();
+    let mut retained = Vec::new();
     let prefix = now();
-    // The old split includes a trailing blank line in the generated name index.
-    for (index, raw) in source.split('\n').rev().enumerate() {
+    // Preserve the original bytes of comments, environment, and pulse lines.
+    let lines: Vec<_> = source.split_inclusive('\n').collect();
+    for (idx, full) in lines.into_iter().rev().enumerate() {
+        let index = idx + usize::from(source.ends_with('\n'));
+        let raw = full.trim_end_matches('\n');
         let mut line = String::with_capacity(raw.len());
         let mut tab = false;
         for ch in raw.chars() {
@@ -83,14 +87,20 @@ fn entries(source: &str) -> Value {
             tab = ch == '\t';
         }
         if let Some((schedule, command)) = entry(&line)
-            && seen.insert((schedule.to_owned(), command.to_owned()))
+            && !command.contains("/.pulse-")
         {
+            if !seen.insert((schedule.to_owned(), command.to_owned())) {
+                continue;
+            }
             rows.push(
                 json!({"name":format!("{prefix}_{index}"),"schedule":schedule,"command":command}),
             );
+        } else {
+            retained.push(full);
         }
     }
-    Value::Array(rows)
+    retained.reverse();
+    json!({"rows":rows,"source":source,"retained":retained.concat()})
 }
 
 pub(super) async fn read(
@@ -130,9 +140,12 @@ pub(super) fn apply(tx: &Transaction, paths: &Paths, rows: &Value, en: bool) -> 
     // rewrite it, reset its revision or collapse pre-existing user rows.
     let mut lookup =
         tx.prepare("SELECT 1 FROM Crontabs WHERE command=?1 AND schedule=?2 LIMIT 1")?;
-    for row in rows.as_array().ok_or("invalid import batch")? {
+    for row in rows["rows"].as_array().ok_or("invalid import batch")? {
         if lookup.exists(params![row["command"].as_str(), row["schedule"].as_str()])? {
             continue;
+        }
+        if rows["replay"] == true {
+            return Ok(Reply::error(409, "System crontab changed during import"));
         }
         let change = Change {
             op: Op::Create,
@@ -145,6 +158,17 @@ pub(super) fn apply(tx: &Transaction, paths: &Paths, rows: &Value, en: bool) -> 
             return Ok(result);
         }
     }
+    // A system-mode import transfers ownership of the selected lines.
+    // The next publication must not leave a duplicate in the external plan.
+    if let Some(external) = rows["transfer"].as_str() {
+        if tx.execute(
+            "UPDATE RustCronProduction SET installed=?1,external=?2 WHERE id=1 AND pending IS NULL",
+            params![rows["source"].as_str(), external],
+        )? != 1
+        {
+            return Ok(Reply::error(409, "System plan changed during import"));
+        }
+    }
     Ok(Reply::new(json!({"code":200})))
 }
 
@@ -153,7 +177,7 @@ fn system_entries_follow_the_legacy_five_field_split() {
     let rows = entries(
         "# ignored\nSHELL=/bin/sh\n0 3 * * *\t\ttask a\n@daily task b\n@reboot task c\n0 3 * * * task a\n",
     );
-    let items = rows.as_array().unwrap();
+    let items = rows["rows"].as_array().unwrap();
     assert_eq!(items.len(), 2);
     assert_eq!(items[0]["command"], "task a");
     assert!(items[0]["name"].as_str().unwrap().ends_with("_1"));
@@ -163,4 +187,33 @@ fn system_entries_follow_the_legacy_five_field_split() {
         Some(("0 1 * * *", "echo '$x'"))
     );
     assert!(entry("  0 1 * * * task skip").is_none());
+}
+
+#[test]
+fn managed_pulses_never_become_imported_commands() {
+    let keep = "# header\nSHELL=/bin/sh\n# Qinglong Rust managed pulse spool\n* * * * * : > /etc/crontabs/.pulse-42\n";
+    let batch = entries(&format!("{keep}* * * * * echo user\n* * * * * echo user\n"));
+    assert_eq!(batch["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(batch["retained"], keep);
+    assert_eq!(batch["rows"][0]["command"], "echo user");
+}
+
+#[test]
+fn replay_requires_the_exact_committed_plan() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE RustCronProduction(id INTEGER, installed TEXT, pending TEXT);
+        INSERT INTO RustCronProduction VALUES(1,'published',NULL)",
+    )
+    .unwrap();
+    let mut request = Change {
+        ids: Selection::new(),
+        op: Op::Import,
+        body: entries("0 1 * * * echo user\n"),
+        en: true,
+    };
+    assert!(request.check_spool(&db, Some("third-party edit")).is_err());
+    request.check_spool(&db, Some("published")).unwrap();
+    assert_eq!(request.body["replay"], true);
+    assert!(request.body.get("transfer").is_none());
 }

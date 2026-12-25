@@ -442,11 +442,26 @@ module.exports = async function systems(t, ctx, mark) {
             {},
             version === 'bad' ? 400 : 200,
           );
-          if (version !== 'bad')
-            assert.equal(value.data.hasNewVersion, version === '9.9.9');
+          if (version !== 'bad') {
+            // The fixture serves a version announcement but no native index.
+            if (addr === rust && version === '9.9.9') {
+              assert.equal(value.data.hasNewVersion, false);
+              assert.equal(value.data.nativeAvailable, null);
+            } else {
+              assert.equal(value.data.hasNewVersion, version === '9.9.9');
+            }
+          }
           results.push(value.data);
         }
-        assert.deepEqual(...results);
+        if (version === '9.9.9') {
+          assert.deepEqual(results[1], {
+            ...results[0],
+            nativeAvailable: null,
+            hasNewVersion: false,
+          });
+        } else {
+          assert.deepEqual(...results);
+        }
       }
       done('update-check');
     },

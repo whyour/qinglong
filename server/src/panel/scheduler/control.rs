@@ -257,6 +257,31 @@ impl Control {
     }
 }
 
+// Reject an existing conflict before changing the job or swapping the
+// timer heap. Publication still checks the spool again before rename.
+pub(super) fn preflight(
+    mut request: Request,
+    db: &Connection,
+    spool: Option<&super::spool::Spool>,
+) -> Option<Request> {
+    if let Action::Edit(_, change) = &mut request.action
+        && change.affects_timers()
+        && super::production::enabled()
+        && let Some(system) = spool
+        && let Err(err) = system
+            .read()
+            .and_then(|text| change.check_spool(db, text.as_deref()))
+    {
+        eprintln!("scheduler refused conflicting crontab edit: {err}");
+        let _ = request.reply.send(Reply::error(
+            409,
+            "System crontab conflict. Restore the managed pulse block before editing tasks.",
+        ));
+        return None;
+    }
+    Some(request)
+}
+
 pub(super) fn handle(
     request: Request,
     db: &mut Connection,

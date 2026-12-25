@@ -209,6 +209,10 @@ def crons():
     assert db.execute("SELECT count(*) FROM Crontabs WHERE command='echo imported'").fetchone() == (
         1,
     )
+    assert not db.execute("SELECT count(*) FROM Crontabs WHERE command LIKE '%/.pulse-%'").fetchone()[0]
+    spool = Path("/etc/crontabs/root")
+    if spool.exists() and "Qinglong Rust managed pulse spool" in spool.read_text():
+        assert "echo imported" not in spool.read_text()
     payload = dict(name="test-stop", command="echo START; sleep 15", schedule=s)
     i = idx(P(a, payload))
     payload.update(name="Stop", id=i)
@@ -547,7 +551,13 @@ def auth():
 @attempt
 def backup():
     U("system/config/panel-title", dict(panelTitle="before-import"))
+    fixture = root / "scripts" / "backup-link-test"
+    fixture.mkdir()
+    (fixture / "target").write_text("preserved")
+    (fixture / "link").symlink_to("target")
     data = U("system/data/export", dict(type=["base", "scripts"]), raw=True)
+    (fixture / "link").unlink()
+    (fixture / "target").write_text("overwritten")
     assert data[:2] == b"\x1f\x8b"
     U("system/config/panel-title", dict(panelTitle="replaced"))
     assert G("system/config")["info"]["panelTitle"] == "replaced"
@@ -577,6 +587,8 @@ def restart():
         db = sqlite3.connect(
             "file:/ql/data/db/database.sqlite?mode=ro", uri=True, isolation_level=None, timeout=3
         )
+        restored = root / "scripts" / "backup-link-test" / "link"
+        assert restored.is_symlink() and restored.read_text() == "preserved"
         assert G("system/config")["info"]["panelTitle"] == "before-import"
         assert G("user")["username"] == "isolated"
 

@@ -762,7 +762,8 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
                 let mut current = request;
                 loop {
                     if let Some(guard)=&handoff {guard.check()?;}
-                    let (submitted,stopped)=control::handle(current,&mut db,&mut scope,all,&mut timers,&owner,valid,&paths);
+                    let Some(checked)=control::preflight(current,&db,spool.as_ref()) else {break};
+                    let (submitted,stopped)=control::handle(checked,&mut db,&mut scope,all,&mut timers,&owner,valid,&paths);
                     if submitted || stopped { repoll = None; }
                     pumping|=submitted || stopped;
                     cancelling|=stopped;
@@ -861,5 +862,42 @@ fn audit(
         (?2 OR cron_id IN (SELECT CAST(value AS TEXT) FROM json_each(?3))) AND
         (closed_by IS NULL OR closed_by IN (SELECT token FROM CronPlanSwitches WHERE last_at < ?1))",
         rusqlite::params![at-3*86400000,all,json!(scope).to_string()])?;
+    Ok(())
+}
+
+// Called under the volume lock, before replacing db/ and before starting
+// crond. A restored backup cannot vouch for the local system crontab.
+pub(in crate::panel) fn prepare_restore(live: &Path, next: &Path) -> Result<()> {
+    if !production::enabled() {
+        return Ok(());
+    }
+    let spool = spool::Spool::open()?;
+    let (directory, external) = if let Some(system) = &spool {
+        let current = system.read()?;
+        let text = current.as_deref().unwrap_or_default();
+        let external = if text.contains(spool::MARKER) {
+            let previous =
+                Connection::open_with_flags(live, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            production::external_plan(&previous, Some(text), false)?
+        } else {
+            // Also valid when resuming after the atomic spool rename.
+            production::unmanaged_plan(text)?
+        };
+        if text != external {
+            if system.read()? != current {
+                return Err("crontab changed during restore".into());
+            }
+            system.write("root", &external)?;
+        }
+        (system.directory().to_string_lossy().into_owned(), external)
+    } else {
+        (String::new(), String::new())
+    };
+    let db = Connection::open_with_flags(next, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.execute_batch("PRAGMA trusted_schema=OFF;")?;
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='RustCronProduction')",[],|r|r.get::<_,bool>(0))? {
+        db.execute("UPDATE RustCronProduction SET directory=?1,original=?2,external=?3,installed=NULL,pending=NULL WHERE id=1",
+            rusqlite::params![directory,spool.as_ref().map(|_| &external),external])?;
+    }
     Ok(())
 }

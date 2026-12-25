@@ -13,6 +13,12 @@ RUN npm i -g pnpm@8.3.1 ts-node typescript@5 && \
     mkdir -p /scripts/ip2region/data && \
     cp -RL node_modules/undici node_modules/nodemailer /scripts/ && \
     cp -L node_modules/ip2region/data/ip2region.db node_modules/ip2region/data/ipv6wry.db /scripts/ip2region/data/
+ARG TARGETARCH
+ARG TARGETVARIANT
+ARG LIBC
+COPY docker/script-modules.cjs ./
+RUN node script-modules.cjs /scripts
+
 COPY static/ static/
 COPY docker/build-manifest.cjs docker/verify-ui.cjs ./
 ARG SOURCE_COMMIT
@@ -152,6 +158,7 @@ RUN --network=none set -eu; \
     test "$(node --version)" = "v24.24.0"; \
     node "$@" shell/node-runtime-probe.cjs; \
     node "$@" -e "require('./sample/notify.js'); require('nodemailer')"; \
+    node "$@" -e "const db=new (require('sqlite3').Database)(':memory:'); db.get('SELECT 42 AS answer',(err,row)=>{if(err||row.answer!==42) process.exitCode=1; db.close()})"; \
     test -s static/dist/index.html; command -v crontab; \
     test ! -e static/build; test ! -e back; ! command -v pm2
 

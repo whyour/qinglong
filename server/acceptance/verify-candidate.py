@@ -47,9 +47,10 @@ with tarfile.open(archive, "r:gz") as tar:
     names = {member.name for member in tar}
     assert "qinglong/static/build/qinglong-runtime-shadow" in names
     assert "qinglong/source/shell/preload/script-api.cjs" in names
+    assert "qinglong/source/node_modules/sqlite3/lib/node_sqlite3.node" in names
     for prefix in ("qinglong/static/build/app.js", "qinglong/source/back/",
                    "qinglong/source/bin/", "qinglong/source/node_modules/.pnpm/",
-                   "qinglong/source/node_modules/sqlite3/", "qinglong/source/shell/start.sh",
+                   "qinglong/source/node_modules/sqlite3/vendor/", "qinglong/source/shell/start.sh",
                    "qinglong/source/shell/panel-service.sh", "qinglong/source/data/"):
         assert not any(file.startswith(prefix) for file in names), prefix
 spec, = json.loads(docker("image", "inspect", tag))
@@ -94,7 +95,7 @@ try:
                   "import sys,requests; print('%d.%d' % sys.version_info[:2])") == python
     docker("exec", cid, "sh", "-ec",
            "test ! -e /ql/back && test ! -e /ql/shell/start.sh && "
-           "test ! -e /ql/node_modules/sqlite3 && test ! -e /ql/node_modules/@grpc && "
+           "test -s /ql/node_modules/sqlite3/lib/node_sqlite3.node && test ! -e /ql/node_modules/@grpc && "
            "test ! -e /ql/shell/panel-service.sh && test -s /ql/data/.panel-jwt")
     docker("exec", cid, binary, "--healthcheck")
     docker("exec", cid, "sh", "-ec",

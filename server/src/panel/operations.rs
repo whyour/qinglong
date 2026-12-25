@@ -184,11 +184,27 @@ struct Call {
     root: PathBuf,
     data: PathBuf,
 }
+async fn operation_input(
+    parts: &mut axum::http::request::Parts,
+    body: axum::body::Body,
+) -> std::result::Result<Value, Response> {
+    if let Some(super::account::Input(parsed)) = parts.extensions.remove::<super::account::Input>()
+    {
+        return Ok(parsed);
+    }
+    // An absent body is valid for commands such as check and reload. A
+    // nonempty body of an unknown media type must not become an empty write.
+    if to_bytes(body, 0).await.is_err() {
+        return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response());
+    }
+    Ok(json!({}))
+}
+
 async fn handle(State(db): State<Database>, request: Request) -> Response {
     if system::handles(request.uri().path()) {
         return system::handle(db, request).await;
     }
-    let (parts, body) = request.into_parts();
+    let (mut parts, body) = request.into_parts();
     let method = parts.method.to_string();
     let stats = method == "POST"
         && matches!(
@@ -208,24 +224,9 @@ async fn handle(State(db): State<Database>, request: Request) -> Response {
     let payload = if method == "GET" {
         Value::Null
     } else {
-        let Ok(raw) = to_bytes(body, 1024 * 1024).await else {
-            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
-        };
-        if raw.is_empty() {
-            json!({})
-        } else {
-            if !parts
-                .headers
-                .get("content-type")
-                .and_then(|h| h.to_str().ok())
-                .is_some_and(|v| v.split(';').next() == Some("application/json"))
-            {
-                return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
-            }
-            let Ok(v) = serde_json::from_slice(&raw) else {
-                return (StatusCode::BAD_REQUEST, PanelJson(invalid())).into_response();
-            };
-            v
+        match operation_input(&mut parts, body).await {
+            Ok(value) => value,
+            Err(response) => return response,
         }
     };
     let Some(data) = db.path.parent().and_then(Path::parent) else {

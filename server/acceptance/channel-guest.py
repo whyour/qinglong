@@ -96,16 +96,33 @@ def check_versions():
     routes["/version.yaml"] = version
     results = []
     link = "https://example.invalid/notes"
-    for remote, available in [("0.0.1", None), ("99.0.0", False), ("99.0.0", True)]:
+    advertised = root / "advertised.json"
+    proposal = json.loads((root / "current.json").read_text())
+    old = proposal["version"]
+    proposal["version"] = "99.0.0"
+    if branch == "master":
+        entry = proposal["packages"][target]
+        entry["url"] = entry["url"].replace(f"upgrade-rust-v{old}/", "upgrade-rust-v99.0.0/")
+    advertised.write_text(json.dumps(proposal))
+    wrong = root / "wrong-channel.json"
+    wrong.write_text(json.dumps(dict(proposal, channel="rust")))
+    for remote, index_file, available in [
+        ("0.0.1", missing, None),
+        ("99.0.0", missing, False),
+        ("99.0.0", root / "current.json", False),
+        ("99.0.0", wrong, False),
+        ("99.0.0", None, None),
+        ("99.0.0", advertised, True),
+    ]:
         version.write_text(f"version: {remote}\nchangeLog: |\n  first\n  第二行\nchangeLogLink: {link}\n")
-        routes[index_path] = root / "current.json" if available else missing
+        routes[index_path] = index_file
         before = len(requests)
         data = api("system/update-check", "PUT", {})
         assert data["lastVersion"] == remote and data["lastLogLink"] == link
         assert data["lastLog"] == "first\n第二行\n"
         assert data["hasNewVersion"] is (available is True)
         assert data.get("nativeAvailable") is available
-        assert requests[before:] == ["/version.yaml"] + ([] if available is None else [index_path])
+        assert requests[before:] == ["/version.yaml"] + ([] if remote == "0.0.1" else [index_path])
         results.append(data)
     version.write_text("version: invalid\n")
     assert check_status(token) == (200, 400)

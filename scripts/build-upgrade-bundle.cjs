@@ -22,7 +22,17 @@ async function normalizeModes(directory) {
 }
 
 async function checkScriptModules(source) {
-  for (const name of ['nodemailer', 'undici']) {
+  for (const name of [
+    'nodemailer',
+    'undici',
+    'dayjs',
+    'lodash',
+    'cron-parser',
+    'dotenv',
+    'uuid',
+    'js-yaml',
+    'sqlite3',
+  ]) {
     const mod = path.join(source, 'node_modules', name);
     await fs.access(path.join(mod, 'package.json'));
     require(mod);
@@ -35,7 +45,8 @@ async function checkScriptModules(source) {
   }
   for (const name of [
     'back',
-    'node_modules/sqlite3',
+    'node_modules/sqlite3/vendor',
+    'node_modules/sqlite3/src',
     'node_modules/pm2',
     'node_modules/sequelize',
     'node_modules/@grpc',

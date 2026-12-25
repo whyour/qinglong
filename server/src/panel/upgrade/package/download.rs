@@ -1,8 +1,8 @@
 //! One supervised worker per download. The HTTP process keeps serving during
 //! network I/O, archive verification and the optional Node compatibility probes.
 use super::{
-    Entry, Inventory, JOB, NATIVE, Result, Stage, bundle, check_payload, digest, lock,
-    read_json, unpack, write,
+    Entry, Inventory, JOB, NATIVE, Result, Stage, bundle, check_payload, digest, lock, read_json,
+    unpack, write,
 };
 use crate::panel::account::uuid;
 use serde_json::{Value, json};
@@ -69,7 +69,7 @@ pub(crate) fn preview_check() -> Option<Value> {
     transfer::preview_check(&package_key().ok()?).ok()
 }
 
-pub(crate) fn official_available() -> Option<bool> {
+pub(crate) fn official_available(version: &str) -> Option<bool> {
     if ["QL_UPGRADE_INDEX_URL", "QL_UPGRADE_FILE"]
         .iter()
         .any(|name| env::var_os(name).is_some_and(|v| !v.is_empty()))
@@ -77,7 +77,7 @@ pub(crate) fn official_available() -> Option<bool> {
         return None;
     }
     let branch = super::release_branch();
-    transfer::official_available(branch, &package_key().ok()?).ok()
+    transfer::official_available(branch, &package_key().ok()?, version).ok()
 }
 
 fn probe_command(action: &str) -> Process {

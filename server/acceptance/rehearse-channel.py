@@ -36,8 +36,7 @@ flags = ["--platform", meta["platform"], "--network=none", "--add-host=github.co
          "-e", "CURL_CA_BUNDLE=/tmp/channel/cert.pem", "-e", "NO_PROXY=*", "-e", "no_proxy=*"]
 if target == "linux-armv6-musl":
     flags.extend(["-e", "QEMU_CPU=arm1176"])
-branches = ["develop", "master"] if runner == spec["Architecture"] else [
-    "master" if target.endswith("musl") else "develop"]
+branches = ["develop", "master"]
 if meta.get("branch") == "rust":
     branches.append("rust")
 for branch in branches:

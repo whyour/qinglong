@@ -119,13 +119,24 @@ unset QL_RUST_ROLLBACK QL_RUST_PARENT_PID QL_RUST_CRON_HANDOFF QL_RUST_STARTUP Q
 export QL_RUST_BIN="$QL_DIR/bin/qinglong-server" QL_RUST_PANEL=1
 mkdir -p "$dir_config/.rust-scheduler" "$dir_db" || exit 1
 
-# QL_SCHEDULER=system selects crond pulses. Rust owns admission in both modes.
+# Match the original Alpine default. Only Rust admits tasks, crond sends hints.
+unset QL_RUST_AUTO_CROND
+if [[ -z ${QL_SCHEDULER:-} ]] && command -v crond >/dev/null; then
+  export QL_SCHEDULER=system QL_RUST_AUTO_CROND=1
+fi
 if [[ ${QL_SCHEDULER:-} == system ]]; then
   export QL_RUST_CROND_DIR="${QL_RUST_CROND_DIR:-$(readlink -f /etc/crontabs)}"
   [[ -d $QL_RUST_CROND_DIR ]] && command -v crond >/dev/null || {
     echo "Missing BusyBox crond or spool" >&2
     exit 1
   }
+fi
+
+# Old scripts may call these by absolute path. Leave custom entries intact.
+if [[ -n ${HOME:-} && ! -L $HOME/bin ]] && mkdir -p "$HOME/bin"; then
+  for command in ql task; do
+    [[ -e $HOME/bin/$command || -L $HOME/bin/$command ]] || ln -s "/usr/local/bin/$command" "$HOME/bin/$command"
+  done
 fi
 
 # Create the signing key once, without overwriting a concurrent first start.

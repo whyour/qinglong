@@ -131,6 +131,12 @@ fn activate(data: &Path) -> Result<()> {
         if !from.symlink_metadata()?.is_dir() {
             return Err("invalid restore entry".into());
         }
+        if *folder == "db" && !saved.try_exists()? {
+            crate::panel::scheduler::prepare_restore(
+                &live.join("database.sqlite"),
+                &from.join("database.sqlite"),
+            )?;
+        }
         if live.try_exists()? {
             if !live.symlink_metadata()?.is_dir() {
                 return Err("invalid live entry".into());

@@ -9,7 +9,6 @@ use crate::panel::open_read::{RESET, SystemReset};
 use crate::panel::operations::config;
 use crate::panel::realtime::Hub;
 use crate::{Database, PanelJson};
-use axum::body::to_bytes;
 use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
@@ -238,25 +237,10 @@ async fn dispatch(admin: &Admin, request: Request) -> Result<Response> {
         return archive::import(admin, request).await;
     }
     let login = request.extensions().get::<LoginState>().cloned();
-    let (parts, body) = request.into_parts();
-    let Ok(raw) = to_bytes(body, 1024 * 1024).await else {
-        return Ok(StatusCode::PAYLOAD_TOO_LARGE.into_response());
-    };
-    let payload: Value = if raw.is_empty() {
-        json!({})
-    } else {
-        if !parts
-            .headers
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|s| s.split(';').next() == Some("application/json"))
-        {
-            return Ok(StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response());
-        }
-        match serde_json::from_slice(&raw) {
-            Ok(v) => v,
-            Err(_) => return Ok(bad()),
-        }
+    let (mut parts, body) = request.into_parts();
+    let payload = match super::operation_input(&mut parts, body).await {
+        Ok(value) => value,
+        Err(response) => return Ok(response),
     };
     if !payload.is_object() {
         return Ok(bad());

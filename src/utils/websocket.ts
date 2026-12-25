@@ -1,4 +1,3 @@
-import SockJS from 'sockjs-client';
 import intl from 'react-intl-universal';
 import { SockMessageType } from './type';
 
@@ -13,7 +12,8 @@ class WebSocketManager {
     reconnectInterval: number;
     heartbeatInterval: number;
   };
-  private reconnectAttempts: number = 0;
+  private reconnectAttempts = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimeout: NodeJS.Timeout | null = null;
   private state: 'closed' | 'connecting' | 'open' = 'closed';
 
@@ -28,7 +28,7 @@ class WebSocketManager {
       heartbeatInterval: options.heartbeatInterval || 30000,
     };
 
-    this.init();
+    if (url) this.init();
   }
 
   public static getInstance(
@@ -38,55 +38,56 @@ class WebSocketManager {
     if (!WebSocketManager.instance) {
       WebSocketManager.instance = new WebSocketManager(url, options);
     }
-    return WebSocketManager.instance;
+    const manager = WebSocketManager.instance;
+    // A child can subscribe before the layout supplies the authenticated URL.
+    if (url && manager.url !== url) {
+      manager.close();
+      manager.url = url;
+      manager.init();
+    }
+    return manager;
   }
 
-  private async init() {
+  private init() {
     try {
+      const url = new URL(this.url, window.location.href);
+      url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+      url.pathname = url.pathname.replace(/\/?$/, '/websocket');
       this.state = 'connecting';
       this.emit('connecting');
-
-      while (this.reconnectAttempts < this.options.maxReconnectAttempts) {
-        this.socket = new SockJS(this.url);
-        this.setupEventListeners();
-        this.startHeartbeat();
-        await this.waitForClose();
-        this.stopHeartbeat();
-        this.socket = null;
-        this.reconnectAttempts++;
-
-        await new Promise((resolve) =>
-          setTimeout(resolve, this.options.reconnectInterval),
-        );
-      }
+      const socket = new WebSocket(url.href);
+      this.socket = socket;
+      this.setupEventListeners(socket);
     } catch (error) {
       this.handleError(error);
     }
   }
 
-  private setupEventListeners() {
-    if (!this.socket) return;
-
-    this.socket.onopen = () => {
+  private setupEventListeners(socket: WebSocket) {
+    socket.onopen = () => {
+      if (socket !== this.socket) return;
       this.state = 'open';
+      this.startHeartbeat();
       this.emit('open');
     };
 
-    this.socket.onmessage = (event) => {
-      const message = JSON.parse(event.data);
-      this.dispatchMessage(message);
+    socket.onmessage = (event) => {
+      if (socket === this.socket) this.dispatchMessage(JSON.parse(event.data));
     };
 
-    this.socket.onclose = () => {
+    socket.onclose = () => {
+      if (socket !== this.socket) return;
+      this.socket = null;
+      this.stopHeartbeat();
       this.state = 'closed';
       this.emit('close');
+      if (this.reconnectAttempts++ < this.options.maxReconnectAttempts) {
+        this.reconnectTimer = setTimeout(() => {
+          this.reconnectTimer = null;
+          this.init();
+        }, this.options.reconnectInterval);
+      }
     };
-  }
-
-  private async waitForClose() {
-    while (this.socket?.readyState !== SockJS.CLOSED) {
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
   }
 
   public subscribe(topic: SockMessageType, callback: (v: any) => void) {
@@ -112,7 +113,7 @@ class WebSocketManager {
   }
 
   public send(message: any) {
-    if (this.socket?.readyState === SockJS.OPEN) {
+    if (this.socket?.readyState === WebSocket.OPEN) {
       this.socket.send(JSON.stringify(message));
     }
   }
@@ -126,9 +127,7 @@ class WebSocketManager {
 
   private startHeartbeat() {
     this.heartbeatTimeout = setInterval(() => {
-      if (this.socket?.readyState === SockJS.OPEN) {
-        this.socket.send(JSON.stringify({ type: 'heartbeat' }));
-      }
+      this.send({ type: 'heartbeat' });
     }, this.options.heartbeatInterval);
   }
 
@@ -139,10 +138,16 @@ class WebSocketManager {
   }
 
   public close() {
-    if (this.socket) {
-      this.state = 'closed';
-      this.stopHeartbeat();
-      this.socket.close();
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    this.reconnectAttempts = 0;
+    this.stopHeartbeat();
+    this.url = '';
+    const socket = this.socket;
+    this.socket = null;
+    this.state = 'closed';
+    if (socket) {
+      socket.close();
       this.emit('close');
     }
   }

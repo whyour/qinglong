@@ -300,12 +300,46 @@ fn preview_uses_only_its_native_build() {
     assert!(preview_candidate(&index, target).is_err());
 }
 
-pub(super) fn official_available(branch: &str, target: &str) -> Result<bool> {
+fn official_candidate(
+    index: &Value,
+    branch: &str,
+    target: &str,
+    version: &str,
+) -> Result<Expected> {
+    let binding = candidate(index, target, true)?;
+    if index["channel"] != branch || index["version"] != version || version.is_empty() {
+        return Err("release version or channel mismatch".into());
+    }
+    let build = index["buildId"].as_str().ok_or("missing release build")?;
+    let tag = match branch {
+        "master" => format!("v{version}"),
+        "develop" => "develop".to_owned(),
+        _ => return Err("unknown release channel".into()),
+    };
+    let url = format!(
+        "https://github.com/whyour/qinglong/releases/download/upgrade-rust-{tag}/qinglong-{}-{target}-{build}.tar.gz",
+        binding.commit
+    );
+    if !build.split_once('-').is_some_and(|(run, attempt)| {
+        [run, attempt]
+            .iter()
+            .all(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+    }) || !version
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || b".+-".contains(&c))
+        || index["packages"][target]["url"] != url
+    {
+        return Err("release asset does not match channel and build".into());
+    }
+    Ok(binding)
+}
+
+pub(super) fn official_available(branch: &str, target: &str, version: &str) -> Result<bool> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("index.json");
     fetch(&channel(branch), &path, INDEX, None)?;
     let index = read_json(&path, INDEX)?;
-    Ok(candidate(&index, target, true).is_ok())
+    Ok(official_candidate(&index, branch, target, version).is_ok())
 }
 
 #[test]
@@ -354,8 +388,15 @@ pub(super) fn download(
     let size = entry["size"].as_u64().unwrap_or(0);
     let expected = if branch == "rust" && url == channel(branch) {
         preview_candidate(&index, target)?
+    } else if url == channel(branch) {
+        official_candidate(
+            &index,
+            branch,
+            target,
+            index["version"].as_str().ok_or("missing release version")?,
+        )?
     } else {
-        candidate(&index, target, url == channel(branch))?
+        candidate(&index, target, false)?
     };
     job.publish(json!({"artifact":"qinglong-bundle"}))?;
     job.progress(0, size)?;
@@ -415,4 +456,20 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         assert!(snapshot(&b"abcd"[..], &tmp.path().join("oversize"), 3, None).is_err());
     }
+}
+
+#[test]
+fn official_metadata_must_match_release() {
+    let target = "linux-x64-musl";
+    let commit = "a".repeat(40);
+    let mut index = json!({"format":2,"sourceCommit":commit,"version":"2.26.0","channel":"develop","buildId":"11-1",
+        "packages":{(target):{"size":99,"sha256":"b".repeat(64),
+        "url":format!("https://github.com/whyour/qinglong/releases/download/upgrade-rust-develop/qinglong-{commit}-{target}-11-1.tar.gz"),
+        "rustUpgrade":{"format":1,"sourceCommit":commit,"target":target,"backendSha256":"c".repeat(64),
+        "nodeSha256":"d".repeat(64),"node":"v24.24.0","napi":10}}}});
+    assert!(official_candidate(&index, "develop", target, "2.26.0").is_ok());
+    assert!(official_candidate(&index, "develop", target, "2.27.0").is_err());
+    assert!(official_candidate(&index, "master", target, "2.26.0").is_err());
+    index["buildId"] = json!("12-1");
+    assert!(official_candidate(&index, "develop", target, "2.26.0").is_err());
 }

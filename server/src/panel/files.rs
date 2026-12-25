@@ -13,6 +13,10 @@ use std::{
 use tempfile::NamedTempFile;
 
 pub(super) const CONFIG_SECRETS: &[&str] = &[
+    ".apps-state.lock",
+    ".rust-apps-state.lock",
+    "crontab.list.scheduler.lock",
+    ".rust-scheduler",
     "auth.json",
     "config.sh.sample",
     "cookie.sh",
