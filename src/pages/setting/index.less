@@ -54,6 +54,21 @@
 .dependence-config-wrapper {
   display: flex;
   gap: 40px;
+
+  > .ant-form {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  > pre {
+    min-width: 0;
+    overflow: auto;
+  }
+
+  @media (max-width: 575px) {
+    flex-direction: column;
+    gap: 12px;
+  }
 }
 
 .notify-log-table .ant-table-thead > tr > th,
@@ -62,6 +77,21 @@
 }
 
 .ql-container-wrapper.ql-setting-container {
+  [role='tabpanel'] .ant-space-compact {
+    max-width: 100%;
+
+    > .ant-input,
+    > .ant-input-number,
+    > .ant-select {
+      min-width: 0;
+      flex-shrink: 1;
+    }
+
+    > .ant-btn {
+      flex-shrink: 0;
+    }
+  }
+
   .ant-tabs-content > div {
     padding-left: 2px;
   }

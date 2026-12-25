@@ -78,3 +78,24 @@ test('tag lists supply their own spacing instead of relying on the removed defau
     assert.ok(matches.length, file);
   }
 });
+
+test('settings compact controls shrink inside narrow panels without clipping confirmation buttons', () => {
+  const css = read('pages/setting/index.less');
+  assert.match(
+    css,
+    /\[role='tabpanel'\]\s+\.ant-space-compact\s*\{\s*max-width: 100%/,
+  );
+  assert.match(
+    css,
+    /> \.ant-input,\s*> \.ant-input-number,\s*> \.ant-select\s*\{\s*min-width: 0;\s*flex-shrink: 1/,
+  );
+  assert.match(css, /> \.ant-btn\s*\{\s*flex-shrink: 0/);
+  assert.match(
+    css,
+    /\.dependence-config-wrapper\s*\{[\s\S]*?> \.ant-form\s*\{\s*min-width: 0;\s*max-width: 100%/,
+  );
+  assert.match(
+    css,
+    /@media \(max-width: 575px\)\s*\{\s*flex-direction: column;/,
+  );
+});
