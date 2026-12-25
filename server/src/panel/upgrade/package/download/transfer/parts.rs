@@ -10,7 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CHUNK: u64 = 1 << 20;
+// A 1 MiB range cannot complete on an 8 KiB/s link in a 120s slice.
+const CHUNK: u64 = 512 << 10;
 const WIDTH: usize = 3;
 const INVALID: &str = "升级包分段响应不匹配，已停止下载";
 const TIMEOUT: &str = "下载超时，已保留完整分段，请重试";
@@ -40,12 +41,14 @@ impl Package<'_> {
     fn range(&self, start: u64) -> Result<bool> {
         let n = self.length(start);
         let end = start + n - 1;
-        let span = format!("{start}-{end}");
         let to = self.cache.join(start.to_string());
+        let tmp = tempfile::NamedTempFile::new_in(self.cache)?;
         for attempt in 0..3 {
-            let tmp = tempfile::NamedTempFile::new_in(self.cache)?;
-            // curl writes only the final response metadata to stdout, never a
-            // redirect URL, signed Location header or body.
+            // Reuse an interrupted prefix only inside this worker, only after
+            // checking the exact 206 header. Never publish a partial cache file.
+            let prefix = tmp.as_file().metadata()?.len();
+            let span = format!("{}-{end}", start + prefix);
+            let sink = fs::OpenOptions::new().append(true).open(tmp.path())?;
             let out = Command::new("curl")
                 .args([
                     "--disable",
@@ -69,19 +72,19 @@ impl Package<'_> {
                     "--speed-time",
                     "90",
                     "--max-filesize",
-                    &n.to_string(),
+                    &(n - prefix).to_string(),
                     "--range",
                     &span,
                     "--write-out",
-                    "%{http_code}\n%header{content-range}",
-                    "--output",
+                    "%{stderr}%{http_code}\n%header{content-range}",
+                    "--url",
+                    self.url,
                 ])
-                .arg(tmp.path())
-                .args(["--url", self.url])
                 .stdin(Stdio::null())
-                .stderr(Stdio::null())
+                .stdout(Stdio::from(sink))
+                .stderr(Stdio::piped())
                 .output()?;
-            let reply = std::str::from_utf8(&out.stdout).map_err(|_| INVALID)?;
+            let reply = std::str::from_utf8(&out.stderr).map_err(|_| INVALID)?;
             let (status, range) = reply.split_once('\n').ok_or(INVALID)?;
             if status == "200"
                 && range.is_empty()
@@ -89,8 +92,13 @@ impl Package<'_> {
             {
                 return Ok(false);
             }
+            let received = tmp.as_file().metadata()?.len();
+            let exact = status == "206" && range == format!("bytes {span}/{}", self.size);
             if !out.status.success() {
                 if super::interrupted(out.status.code()) {
+                    if received != prefix && (!exact || received >= n) {
+                        return Err(INVALID.into());
+                    }
                     if attempt < 2 {
                         continue;
                     }
@@ -103,10 +111,7 @@ impl Package<'_> {
                 }
                 return Err(transfer_error(out.status.code(), false));
             }
-            if status != "206"
-                || range != format!("bytes {span}/{}", self.size)
-                || tmp.as_file().metadata()?.len() != n
-            {
+            if !exact || received != n {
                 return Err(INVALID.into());
             }
             tmp.persist(&to)?;
@@ -236,4 +241,39 @@ pub(super) fn download(url: &str, file: &Path, size: u64, hash: &str, job: &mut 
         return Err("升级包校验失败，请重新检查更新".into());
     }
     Ok(())
+}
+
+#[test]
+fn interrupted_response_resumes_only_the_matching_suffix() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/asset", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for (first, data) in [(0, "abc"), (3, "def")] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = BufReader::new(&stream)
+                .lines()
+                .map(|line| line.unwrap())
+                .take_while(|s| !s.is_empty())
+                .collect::<Vec<_>>();
+            assert!(
+                request
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(&format!("range: bytes={first}-5")))
+            );
+            write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {first}-5/6\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",6-first).unwrap();
+        }
+    });
+    let cache = tempfile::tempdir().unwrap();
+    let package = Package {
+        url: &url,
+        cache: cache.path(),
+        size: 6,
+        until: Instant::now() + Duration::from_secs(10),
+    };
+    assert!(package.range(0).unwrap());
+    server.join().unwrap();
+    assert_eq!(fs::read(cache.path().join("0")).unwrap(), b"abcdef");
 }

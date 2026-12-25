@@ -73,6 +73,7 @@ fn asset(release: &Value) -> Result<(u64, u64, &str)> {
 pub(super) fn index(path: &Path) -> Result<String> {
     // Total curl budget is 26s, within the original 30s. Never switch sources
     // on a certificate error, HTTP rejection, invalid JSON or invalid binding.
+    let started = std::time::Instant::now();
     let url = channel("rust");
     match receive(&url, path, INDEX, None, 9, "Accept: */*") {
         Err(e)
@@ -103,15 +104,35 @@ pub(super) fn index(path: &Path) -> Result<String> {
     } = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(metadata)?))?;
     let release = serde_json::json!({"tag_name":tag_name,"draft":draft,"prerelease":prerelease,"assets":[assets]});
     let (id, size, expected) = asset(&release)?;
-    let body = tmp.path().join("latest.json");
-    let digest = receive(
-        &format!("{API}/assets/{id}"),
-        &body,
-        size,
-        None,
-        10,
-        "Accept: application/octet-stream",
-    )?;
+    // Retry only an interrupted read of this immutable asset id. Reuse
+    // spare time from the same 26s budget, never another release or partial file.
+    let fetch_asset = |file: &Path, seconds| {
+        receive(
+            &format!("{API}/assets/{id}"),
+            file,
+            size,
+            None,
+            seconds,
+            "Accept: application/octet-stream",
+        )
+    };
+    let mut body = tmp.path().join("latest.json");
+    let digest = match fetch_asset(&body, 10) {
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotConnected) =>
+        {
+            let left = std::time::Duration::from_secs(26)
+                .saturating_sub(started.elapsed())
+                .as_secs();
+            if left == 0 {
+                return Err(e);
+            }
+            body = tmp.path().join("reconnect.json");
+            fetch_asset(&body, left.min(10))?
+        }
+        other => other?,
+    };
     if digest != expected || body.metadata()?.len() != size {
         return Err("preview index checksum mismatch".into());
     }
