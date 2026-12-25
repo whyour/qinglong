@@ -1,4 +1,4 @@
-//! Low-volume panel lifecycle events. Only fixed messages are accepted:
+//! Low-volume panel lifecycle events. Only fixed messages and numeric metrics:
 //! never include command lines, request bodies, credentials or download URLs.
 use chrono::NaiveDate;
 use std::{
@@ -20,7 +20,62 @@ pub(crate) fn warn(data: &Path, message: &'static str) {
     event(data, "warn", message);
 }
 
-fn event(data: &Path, level: &str, message: &'static str) {
+fn enabled(level: &str) -> bool {
+    static LEVEL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        std::env::var("LOG_LEVEL")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    });
+    match LEVEL.as_str() {
+        "error" => false,
+        "warn" => level == "warn",
+        _ => level != "debug" || LEVEL.as_str() == "debug",
+    }
+}
+pub(crate) fn startup(data: &Path, elapsed: std::time::Duration) {
+    if std::env::var("QL_STARTUP_TIMING").as_deref() == Ok("1") {
+        let message = format!(
+            "[boot:timing] rust:http {}ms (PID: {})",
+            elapsed.as_millis(),
+            std::process::id()
+        );
+        eprintln!("{message}");
+        event(data, "info", &message)
+    }
+}
+pub(crate) fn request(data: &Path, status: u16, elapsed: std::time::Duration) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static OFFSET: AtomicU32 = AtomicU32::new(0);
+    static WRITING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let slow = elapsed > std::time::Duration::from_secs(1);
+    let sampled = OFFSET.fetch_add(1, Ordering::Relaxed).is_multiple_of(10);
+    if !slow && !(sampled && enabled("debug")) {
+        return;
+    }
+    // Never enqueue a backlog of blocking log jobs while the service is slow.
+    let Ok(permit) = WRITING.try_acquire() else {
+        return;
+    };
+    let data = data.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let label = if slow {
+            "Slow request detected"
+        } else {
+            "http_request"
+        };
+        let line = format!("{label} HTTP {status} took {}ms", elapsed.as_millis());
+        if slow {
+            eprintln!("{line}")
+        }
+        event(&data, if slow { "warn" } else { "debug" }, &line);
+    });
+}
+
+fn event(data: &Path, level: &str, message: &str) {
+    if !enabled(level) {
+        return;
+    }
     let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
     // SAFETY: time takes a null output pointer. localtime_r initializes
     // our caller-owned tm only on success and neither pointer escapes.

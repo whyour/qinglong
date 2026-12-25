@@ -131,6 +131,7 @@ async fn run_panel() -> Result<(), Box<dyn Error>> {
     if mode != "--http" {
         return Err("unknown command".into());
     }
+    let started = std::time::Instant::now();
     bootstrap::PANEL.get_or_init(|| ());
     let port = port.to_str().ok_or("invalid port")?.parse::<u16>()?;
     let path = PathBuf::from(path);
@@ -200,6 +201,7 @@ async fn run_panel() -> Result<(), Box<dyn Error>> {
         .and_then(Path::parent)
         .ok_or("missing panel data")?;
     panel::operations::system_logs::info(data, "HTTP panel started");
+    panel::operations::system_logs::startup(data, started.elapsed());
     tokio::try_join!(
         async {
             // Dropping this branch on startup failure also aborts the

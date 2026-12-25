@@ -21,6 +21,8 @@ branch = os.environ["QL_BRANCH"]
 target = os.environ["QL_TEST_TARGET"]
 root = Path("/tmp/channel")
 requests = []
+ranges = []
+break_range = False
 token = None
 
 
@@ -58,6 +60,20 @@ class Mirror(BaseHTTPRequestHandler):
         if (not file or self.headers["Host"] != host
                 or version and not (url.query.startswith("t=") and url.query[2:].isdigit())):
             self.send_error(404)
+            return
+        if self.headers.get("Range") and branch == "rust":
+            lo, hi = map(int, self.headers["Range"].removeprefix("bytes=").split("-"))
+            total = file.stat().st_size
+            assert 0 <= lo <= hi < total
+            ranges.append(lo)
+            first = 0 if break_range and lo == 1048576 else lo
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {first}-{hi}/{total}")
+            self.send_header("Content-Length", str(hi-lo+1))
+            self.end_headers()
+            with file.open("rb") as f:
+                f.seek(lo)
+                self.wfile.write(f.read(hi-lo+1))
             return
         self.send_response(200)
         self.send_header("Content-Length", str(file.stat().st_size))
@@ -107,7 +123,7 @@ def check_versions():
     wrong = root / "wrong-channel.json"
     wrong.write_text(json.dumps(dict(proposal, channel="rust")))
     for remote, index_file, available in [
-        ("0.0.1", missing, None),
+        ("0.0.1", missing, False),
         ("99.0.0", missing, False),
         ("99.0.0", root / "current.json", False),
         ("99.0.0", wrong, False),
@@ -219,6 +235,27 @@ api("user/init", "PUT", account)
 assert check_status(None) == (401, 401) and not requests
 token = api("user/login", "POST", account)["token"]
 checks = check_versions()
+
+def rejected(route, body):
+    headers = {"Content-Type": "application/json", "X-Platform": "desktop", "Authorization": "Bearer " + token}
+    client = http.client.HTTPConnection("127.0.0.1", 5700, timeout=30)
+    try:
+        client.request("PUT", "/api/" + route, json.dumps(body), headers)
+        response = client.getresponse()
+        assert json.loads(response.read())["code"] == 400
+    finally:
+        client.close()
+
+# Change the pointer after the dialog opens, including same-version previews.
+rejected("system/update", {})
+checked = checks[0] if branch == "rust" else checks[-1]
+assert len(checked["upgradeTarget"]) == 64
+routes[index_path] = root / "prior.json"
+before = len(requests)
+failed = wait_job(api("system/update", "PUT", {"upgradeTarget": checked["upgradeTarget"]}), "failed")
+assert "重新检查" in failed["error"] and requests[before:] == [index_path], failed
+assert not Path("/ql/.rust-releases/active.json").exists()
+
 title = secrets.token_hex(8)
 api("system/config/panel-title", "PUT", dict(panelTitle=title))
 marker = Path("/ql/data/transition.log")
@@ -238,16 +275,38 @@ for count, label in enumerate(sequence, start=2):
     routes.pop(legacy_path, None)
     if label == "current" and branch != "rust":
         routes[legacy_path] = routes[index_path]
+    binding = {}
+    # The older binary has its own API, which predates binding.
+    if history[-1]["sourceCommit"] == indexes["current"]["sourceCommit"]:
+        if branch != "rust":
+            (root / "version.yaml").write_text("version: " + index["version"] + "\n")
+        checked = api("system/update-check", "PUT", {})
+        binding["upgradeTarget"] = checked["upgradeTarget"]
+        assert len(binding["upgradeTarget"]) == 64
+    resume = branch == "rust" and count == 2
+    if resume:
+        break_range = True
+        failed = wait_job(api("system/update", "PUT", binding), "failed")
+        assert "分段" in failed["error"] and 0 in ranges, failed
+        break_range = False
     start = len(requests)
-    ready = wait_job(api("system/update", "PUT", {}), "ready")
+    ready = wait_job(api("system/update", "PUT", binding), "ready")
+    if binding:
+        assert ready["upgradeTarget"] == binding["upgradeTarget"]
+        rejected("update/system", {"downloadId": "a"*36})
+        rejected("system/reload", {"type":"system"})
+        assert api("system/update-status")["id"] == ready["id"]
+    if resume:
+        assert ranges.count(0) == 1 and ranges.count(1048576) == 2
     allowed = (index_path, legacy_path) if legacy_path in routes else (index_path,)
-    assert requests[start] in allowed and requests[start+1:] == [urlsplit(entry["url"]).path]
+    assert requests[start] in allowed and set(requests[start+1:]) == {urlsplit(entry["url"]).path}
     assert ready["nativeSha256"] == entry["rustUpgrade"]["backendSha256"]
     assert ready["downloadedBytes"] == entry["size"]
+    confirmation = {"downloadId":ready["id"]} if binding else {}
     if label == "current":
-        job = api("system/reload", "PUT", {"type": "system"})
+        job = api("system/reload", "PUT", dict(confirmation, type="system"))
     else:
-        job = api("update/system", "PUT", {})
+        job = api("update/system", "PUT", confirmation)
     done = wait_job(job, "completed")
     assert done["sourceCommit"] == index["sourceCommit"]
     active = Path("/ql/.rust-releases")
@@ -263,4 +322,4 @@ with receipts() as db:
     assert db.execute("SELECT count(*) FROM CronTriggers WHERE cron_id=?", (cron_id,)).fetchone() == (len(sequence) + 1,)
 server.shutdown()
 print(json.dumps(dict(target=target, branch=branch, isolated=True, history=history,
-                      requests=requests, updateChecks=checks, executions=len(sequence) + 1, bootstrap=bootstrap, integrity="ok")))
+                      requests=requests, ranges=ranges, driftRejected=True, updateChecks=checks, executions=len(sequence) + 1, bootstrap=bootstrap, integrity="ok")))

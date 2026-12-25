@@ -117,15 +117,24 @@ async fn check(admin: &Admin) -> Option<Value> {
     )?;
     // An unavailable index is different from a verified missing package.
     // Neither condition should advertise an installable official release.
-    if latest["hasNewVersion"] == true {
+    let remote = latest["lastVersion"].as_str()?;
+    if latest["hasNewVersion"] == true || field(&current, "version:")? == remote {
         let version = latest["lastVersion"].as_str()?.to_owned();
         let available =
             tokio::task::spawn_blocking(move || release::download::official_available(&version))
                 .await
                 .ok()
                 .flatten();
-        latest["nativeAvailable"] = json!(available);
-        latest["hasNewVersion"] = json!(available == Some(true));
+        latest["nativeAvailable"] = available
+            .as_ref()
+            .map_or(Value::Null, |v| json!(v.is_string()));
+        latest["upgradeTarget"] = available.unwrap_or_default();
+        if !latest["upgradeTarget"].is_string() {
+            latest["hasNewVersion"] = json!(false);
+        }
+    } else {
+        latest["nativeAvailable"] = json!(false);
+        latest["olderRelease"] = json!(true);
     }
     Some(latest)
 }
@@ -134,7 +143,7 @@ async fn check(admin: &Admin) -> Option<Value> {
 // the scheduler and command handlers own their children's exit statuses.
 pub(super) static DOWNLOAD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-async fn download_worker(admin: Admin) -> Option<Value> {
+async fn download_worker(admin: Admin, target: Value) -> Option<Value> {
     use std::os::unix::fs::OpenOptionsExt;
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, BufReader};
@@ -147,6 +156,7 @@ async fn download_worker(admin: Admin) -> Option<Value> {
     let Ok(guard) = DOWNLOAD.try_lock() else {
         let active = status(&tmp).ok()?;
         return (active["action"] == "download"
+            && active["upgradeTarget"] == target
             && matches!(
                 active["status"].as_str(),
                 Some("starting" | "running" | "ready")
@@ -166,6 +176,7 @@ async fn download_worker(admin: Admin) -> Option<Value> {
     }
     let mut child = Command::new("/proc/self/exe")
         .arg("--stage-upgrade")
+        .env("QL_CHECKED_UPGRADE", target.as_str().unwrap_or_default())
         .env("QL_DIR", &admin.root)
         .env("dir_tmp", &tmp)
         .env("dir_data", &admin.data)
@@ -205,11 +216,16 @@ async fn download_worker(admin: Admin) -> Option<Value> {
     state
 }
 
-async fn start(admin: &Admin, action: &str) -> Option<Value> {
+async fn start(admin: &Admin, action: &str, binding: Value) -> Option<Value> {
     // Finish admission even if the initiating HTTP request disconnects.
     match action {
-        "apply" => tokio::spawn(release::apply(admin.clone())).await.ok()?.ok(),
-        "download" => tokio::spawn(download_worker(admin.clone())).await.ok()?,
+        "apply" => tokio::spawn(release::apply(admin.clone(), binding))
+            .await
+            .ok()?
+            .ok(),
+        "download" => tokio::spawn(download_worker(admin.clone(), binding))
+            .await
+            .ok()?,
         _ => None,
     }
 }
@@ -239,7 +255,11 @@ pub(super) async fn execute(admin: &Admin, route: &str, body: &Value) -> Result<
         }
         "update" => "download",
         "reload" => {
-            if body.as_object().unwrap().keys().any(|k| k != "type")
+            if body
+                .as_object()
+                .unwrap()
+                .keys()
+                .any(|k| k != "type" && k != "downloadId")
                 || !(body["type"].is_null() || body["type"].is_string())
             {
                 return Ok(bad());
@@ -252,8 +272,45 @@ pub(super) async fn execute(admin: &Admin, route: &str, body: &Value) -> Result<
         }
         _ => return Ok(bad()),
     };
-    Ok(match start(admin, action).await {
+    let key = if action == "download" {
+        "upgradeTarget"
+    } else {
+        "downloadId"
+    };
+    let binding = body[key].clone();
+    if body.get(key).is_some()
+        && !binding.as_str().is_some_and(|s| {
+            if action == "download" {
+                s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+            } else {
+                s.len() == 36 && s.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit())
+            }
+        })
+    {
+        return Ok(bad());
+    }
+    // The local maintenance socket and explicitly configured offline sources
+    // remain usable without a browser. Public channels require confirmation.
+    if action == "download"
+        && binding.is_null()
+        && !matches!(admin.authority, super::Authority::Local(_))
+        && !["QL_UPGRADE_FILE", "QL_UPGRADE_INDEX_URL"]
+            .iter()
+            .any(|k| std::env::var_os(k).is_some_and(|s| !s.is_empty()))
+    {
+        return Ok(fail(
+            admin.en,
+            "请重新检查并确认更新版本",
+            "Check for updates and confirm the release first",
+        ));
+    }
+    Ok(match start(admin, action, binding).await {
         Some(job) => reply(success(job)),
+        None if body.get(key).is_some() => fail(
+            admin.en,
+            "更新任务已变化或不可用，请重新检查",
+            "The update changed or is unavailable. Check again.",
+        ),
         None => fail(
             admin.en,
             "升级任务启动失败，请检查日志后重试",

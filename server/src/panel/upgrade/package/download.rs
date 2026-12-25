@@ -69,7 +69,7 @@ pub(crate) fn preview_check() -> Option<Value> {
     transfer::preview_check(&package_key().ok()?).ok()
 }
 
-pub(crate) fn official_available(version: &str) -> Option<bool> {
+pub(crate) fn official_available(version: &str) -> Option<Value> {
     if ["QL_UPGRADE_INDEX_URL", "QL_UPGRADE_FILE"]
         .iter()
         .any(|name| env::var_os(name).is_some_and(|v| !v.is_empty()))
@@ -209,10 +209,15 @@ fn stage(job: &mut Job, dir: &Path, branch: &str, name: &str) -> Result<Value> {
         expected.verify(&build)?;
     }
     let mut ready = json!({"root":job.root,"source":source,"static":assets,"bundle":true,"dependenciesChanged":true,
-        "sourceCommit":build["sourceCommit"]});
+        "sourceCommit":build["sourceCommit"],"downloadId":job.state["id"],"upgradeTarget":job.state["upgradeTarget"]});
     // This directory is private until the final atomic pointer publication.
     write(&dir.join("ready.json"), &ready)?;
     let selected = Stage::open(&job.root, branch, name)?;
+    if let Some(version) = job.state.get("expectedVersion")
+        && *version != selected.meta["version"]
+    {
+        return Err("update index and bundle version differ".into());
+    }
     let fast = native::runtime(&selected)?;
     let is_native = fast.is_some();
     let runtime = match fast {
@@ -315,6 +320,9 @@ fn execute(job: &mut Job, tmp: &Path) -> Result<()> {
     {
         stage(job, dir.path(), branch, &name)?
     } else {
+        if !job.state["upgradeTarget"].is_null() {
+            return Err("checked release requires a native bundle".into());
+        }
         legacy::stage_source(job, dir.path(), branch, &name)?
     };
     let state: Value = read_json(&job.root.join(JOB), 65536)?;
@@ -334,17 +342,20 @@ pub(crate) fn run() -> Result<()> {
     let tmp = root.join(".tmp");
     let (launch, guard) = lock::acquire_both(&tmp)?;
     let current = crate::panel::upgrade::status::status(&tmp)?;
+    let target = env::var("QL_CHECKED_UPGRADE")
+        .ok()
+        .filter(|s| !s.is_empty());
     if matches!(
         current["status"].as_str(),
         Some("starting" | "running" | "restarting" | "ready")
     ) {
-        if current["action"] != "download" {
+        if current["action"] != "download" || current["upgradeTarget"] != json!(target) {
             return Err("conflicting upgrade".into());
         }
         println!("{current}");
         return Ok(());
     }
-    let state = json!({"id":uuid().ok_or("missing download token")?,"action":"download","status":"starting",
+    let state = json!({"id":uuid().ok_or("missing download token")?,"upgradeTarget":target,"action":"download","status":"starting",
         "phase":"downloading","startedAt":now()?});
     // The parent opened stderr with O_NOFOLLOW and checked it was a file.
     if unsafe { libc::ftruncate(libc::STDERR_FILENO, 0) } != 0 {

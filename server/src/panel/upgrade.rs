@@ -153,16 +153,21 @@ async fn prepare(admin: &Admin, job: &Value) -> Result<()> {
     restore::schedule();
     Ok(())
 }
-pub(super) async fn apply(admin: Admin) -> Result<Value> {
+pub(super) async fn apply(admin: Admin, download_id: Value) -> Result<Value> {
     let _guard = archive::IMPORT.lock().await;
     if restore::restarting() || TRIAL.load(Ordering::SeqCst) || !admin.valid().await? {
         return Err("upgrade unavailable".into());
     }
     if busy() {
-        return Ok(serde_json::from_slice(&fs::read(admin.root.join(JOB))?)?);
+        let job: Value = serde_json::from_slice(&fs::read(admin.root.join(JOB))?)?;
+        if job["downloadId"] != download_id {
+            return Err("different upgrade already running".into());
+        }
+        return Ok(job);
     }
     let (root, data) = (admin.root.clone(), admin.data.clone());
-    let reply = tokio::task::spawn_blocking(move || package::admit(&root, &data)).await??;
+    let reply =
+        tokio::task::spawn_blocking(move || package::admit(&root, &data, download_id)).await??;
     let job = reply["job"].clone();
     if reply["created"] == true {
         BUSY.store(true, Ordering::SeqCst);

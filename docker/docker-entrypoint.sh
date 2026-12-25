@@ -134,9 +134,28 @@ fi
 
 # Old scripts may call these by absolute path. Leave custom entries intact.
 if [[ -n ${HOME:-} && ! -L $HOME/bin ]] && mkdir -p "$HOME/bin"; then
-  for command in ql task; do
-    [[ -e $HOME/bin/$command || -L $HOME/bin/$command ]] || ln -s "/usr/local/bin/$command" "$HOME/bin/$command"
-  done
+  if [[ -n ${QL_CLI_ROOT:-} ]]; then
+    # Only an explicit local installation may replace the per-user commands.
+    # Use the CLI's own entrypoint and crontab installers, as in the 2.x loader.
+    [[ $QL_CLI_ROOT = /* ]] || { echo "QL_CLI_ROOT must be absolute" >&2; exit 1; }
+    node - "$HOME/bin" "$QL_CLI_ROOT" "$dir_config/crontab.list" <<'JS' || exit 1
+const [bin, root, table] = process.argv.slice(2);
+const { installCliEntrypoints } = require(root + '/dist/local/entrypoints.js');
+const { installCronEntrypoint } = require(root + '/dist/local/cronEntrypoint.js');
+(async () => {
+  await installCliEntrypoints(bin, root);
+  await installCronEntrypoint(bin, root, table, process.env);
+})().catch(() => {
+  console.error('Failed to install QL_CLI_ROOT entrypoints');
+  process.exitCode = 1;
+});
+JS
+    export PATH="$HOME/bin:$PATH"
+  else
+    for command in ql task; do
+      [[ -e $HOME/bin/$command || -L $HOME/bin/$command ]] || ln -s "/usr/local/bin/$command" "$HOME/bin/$command"
+    done
+  fi
 fi
 
 # Create the signing key once, without overwriting a concurrent first start.

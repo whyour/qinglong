@@ -1,9 +1,42 @@
 //! Two official paths for the rolling preview index. A bad response from the
 //! release URL must never turn into permission to install another build.
-use super::{INDEX, Result, channel, hex, read_json, receive};
+use super::{INDEX, Result, channel, hex, receive};
 use serde_json::Value;
 use std::path::Path;
 
+// The release contains every retained build. Bound decompression separately
+// from latest.json, and keep at most one asset in memory while scanning.
+const CATALOG: u64 = 8 << 20;
+#[derive(serde::Deserialize)]
+struct Catalog {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+    #[serde(deserialize_with = "latest")]
+    assets: Value,
+}
+fn latest<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Value, D::Error> {
+    struct Scan;
+    impl<'de> serde::de::Visitor<'de> for Scan {
+        type Value = Value;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an array of release assets")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Value, A::Error> {
+            let mut selected = None;
+            while let Some(item) = seq.next_element::<Value>()? {
+                if item["name"] == "latest.json" && selected.replace(item).is_some() {
+                    return Err(serde::de::Error::custom("duplicate preview index"));
+                }
+            }
+            selected.ok_or_else(|| serde::de::Error::custom("missing preview index"))
+        }
+    }
+    d.deserialize_seq(Scan)
+}
 const API: &str = "https://api.github.com/repos/whyour/qinglong/releases";
 
 fn asset(release: &Value) -> Result<(u64, u64, &str)> {
@@ -57,12 +90,18 @@ pub(super) fn index(path: &Path) -> Result<String> {
     receive(
         &format!("{API}/tags/upgrade-rust-preview"),
         &metadata,
-        INDEX,
+        CATALOG,
         None,
         7,
         "Accept: application/vnd.github+json",
     )?;
-    let release: Value = read_json(&metadata, INDEX)?;
+    let Catalog {
+        tag_name,
+        draft,
+        prerelease,
+        assets,
+    } = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(metadata)?))?;
+    let release = serde_json::json!({"tag_name":tag_name,"draft":draft,"prerelease":prerelease,"assets":[assets]});
     let (id, size, expected) = asset(&release)?;
     let body = tmp.path().join("latest.json");
     let digest = receive(
@@ -100,6 +139,20 @@ fn only_the_exact_uploaded_preview_index_is_accepted() {
     let mut duplicate = valid.clone();
     duplicate["assets"].as_array_mut().unwrap().push(entry);
     assert!(asset(&duplicate).is_err());
+    assert!(serde_json::from_value::<Catalog>(duplicate).is_err());
+    let mut history = valid.clone();
+    for i in 0..4096 {
+        history["assets"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":format!("other-{i}")}))
+    }
+    assert_eq!(
+        serde_json::from_slice::<Catalog>(&serde_json::to_vec(&history).unwrap())
+            .unwrap()
+            .assets["id"],
+        34
+    );
     let mut stable = valid;
     stable["prerelease"] = json!(false);
     assert!(asset(&stable).is_err());

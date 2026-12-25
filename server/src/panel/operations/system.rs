@@ -223,7 +223,20 @@ async fn dispatch(admin: &Admin, request: Request) -> Result<Response> {
     if let Some(alias) = request.uri().path().strip_prefix("/api/update/") {
         let payload = match alias {
             "reload" => json!({}),
-            "system" | "data" => json!({"type":alias}),
+            "data" => json!({"type":alias}),
+            "system" => {
+                let (mut parts, body) = request.into_parts();
+                let input = match super::operation_input(&mut parts, body).await {
+                    Ok(v) if v.is_object() => v,
+                    Ok(_) => return Ok(bad()),
+                    Err(response) => return Ok(response),
+                };
+                let mut payload = json!({"type":"system"});
+                if let Some(id) = input.get("downloadId") {
+                    payload["downloadId"] = id.clone()
+                }
+                payload
+            }
             _ => return Ok(bad()),
         };
         return update::execute(admin, "reload", &payload).await;

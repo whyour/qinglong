@@ -21,7 +21,11 @@ const BACKEND: &str = "build/app.js";
 // Old staged jobs bind backendSha256 to app.js and nativeSha256 to the ELF.
 // A standalone bundle has one entry, so both digests must identify the ELF.
 fn backend_digest(build: &Value) -> &Value {
-    &build["files"][if build["panel"] == "rust" { NATIVE } else { BACKEND }]
+    &build["files"][if build["panel"] == "rust" {
+        NATIVE
+    } else {
+        BACKEND
+    }]
 }
 
 #[test]
@@ -142,7 +146,8 @@ impl Stage {
             || !hex(&build["lockfileSha256"], 64)
             || !hex(backend_digest(&build), 64)
             || (build["panel"] == "rust"
-                && (ready["bundle"] != true || build["rustUpgrade"]["format"] != 1
+                && (ready["bundle"] != true
+                    || build["rustUpgrade"]["format"] != 1
                     || files.get(BACKEND).is_some()))
             || [NATIVE, "dist/index.html"]
                 .iter()
@@ -185,6 +190,13 @@ impl Stage {
 fn select_for_apply(root: &Path, mut current: Value) -> Result<Stage> {
     let selected = (|| -> Result<Stage> {
         let stage = Stage::select(root)?;
+        if !stage.ready["upgradeTarget"].is_null()
+            && (current["status"] != "ready"
+                || stage.ready["downloadId"] != current["id"]
+                || stage.ready["upgradeTarget"] != current["upgradeTarget"])
+        {
+            return Err("expired release confirmation".into());
+        }
         if current["status"] == "ready"
             && (["sourceCommit", "version", "stageDirectory"]
                 .iter()
@@ -222,7 +234,7 @@ fn missing_ready_pointer_records_failure_without_copying_log() {
     assert!(state.get("log").is_none());
 }
 
-pub(super) fn admit(root: &Path, data: &Path) -> Result<Value> {
+pub(super) fn admit(root: &Path, data: &Path, download_id: Value) -> Result<Value> {
     let tmp = root.join(".tmp");
     let _locks = lock::acquire_both(&tmp)?;
     let current = crate::panel::upgrade::status::status(&tmp)?;
@@ -230,7 +242,7 @@ pub(super) fn admit(root: &Path, data: &Path) -> Result<Value> {
         current["status"].as_str(),
         Some("running" | "starting" | "restarting")
     ) {
-        if current["action"] != "apply" {
+        if current["action"] != "apply" || current["downloadId"] != download_id {
             return Err("conflicting upgrade".into());
         }
         return Ok(json!({"job":current,"created":false}));
@@ -238,8 +250,17 @@ pub(super) fn admit(root: &Path, data: &Path) -> Result<Value> {
     if root == data || !data.is_absolute() || !root.is_absolute() || !base()?.is_absolute() {
         return Err("separate installation and data roots required".into());
     }
+    if (!download_id.is_null() || !current["upgradeTarget"].is_null())
+        && (current["action"] != "download"
+            || current["status"] != "ready"
+            || current["id"] != download_id
+            || download_id.is_null())
+    {
+        return Err("download confirmation expired".into());
+    }
     let stage = select_for_apply(root, current)?;
     let mut job = stage.meta;
+    job["downloadId"] = download_id;
     job.as_object_mut().unwrap().extend(json!({
         "id":uuid().ok_or("missing job token")?, "action":"apply","status":"running","phase":"verifying",
         "pid":std::process::id(),"startedAt":SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64,"rust":true

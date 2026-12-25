@@ -13,9 +13,10 @@ res = dict(ok=False, branch=os.getenv("QL_BRANCH"), before=probe(), timeline=[])
 try:
     st, obj = call("system/update-check", {}, "PUT", False)
     res["check"] = [st, list((obj.get("data") or {}).keys())]
-    job = call("system/update", {}, "PUT")
+    binding = {"upgradeTarget":obj["data"]["upgradeTarget"]}
+    job = call("system/update", binding, "PUT")
     res["submitted"] = job["status"]
-    res["joined"] = call("system/update", {}, "PUT")["id"] == job["id"]
+    res["joined"] = call("system/update", binding, "PUT")["id"] == job["id"]
 
     def watch(job):
         for i in range(1440):
@@ -51,7 +52,7 @@ try:
 
     row = watch(job)
     if row.get("status") == "ready":
-        result = watch(call("system/reload", dict(type="system"), "PUT"))
+        result = watch(call("system/reload", dict(type="system",downloadId=row["id"]), "PUT"))
         res["ok"] = (
             result["status"] in ("success", "completed") and call("health")["status"] == "ok"
         )

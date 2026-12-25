@@ -13,7 +13,7 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     time::UNIX_EPOCH,
 };
-pub(crate) use writer::{info, warn};
+pub(crate) use writer::{info, request, startup, warn};
 fn files(root: &Path) -> Result<Vec<(u64, PathBuf)>> {
     let mut out = vec![];
     if !root.symlink_metadata()?.is_dir() {

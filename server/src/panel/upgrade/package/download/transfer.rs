@@ -52,6 +52,7 @@ pub(super) fn fetch(url: &str, file: &Path, limit: u64, job: Option<&mut Job>) -
     receive(url, file, limit, job, timeout, "Accept: */*")
 }
 
+mod parts;
 mod preview;
 
 fn receive(
@@ -62,10 +63,8 @@ fn receive(
     timeout: u64,
     accept: &str,
 ) -> Result<String> {
-    let index = limit <= INDEX && job.is_none();
-    // The preview release lists every retained asset. Only negotiate
-    // compression for that metadata. snapshot still bounds decoded bytes.
-    let metadata = index && accept == "Accept: application/vnd.github+json";
+    let metadata = accept == "Accept: application/vnd.github+json";
+    let index = (metadata || limit <= INDEX) && job.is_none();
     let mut child = std::process::Command::new("curl")
         .arg("--disable")
         .args(metadata.then_some("--compressed"))
@@ -73,7 +72,6 @@ fn receive(
             "--globoff",
             "--fail",
             "--silent",
-            "--show-error",
             "--location",
             "--proto",
             protocol(url)?,
@@ -99,6 +97,7 @@ fn receive(
             url,
         ])
         .stdin(Stdio::null())
+        .stderr(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()?;
     let result = snapshot(child.stdout.take().unwrap(), file, limit, job);
@@ -106,18 +105,35 @@ fn receive(
         let _ = child.kill();
     }
     let status = child.wait()?;
+    if !status.success() && status.code().is_some() {
+        return Err(transfer_error(status.code(), index));
+    }
     let hash = result?;
     if !status.success() {
-        if index && matches!(status.code(), Some(5 | 6 | 7 | 18 | 28 | 52 | 55 | 56 | 92)) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotConnected,
-                format!("upgrade index transfer failed ({status})"),
-            )
-            .into());
-        }
-        return Err(format!("upgrade download failed ({status})").into());
+        return Err("upgrade transfer interrupted".into());
     }
     Ok(hash)
+}
+
+fn interrupted(code: Option<i32>) -> bool {
+    matches!(code, Some(5 | 6 | 7 | 18 | 28 | 52 | 55 | 56 | 92))
+}
+
+fn transfer_error(code: Option<i32>, index: bool) -> Box<dyn std::error::Error + Send + Sync> {
+    if index && interrupted(code) {
+        return std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            "升级索引网络连接失败，请稍后重试",
+        )
+        .into();
+    }
+    match code {
+        Some(22) => "升级服务器拒绝请求或文件不存在".into(),
+        Some(51 | 60 | 77) => "升级服务器证书验证失败".into(),
+        Some(28) => "upgrade transfer timed out (curl 28)".into(),
+        Some(63) => "upgrade exceeds expected size".into(),
+        _ => format!("upgrade download failed (curl {})", code.unwrap_or(-1)).into(),
+    }
 }
 
 fn snapshot(
@@ -252,6 +268,71 @@ fn preview_candidate(index: &Value, target: &str) -> Result<Expected> {
     Ok(binding)
 }
 
+fn older(next: &str, current: &str) -> Result<bool> {
+    fn parse(v: &str) -> Option<([u64; 3], Option<&str>)> {
+        let core = v.split('+').next()?;
+        let (core, pre) = core
+            .split_once('-')
+            .map_or((core, None), |(a, b)| (a, Some(b)));
+        let mut parts = core.split('.');
+        let mut n = [0; 3];
+        for v in &mut n {
+            *v = parts.next()?.parse().ok()?;
+        }
+        if parts.next().is_some()
+            || pre.is_some_and(|p| {
+                p.split('.').any(|seg| {
+                    seg.is_empty() || !seg.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                })
+            })
+        {
+            return None;
+        }
+        Some((n, pre))
+    }
+    let (a, b) = parse(next).ok_or("invalid target version")?;
+    let (x, y) = parse(current).ok_or("invalid installed version")?;
+    if a != x {
+        return Ok(a < x);
+    }
+    let (Some(b), Some(y)) = (b, y) else {
+        return Ok(b.is_some());
+    };
+    for (l, r) in b.split('.').zip(y.split('.')) {
+        if l == r {
+            continue;
+        }
+        let numeric = |s: &str| s.bytes().all(|v| v.is_ascii_digit());
+        return Ok(match (numeric(l), numeric(r)) {
+            (true, true) => (l.len(), l) < (r.len(), r),
+            (false, false) => l < r,
+            (n, _) => n,
+        });
+    }
+    Ok(b.split('.').count() < y.split('.').count())
+}
+
+#[test]
+fn reject_unintentional_downgrades() {
+    assert!(older("2.24.9", "2.25.0").unwrap());
+    assert!(older("2.25.0-rc.9", "2.25.0-rc.10").unwrap());
+    assert!(older("2.25.0-rc.9", "2.25.0").unwrap());
+    assert!(!older("2.25.0+2", "2.25.0+3").unwrap());
+    assert!(!older("2.25.0", "2.25.0-rc.10").unwrap());
+    assert!(older("2.25", "2.24.9").is_err());
+}
+
+// Bind the exact validated index bytes (including build, commit, URLs,
+// digests and sizes), the running revision, channel and selected ABI.
+fn confirmation(branch: &str, target: &str, index_sha: &str) -> String {
+    let identity = format!(
+        "{}\n{branch}\n{target}\n{index_sha}",
+        option_env!("QL_RUST_SOURCE_COMMIT").unwrap_or_default()
+    );
+    data_encoding::HEXLOWER
+        .encode(ring::digest::digest(&ring::digest::SHA256, identity.as_bytes()).as_ref())
+}
+
 pub(super) fn preview_check(target: &str) -> Result<Value> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("index.json");
@@ -259,7 +340,7 @@ pub(super) fn preview_check(target: &str) -> Result<Value> {
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| channel("rust"));
-    fetch(&url, &path, INDEX, None)?;
+    let sha = fetch(&url, &path, INDEX, None)?;
     let index: Value = read_json(&path, INDEX)?;
     let binding = if url == channel("rust") {
         preview_candidate(&index, target)?
@@ -272,6 +353,7 @@ pub(super) fn preview_check(target: &str) -> Result<Value> {
     Ok(json!({
         "hasNewVersion": current != commit,
         "nativeAvailable": true,
+        "upgradeTarget": confirmation("rust",target,&sha),
         "lastVersion": version,
         "sourceCommit": commit,
         "lastLog": format!("Rust · {current} → {commit}"),
@@ -338,12 +420,18 @@ fn official_candidate(
     Ok(binding)
 }
 
-pub(super) fn official_available(branch: &str, target: &str, version: &str) -> Result<bool> {
+pub(super) fn official_available(branch: &str, target: &str, version: &str) -> Result<Value> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("index.json");
-    fetch(&channel(branch), &path, INDEX, None)?;
+    let sha = fetch(&channel(branch), &path, INDEX, None)?;
     let index = read_json(&path, INDEX)?;
-    Ok(official_candidate(&index, branch, target, version).is_ok())
+    Ok(
+        if official_candidate(&index, branch, target, version).is_ok() {
+            json!(confirmation(branch, target, &sha))
+        } else {
+            Value::Null
+        },
+    )
 }
 
 #[test]
@@ -369,6 +457,9 @@ pub(super) fn download(
 ) -> Result<Option<Expected>> {
     let file = dir.join("bundle.tar.gz");
     if let Some(local) = env::var_os("QL_UPGRADE_FILE").filter(|p| !p.is_empty()) {
+        if !job.state["upgradeTarget"].is_null() {
+            return Err("online target cannot select an offline file".into());
+        }
         let path = Path::new(&local);
         if !path.is_absolute() {
             return Err("Offline bundle path must be absolute".into());
@@ -386,8 +477,20 @@ pub(super) fn download(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| channel(branch));
     let path = dir.join("index.json");
-    fetch(&url, &path, INDEX, None)?;
+    let sha = fetch(&url, &path, INDEX, None)?;
+    if !job.state["upgradeTarget"].is_null()
+        && job.state["upgradeTarget"] != confirmation(branch, target, &sha)
+    {
+        return Err("更新版本已变化，请重新检查更新".into());
+    }
     let index: Value = read_json(&path, INDEX)?;
+    if url == channel(branch) || !job.state["upgradeTarget"].is_null() {
+        let version = index["version"].as_str().ok_or("missing release version")?;
+        if older(version, &super::super::version(&job.root)?)? {
+            return Err("远程版本低于当前版本，已停止更新".into());
+        }
+        job.state["expectedVersion"] = json!(version);
+    }
     let entry = &index["packages"][target];
     let size = entry["size"].as_u64().unwrap_or(0);
     let expected = if branch == "rust" && url == channel(branch) {
@@ -404,15 +507,13 @@ pub(super) fn download(
     };
     job.publish(json!({"artifact":"qinglong-bundle"}))?;
     job.progress(0, size)?;
-    let checksum = fetch(
+    parts::download(
         entry["url"].as_str().ok_or("missing package URL")?,
         &file,
         size,
-        Some(job),
+        entry["sha256"].as_str().ok_or("missing package hash")?,
+        job,
     )?;
-    if checksum != entry["sha256"] {
-        return Err("bundle checksum mismatch".into());
-    }
     Ok(Some(expected))
 }
 

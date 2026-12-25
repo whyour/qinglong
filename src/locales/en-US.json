@@ -947,5 +947,16 @@
   "可选，点击通知时打开。支持自定义协议，最多 2048 个字符。": "Opens on tap. Custom schemes are allowed. Up to 2048 characters.",
   "请输入不超过 2048 个字符的完整链接": "Enter an absolute URI of up to 2048 characters",
   "喵Push 使用说明": "Paste your push key or connect MeowPush to authorize Qinglong. <a href='https://docs.meowpush.com/en/applications/' target='_blank' rel='noopener noreferrer' style='white-space:nowrap'>Learn more</a>",
-  "喵Push 手动配置说明": "Paste your push key or set up HTTPS for one-click authorization. <a href='https://docs.meowpush.com/en/push-keys/' target='_blank' rel='noopener noreferrer' style='white-space:nowrap'>Learn more</a>"
+  "喵Push 手动配置说明": "Paste your push key or set up HTTPS for one-click authorization. <a href='https://docs.meowpush.com/en/push-keys/' target='_blank' rel='noopener noreferrer' style='white-space:nowrap'>Learn more</a>",
+  "更新版本已变化，请重新检查更新": "The release changed. Check for updates again.",
+  "远程版本低于当前版本，已停止更新": "The remote version is older. The update was stopped.",
+  "暂时无法验证升级索引，请稍后重新检查": "The update index could not be verified. Check again later.",
+  "当前平台暂无匹配的升级包": "No matching update package is available for this platform.",
+  "下载超时，已保留完整分段，请重试": "The download timed out. Completed parts have been saved. Try again.",
+  "下载连接中断，已保留完整分段，请重试": "The connection was interrupted. Completed parts have been saved. Try again.",
+  "升级包分段响应不匹配，已停止下载": "Invalid range response. The download was stopped.",
+  "升级包校验失败，请重新检查更新": "The package failed verification. Check for updates again.",
+  "升级索引网络连接失败，请稍后重试": "Unable to reach the release index. Try again later.",
+  "升级服务器拒绝请求或文件不存在": "The update server rejected the request or the file is missing.",
+  "升级服务器证书验证失败": "The update server certificate could not be verified."
 }
