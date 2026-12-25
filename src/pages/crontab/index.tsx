@@ -682,6 +682,8 @@ const Crontab = () => {
   };
 
   const rowSelection = {
+    // Prevent the virtual table from assigning remaining width to the checkbox column.
+    columnWidth: 32,
     selectedRowKeys: selectedRowIds,
     onChange: onSelectChange,
   };
