@@ -276,13 +276,17 @@ for count, label in enumerate(sequence, start=2):
     if label == "current" and branch != "rust":
         routes[legacy_path] = routes[index_path]
     binding = {}
-    # The older binary has its own API, which predates binding.
-    if history[-1]["sourceCommit"] == indexes["current"]["sourceCommit"]:
-        if branch != "rust":
-            (root / "version.yaml").write_text("version: " + index["version"] + "\n")
-        checked = api("system/update-check", "PUT", {})
+    # A successful preview becomes the next baseline. Negotiate with the
+    # running binary on every hop, including after a rollback to a bound build.
+    if branch != "rust":
+        (root / "version.yaml").write_text("version: " + index["version"] + "\n")
+    checked = api("system/update-check", "PUT", {})
+    if "upgradeTarget" in checked:
         binding["upgradeTarget"] = checked["upgradeTarget"]
         assert len(binding["upgradeTarget"]) == 64
+    else:
+        # Older, unbound clients are allowed only on the baseline hop.
+        assert history[-1]["sourceCommit"] == indexes["prior"]["sourceCommit"]
     resume = branch == "rust" and count == 2
     if resume:
         break_range = True
