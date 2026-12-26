@@ -133,6 +133,6 @@ jobs:
           set -euo pipefail
           [[ "$GITHUB_REPOSITORY" == whyour/qinglong && "$GITHUB_REF" == refs/heads/rust && "$GITHUB_EVENT_NAME" == push ]]
           test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/rust" --jq .object.sha)" = "$GITHUB_SHA"
-          node scripts/publish-upgrade-bundles.cjs upgrades "$GITHUB_SHA" "$GITHUB_REPOSITORY" rust
+          node scripts/publish-upgrade-bundles.cjs upgrades "$GITHUB_SHA" "$GITHUB_REPOSITORY" rust indexes/current
           gh release download upgrade-rust-preview --repo "$GITHUB_REPOSITORY" -p latest.json -D published
           cmp indexes/current/rust.json published/latest.json

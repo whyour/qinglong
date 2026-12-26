@@ -371,9 +371,52 @@ function publishBundles({
     fs.rmSync(staged.staged, { recursive: true, force: true });
   }
 }
-module.exports = { releaseIndex, platforms, buildChannelIndex, publishBundles };
+// A failed publish job can be rerun without rebuilding the matrix. The run
+// stays the same but its attempt advances. Only the verified index can name
+// the tested build. Recompute every URL and checksum before using that ID.
+function verifiedBuildId(
+  { directory, indexes, branch, repository, version, commit },
+  env = process.env,
+) {
+  const assert = require('node:assert/strict');
+  assert.ok(
+    ['master', 'develop'].includes(branch) ||
+      (branch === 'rust' && env.GITHUB_REF === 'refs/heads/rust'),
+  );
+  const tested = JSON.parse(
+    fs.readFileSync(path.join(indexes, branch + '.json'), 'utf8'),
+  );
+  const match = /^([1-9]\d*)-([1-9]\d*)$/.exec(tested.buildId);
+  assert.ok(
+    match &&
+      match[1] === env.GITHUB_RUN_ID &&
+      /^[1-9]\d*$/.test(env.GITHUB_RUN_ATTEMPT) &&
+      BigInt(match[2]) <= BigInt(env.GITHUB_RUN_ATTEMPT),
+    'Unexpected upgrade build ID',
+  );
+  const { index } = buildChannelIndex({
+    directory,
+    commit,
+    repository,
+    branch,
+    version,
+    buildId: tested.buildId,
+    rustChannel: true,
+  });
+  assert.deepEqual(index, tested);
+  assert.equal(Object.keys(index.packages).length, 11);
+  return index.buildId;
+}
+module.exports = {
+  releaseIndex,
+  platforms,
+  buildChannelIndex,
+  publishBundles,
+  verifiedBuildId,
+};
 if (require.main === module) {
-  const [directory, commit, repository, branch] = process.argv.slice(2);
+  const [directory, commit, repository, branch, indexes] =
+    process.argv.slice(2);
   const version = require('../package.json').version;
   if (
     require('js-yaml').load(
@@ -388,6 +431,13 @@ if (require.main === module) {
     repository,
     branch,
     version,
-    buildId: `${process.env.GITHUB_RUN_ID}-${process.env.GITHUB_RUN_ATTEMPT}`,
+    buildId: verifiedBuildId({
+      directory,
+      indexes,
+      branch,
+      repository,
+      version,
+      commit,
+    }),
   });
 }

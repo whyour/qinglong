@@ -312,4 +312,4 @@ jobs:
       - name: Update the Rust channel after verified uploads
         env:
           GH_TOKEN: ${{ github.token }}
-        run: node scripts/publish-upgrade-bundles.cjs upgrades "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME"
+        run: node scripts/publish-upgrade-bundles.cjs upgrades "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" indexes/current

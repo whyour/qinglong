@@ -699,3 +699,49 @@ test('preview is native-only, uses rust HEAD and leaves earlier downloads and pr
   assert.equal(f.index(tag).buildId, '101-1');
   assert.deepEqual([...f.state.releases.keys()], [tag]);
 });
+
+test('partial publish reruns keep the tested build, reject other attempts and channel drift', (t) => {
+  const {
+    buildChannelIndex,
+    verifiedBuildId,
+  } = require('../../scripts/publish-upgrade-bundles.cjs');
+  const { directory, options } = fixture(t);
+  for (const branch of ['master', 'develop', 'rust']) {
+    const source = {
+      ...options,
+      branch,
+      indexes: directory,
+      rustChannel: true,
+    };
+    const env = {
+      GITHUB_RUN_ID: '100',
+      GITHUB_RUN_ATTEMPT: '2',
+      GITHUB_REF: 'refs/heads/' + branch,
+    };
+    const check = () => verifiedBuildId(source, env);
+    const put = (id, patch = {}) => {
+      const { index } = buildChannelIndex({ ...source, buildId: id });
+      fs.writeFileSync(
+        path.join(directory, branch + '.json'),
+        JSON.stringify({ ...index, ...patch }),
+      );
+    };
+    put('100-1');
+    assert.equal(check(), '100-1');
+    put('100-2');
+    assert.equal(check(), '100-2');
+    for (const other of ['100-3', '101-1', '99-1', '100-0']) {
+      put(other);
+      assert.throws(check, /Unexpected upgrade build ID/);
+    }
+    for (const patch of [
+      { channel: 'other' },
+      { buildId: '100-2' },
+      { sourceCommit: 'b'.repeat(40) },
+      { packages: {} },
+    ]) {
+      put('100-1', patch);
+      assert.throws(check);
+    }
+  }
+});
