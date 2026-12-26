@@ -52,6 +52,7 @@ pub(super) fn fetch(url: &str, file: &Path, limit: u64, job: Option<&mut Job>) -
     receive(url, file, limit, job, timeout, "Accept: */*")
 }
 
+mod asset;
 mod parts;
 mod preview;
 
@@ -512,6 +513,7 @@ pub(super) fn download(
         &file,
         size,
         entry["sha256"].as_str().ok_or("missing package hash")?,
+        url == channel(branch),
         job,
     )?;
     Ok(Some(expected))

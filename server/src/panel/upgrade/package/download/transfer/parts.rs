@@ -4,7 +4,7 @@ use super::{Job, Result, protocol, receive, regular, snapshot, transfer_error};
 use crate::panel::upgrade::lock;
 use std::{
     fs,
-    io::{self, Read, Seek},
+    io::{self, Read, Seek, Write},
     path::Path,
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -130,44 +130,52 @@ impl Package<'_> {
         };
         let span = format!("{}-{end}", start + prefix);
         let piece = tempfile::NamedTempFile::new_in(self.cache)?;
-        let out = Command::new("curl")
-            .args([
-                "--disable",
-                "--globoff",
-                "--http1.1",
-                "--silent",
-                "--fail",
-                "--location",
-                "--proto",
-                protocol(self.url)?,
-                "--proto-redir",
-                "=https",
-                "--user-agent",
-                "qinglong-server",
-                "--connect-timeout",
-                "30",
-                "--max-time",
-                &self.seconds()?.min(120).to_string(),
-                "--speed-limit",
-                "1024",
-                "--speed-time",
-                "90",
-                "--max-filesize",
-                &(n - prefix).to_string(),
-                "--range",
-                &span,
-                "--dump-header",
-                "-",
-                "--write-out",
-                "%{http_code}",
-                "--output",
-            ])
-            .arg(piece.path())
-            .args(["--url", self.url])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()?;
+        let mut cmd = Command::new("curl");
+        cmd.args([
+            "--disable",
+            "--globoff",
+            "--http1.1",
+            "--silent",
+            "--fail",
+            "--location",
+            "--proto",
+            protocol(self.url)?,
+            "--proto-redir",
+            "=https",
+            "--user-agent",
+            "qinglong-server",
+            "--connect-timeout",
+            "30",
+            "--max-time",
+            &self.seconds()?.min(120).to_string(),
+            "--speed-limit",
+            "1024",
+            "--speed-time",
+            "90",
+            "--max-filesize",
+            &(n - prefix).to_string(),
+            "--range",
+            &span,
+            "--dump-header",
+            "-",
+            "--write-out",
+            "%{http_code}",
+            "--output",
+        ])
+        .arg(piece.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        let out = if super::asset::delivery_url(self.url) {
+            let mut child = cmd.args(["--config", "-"]).stdin(Stdio::piped()).spawn()?;
+            let sent = writeln!(child.stdin.take().unwrap(), "url = \"{}\"", self.url);
+            let out = child.wait_with_output()?;
+            sent?;
+            out
+        } else {
+            cmd.args(["--url", self.url])
+                .stdin(Stdio::null())
+                .output()?
+        };
         let (headers, status) = out.stdout.split_last_chunk::<3>().ok_or(INVALID)?;
         let range = final_range(headers)?;
         if status == b"200"
@@ -225,7 +233,12 @@ impl Package<'_> {
         }
         Ok(Transfer::Complete)
     }
-    fn collect(&self, job: &mut Job) -> Result<bool> {
+    fn collect(
+        &self,
+        job: &mut Job,
+        mut fallback: Option<impl FnOnce() -> Result<String>>,
+    ) -> Result<bool> {
+        let mut alternate = None;
         let mut missing = std::collections::VecDeque::new();
         let mut done = 0;
         for start in (0..self.size).step_by(CHUNK as usize) {
@@ -248,11 +261,16 @@ impl Package<'_> {
             let started = Instant::now();
             // Join every started worker, even if a sibling failed or a
             // later spawn was refused. No worker can commit after settlement.
+            let source = Package {
+                url: alternate.as_deref().unwrap_or(self.url),
+                ..*self
+            };
+            let source = &source;
             let results = std::thread::scope(|scope| {
                 let workers: Vec<_> = batch
                     .iter_mut()
                     .map(|part| {
-                        std::thread::Builder::new().spawn_scoped(scope, move || self.range(part))
+                        std::thread::Builder::new().spawn_scoped(scope, move || source.range(part))
                     })
                     .collect();
                 workers
@@ -265,14 +283,16 @@ impl Package<'_> {
             let mut failure = None;
             let mut received = 0;
             let mut retry = false;
+            let mut stalled = false;
             for (part, outcome) in batch.into_iter().zip(results) {
                 match outcome {
                     Ok(Transfer::Complete) => received += self.length(part.start),
                     Ok(Transfer::Retry) => {
                         retry = true;
+                        stalled |= part.stalls > 0;
                         missing.push_front(part);
                     }
-                    Ok(Transfer::NoRanges) if probing => return Ok(false),
+                    Ok(Transfer::NoRanges) if probing && alternate.is_none() => return Ok(false),
                     Ok(Transfer::NoRanges) => {
                         failure.get_or_insert_with(|| INVALID.into());
                     }
@@ -288,6 +308,12 @@ impl Package<'_> {
             }
             if let Some(error) = failure {
                 return Err(error);
+            }
+            // Only change sources after all siblings have settled. Keep the
+            // same deadline, prefixes and stall counts across the handoff.
+            if stalled && let Some(resolve) = fallback.take() {
+                alternate = Some(resolve()?);
+                eprintln!("Upgrade transport interrupted, resuming via the official release API");
             }
             window.observe(received, started.elapsed(), retry);
         }
@@ -322,7 +348,14 @@ impl Read for Parts<'_> {
     }
 }
 
-pub(super) fn download(url: &str, file: &Path, size: u64, hash: &str, job: &mut Job) -> Result<()> {
+pub(super) fn download(
+    url: &str,
+    file: &Path,
+    size: u64,
+    hash: &str,
+    official: bool,
+    job: &mut Job,
+) -> Result<()> {
     let until = Instant::now() + Duration::from_secs((size / 8192).clamp(600, 7200));
     // Only a single validated SHA-256 namespace can occupy disk. The worker
     // owns this private cache; it never accepts file names from a response.
@@ -347,7 +380,8 @@ pub(super) fn download(url: &str, file: &Path, size: u64, hash: &str, job: &mut 
         size,
         until,
     };
-    let actual = if size > CHUNK && package.collect(job)? {
+    let fallback = official.then_some(|| super::asset::resolve(url, size, hash, until));
+    let actual = if (size > CHUNK || official) && package.collect(job, fallback)? {
         snapshot(
             Parts {
                 dir: &cache,
@@ -495,16 +529,77 @@ fn failed_range_settles_successful_sibling_before_reporting_and_resumes_only_the
         size,
         until: Instant::now() + Duration::from_secs(18),
     };
-    assert!(package.collect(&mut job).is_err());
+    assert!(
+        package
+            .collect(
+                &mut job,
+                Some(|| panic!("HTTP rejection must not switch sources"))
+            )
+            .is_err()
+    );
     let recorded: serde_json::Value =
         serde_json::from_slice(&fs::read(root.path().join(super::super::super::JOB)).unwrap())
             .unwrap();
     assert_eq!(recorded["downloadedBytes"], CHUNK + 127);
     assert!(!cache.path().join(CHUNK.to_string()).exists());
-    assert!(package.collect(&mut job).unwrap());
+    assert!(
+        package
+            .collect(
+                &mut job,
+                Some(|| panic!("HTTP rejection must not switch sources"))
+            )
+            .unwrap()
+    );
     assert_eq!(job.state["downloadedBytes"], size);
     let mut starts = server.join().unwrap();
     assert_eq!(starts.pop(), Some(CHUNK));
     starts.sort_unstable();
     assert_eq!(starts, [0, CHUNK, 2 * CHUNK]);
+}
+
+#[test]
+fn transport_stall_switches_once_and_keeps_the_matching_prefix() -> Result<()> {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let server = std::thread::spawn(move || {
+        for (path, start, body) in [
+            ("/direct", 0, "ab"),
+            ("/backup", 2, "c"),
+            ("/backup", 3, "def"),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = BufReader::new(&stream)
+                .lines()
+                .map(|s| s.unwrap())
+                .take_while(|s| !s.is_empty())
+                .collect::<Vec<_>>();
+            assert!(request[0].starts_with(&format!("GET {path} ")));
+            assert!(
+                request
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(&format!("range: bytes={start}-5")))
+            );
+            write!(stream,"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-5/6\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",6-start).unwrap();
+        }
+    });
+    let root = tempfile::tempdir()?;
+    let cache = tempfile::tempdir()?;
+    fs::create_dir(root.path().join(".tmp"))?;
+    let mut job = Job {
+        root: root.path().to_owned(),
+        state: serde_json::json!({}),
+    };
+    let package = Package {
+        url: &format!("{url}/direct"),
+        cache: cache.path(),
+        size: 6,
+        until: Instant::now() + Duration::from_secs(10),
+    };
+    assert!(package.collect(&mut job, Some(|| Ok(format!("{url}/backup"))))?);
+    server.join().unwrap();
+    assert_eq!(job.state["downloadedBytes"], 6);
+    assert_eq!(fs::read(cache.path().join("0"))?, b"abcdef");
+    Ok(())
 }
