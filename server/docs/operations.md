@@ -229,7 +229,7 @@ node -r ts-node/register/transpile-only server/tests/contracts/system-restart.te
 
 ### 格式 2 原生平台包（实验）
 
-在匹配目标架构、libc 的 Linux 主机构建。使用可信的同一次干净检出，先按 CI 运行冻结锁文件安装、`pnpm build:front`、`pnpm build:back` 和 `pnpm build:info`。另在相同目标镜像环境中把这份源码的 `package.json`、`pnpm-lock.yaml`、`.npmrc` 和 `patches/` 复制到独立生产依赖目录，运行 `pnpm install --prod --frozen-lockfile`。不要复用开发依赖。
+在匹配目标架构、libc 的 Linux 主机构建。使用可信的同一次干净检出，先按 CI 运行冻结锁文件安装、`pnpm build:front`、`pnpm build:back:legacy` 和 `pnpm build:info`。另在相同目标镜像环境中把这份源码的 `package.json`、`pnpm-lock.yaml`、`.npmrc` 和 `patches/` 复制到独立生产依赖目录，运行 `pnpm install --prod --frozen-lockfile`。不要复用开发依赖。
 
 ```sh
 git archive --format=tar HEAD > "$job/source.tar"

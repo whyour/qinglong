@@ -9,7 +9,8 @@ permissions:
   contents: read
 
 jobs:
-  regression:
+  # Keep the published npm panel and the original compatibility fixtures covered.
+  legacy:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -23,7 +24,28 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: cp .env.example .env
       - run: pnpm test
+      - run: pnpm build:back:legacy
+
+  regression:
+    runs-on: ubuntu-22.04
+    env:
+      RUSTUP_TOOLCHAIN: '1.90.0'
+      QL_RUST_SOURCE_COMMIT: ${{ github.sha }}
+      QL_RUST_BUILD: native
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+        with:
+          version: '8.3.1'
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: '.nvmrc'
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - run: node --test test/runtime/ports.test.cjs
       - run: pnpm build:back
+      - run: pnpm test:runtime
       - run: pnpm benchmark:execution -- --runs=10 --output=execution-baseline.json
       - uses: actions/upload-artifact@v6
         with:
