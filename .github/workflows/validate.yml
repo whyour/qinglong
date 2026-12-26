@@ -43,6 +43,7 @@ jobs:
         with:
           node-version-file: '.nvmrc'
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - run: node --test test/runtime/*.test.cjs
       - run: pnpm build:back
       - run: pnpm test:runtime
       - name: Verify the packaged CLI against the Rust server
