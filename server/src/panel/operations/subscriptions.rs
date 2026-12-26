@@ -59,7 +59,17 @@ fn interval(doc: &Value) -> Option<i64> {
         "days" => 86_400_000,
         _ => return None,
     };
-    spec["value"].as_i64()?.checked_mul(unit).filter(|n| *n > 0)
+    // The old interval scheduler accepts fractions of the selected unit.
+    // Convert before truncating to milliseconds, as Node timers do.
+    let value = &spec["value"];
+    if let Some(n) = value.as_i64() {
+        return n.checked_mul(unit).filter(|n| *n > 0);
+    }
+    let amount = value
+        .as_f64()
+        .or_else(|| value.as_str()?.trim().parse::<f64>().ok())?;
+    let millis = amount * unit as f64;
+    (amount >= 1.0 && millis < i64::MAX as f64).then_some(millis as i64)
 }
 
 fn ready(doc: &Value) -> bool {
@@ -93,8 +103,54 @@ fn arm(db: &Connection, doc: &Value, at: i64) -> Result<()> {
         )?;
     } else {
         db.execute("DELETE FROM RustSubscriptionClock WHERE id=?1", [id])?;
+        if doc["is_disabled"] != 1 {
+            eprintln!("No valid schedule for enabled subscription {id}");
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod interval_tests {
+    use super::*;
+
+    #[test]
+    fn fractional_intervals_survive_rearming() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE RustSubscriptionClock(id INTEGER PRIMARY KEY,due INTEGER)")?;
+        let mut doc = json!({
+            "id": 1, "type": "file", "url": "https://example.invalid/test.sh",
+            "alias": "test", "schedule_type": "interval", "is_disabled": 0,
+            "interval_schedule": {"type": "hours", "value": 1.5}
+        });
+        let due = || {
+            db.query_row("SELECT due FROM RustSubscriptionClock", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .optional()
+        };
+        arm(&db, &doc, 1000)?;
+        assert_eq!(due()?, Some(5_401_000));
+        doc["is_disabled"] = json!(1);
+        arm(&db, &doc, 2000)?;
+        assert_eq!(due()?, None);
+        doc["is_disabled"] = json!(0);
+        doc["interval_schedule"] = json!({"type": "seconds", "value": "1.5"});
+        arm(&db, &doc, 3000)?;
+        assert_eq!(due()?, Some(4500));
+        assert!(deadline(&doc, i64::MAX).is_none());
+        for bad in [
+            json!(0),
+            json!(-1),
+            json!("NaN"),
+            json!("inf"),
+            json!(i64::MAX),
+        ] {
+            doc["interval_schedule"]["value"] = bad;
+            assert!(interval(&doc).is_none());
+        }
+        Ok(())
+    }
 }
 
 fn find(db: &Connection, id: i64) -> Result<Option<Value>> {

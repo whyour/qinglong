@@ -11,6 +11,28 @@ helper = runpy.run_path(str(Path(__file__).resolve().parents[1] / "src/panel/ope
 
 
 class BackupLinks(unittest.TestCase):
+    def test_member_limit(self):
+        members = helper["Members"](["scripts"])
+        for index in range(50000):
+            members.check(tarfile.TarInfo(f"data/scripts/{index}"))
+        members.validate()
+        with self.assertRaisesRegex(ValueError, "invalid member"):
+            members.check(tarfile.TarInfo("data/scripts/overflow"))
+
+    def test_unpacked_byte_limit(self):
+        # Exercise real member accounting without allocating a 2 GiB fixture.
+        members = helper["Members"](["scripts"])
+        for index, size in enumerate([2**30, 2**30 - 1, 1]):
+            item = tarfile.TarInfo(f"data/scripts/{index}")
+            item.size = size
+            members.check(item)
+        members.validate()
+        self.assertEqual(members.remaining, 0)
+        item = tarfile.TarInfo("data/scripts/overflow")
+        item.size = 1
+        with self.assertRaisesRegex(ValueError, "invalid size"):
+            members.check(item)
+
     def test_restore(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

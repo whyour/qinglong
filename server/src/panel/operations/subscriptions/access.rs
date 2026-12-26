@@ -146,6 +146,39 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn ssh_trust_and_keys_are_scoped_to_the_pull() -> Result<()> {
+        let doc = json!({
+            "type": "private-repo", "alias": "project", "pull_type": "ssh-key",
+            "url": "git@github.com:team/project.git",
+            "pull_option": {"private_key": "fixture-key"}
+        });
+        let mut cmd = Command::new("ql");
+        let mut access = Access::default();
+        access.configure(&doc, &mut cmd)?;
+        let ssh = cmd
+            .get_envs()
+            .find(|(name, _)| *name == "GIT_SSH_COMMAND")
+            .and_then(|(_, v)| v?.to_str())
+            .unwrap();
+        let path = ssh.strip_prefix("ssh -F ").unwrap();
+        let config = std::fs::read_to_string(path)?;
+        assert_eq!(remote(&doc), "git@project:team/project.git");
+        assert!(config.contains("HostName ssh.github.com\n    Port 443"));
+        assert!(config.contains("StrictHostKeyChecking yes"));
+        assert!(config.contains("BatchMode yes"));
+        assert!(!config.contains("fixture-key"));
+        let key = config
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("IdentityFile "))
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(key)?, "fixture-key\n");
+        drop(access);
+        assert!(!std::path::Path::new(path).exists());
+        assert!(!std::path::Path::new(key).exists());
+        Ok(())
+    }
+
+    #[test]
     fn private_arguments_are_scoped() -> Result<()> {
         let mut doc = json!({"type":"private-repo","alias":"nested/job","pull_type":"ssh-key","url":"git@example.org:owner/job.git","pull_option":{"private_key":"test-key"}});
         assert!(valid(&doc));

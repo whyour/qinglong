@@ -67,6 +67,7 @@ class WebSocketManager {
     socket.onopen = () => {
       if (socket !== this.socket) return;
       this.state = 'open';
+      this.reconnectAttempts = 0;
       this.startHeartbeat();
       this.emit('open');
     };

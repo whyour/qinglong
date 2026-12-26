@@ -1,3 +1,4 @@
+pub(crate) mod binding;
 pub(crate) mod frontend;
 pub(crate) mod probe;
 pub(crate) mod response;

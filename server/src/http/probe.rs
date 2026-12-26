@@ -1,9 +1,9 @@
-//! One bounded loopback request, without initializing the scheduler or Tokio.
+//! One bounded local request, without initializing the scheduler or Tokio.
 use std::{
     env,
     error::Error,
     io::{Read, Write},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream},
+    net::{TcpStream, UdpSocket},
     time::{Duration, Instant},
 };
 
@@ -15,16 +15,29 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         .ok()
         .filter(|value| !value.is_empty())
         .map_or(Ok(5700), |value| value.parse::<u16>())?;
-    let host = match env::var("BIND_HOST").unwrap_or_default().parse::<IpAddr>() {
-        Ok(IpAddr::V6(_)) => IpAddr::V6(Ipv6Addr::LOCALHOST),
-        _ => IpAddr::V4(Ipv4Addr::LOCALHOST),
-    };
-    request(SocketAddr::new(host, port))
+    let end = Instant::now() + LIMIT;
+    for addr in super::binding::configured(port)? {
+        let addr = super::binding::probe_target(addr);
+        // Do not send a probe off-host when a name resolves to multiple machines.
+        if !addr.ip().is_loopback() {
+            let mut local = addr;
+            local.set_port(0);
+            if UdpSocket::bind(local).is_err() {
+                continue;
+            }
+        }
+        let remaining = end.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if let Ok(stream) = TcpStream::connect_timeout(&addr, remaining) {
+            return request(stream, end);
+        }
+    }
+    Err("could not connect to local panel".into())
 }
 
-fn request(addr: SocketAddr) -> Result<(), Box<dyn Error>> {
-    let end = Instant::now() + LIMIT;
-    let mut stream = TcpStream::connect_timeout(&addr, LIMIT)?;
+fn request(mut stream: TcpStream, end: Instant) -> Result<(), Box<dyn Error>> {
     stream.set_write_timeout(Some(end.saturating_duration_since(Instant::now())))?;
     stream
         .write_all(b"GET /api/health HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;

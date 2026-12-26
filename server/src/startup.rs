@@ -173,14 +173,15 @@ async fn run_panel() -> Result<(), Box<dyn Error>> {
         }
     });
     app = app.layer(axum::Extension(control.clone()));
-    let bind: std::net::IpAddr = if !drain {
-        env::var("BIND_HOST")
-            .unwrap_or_else(|_| "0.0.0.0".into())
-            .parse()?
+    let bind = if drain {
+        vec![std::net::SocketAddr::from((
+            std::net::Ipv4Addr::LOCALHOST,
+            port,
+        ))]
     } else {
-        std::net::Ipv4Addr::LOCALHOST.into()
+        http::binding::configured(port)?
     };
-    let listener = tokio::net::TcpListener::bind((bind, port)).await?;
+    let listener = tokio::net::TcpListener::bind(bind.as_slice()).await?;
     let shutdown = shutdown_signal()?;
     println!("{}", listener.local_addr()?);
     let server = axum::serve(

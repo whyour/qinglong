@@ -123,6 +123,8 @@ fn object(body: &mut Value, prefix: &str, fields: &[(&str, Field)]) -> Result<()
                 }
                 if n.fract() == 0.0 {
                     *value = json!(n as i64);
+                } else if matches!(kind, MinimumOne) {
+                    *value = json!(n);
                 }
             }
             Boolean if !value.is_boolean() => {

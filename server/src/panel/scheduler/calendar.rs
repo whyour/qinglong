@@ -48,7 +48,10 @@ impl Field {
             &token
         };
         for term in body.split(',') {
-            if let Some(base) = term.strip_suffix('L') {
+            // JUL is a month, including at the end of a list or range.
+            if matches!(index, 3 | 5)
+                && let Some(base) = term.strip_suffix('L')
+            {
                 let n = match index {
                     3 if base.is_empty() => 0,
                     5 => number(base, index).filter(|n| *n <= 7)? % 7,
@@ -273,6 +276,39 @@ mod tests {
             assert_eq!(c.next(after), None);
         }
     }
+    #[test]
+    fn month_names_match_numeric_schedules() {
+        let after = 1_767_225_600_000;
+        let check = |name: &str, number: &str| {
+            let next = |month: &str| {
+                Calendar::parse(&format!("0 0 1 {month} *"))
+                    .unwrap()
+                    .next(after)
+                    .unwrap()
+            };
+            assert_eq!(next(name), next(number), "{name}");
+        };
+        for (i, name) in "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC"
+            .split_whitespace()
+            .enumerate()
+        {
+            check(name, &(i + 1).to_string());
+            check(&name.to_ascii_lowercase(), &(i + 1).to_string());
+        }
+        for (name, number) in [
+            ("JUN-JUL", "6-7"),
+            ("JuL,AUG", "7,8"),
+            ("JUL/2", "7/2"),
+            ("JUL-SEP", "7-9"),
+        ] {
+            check(name, number);
+        }
+        for rule in ["0 0 L JUL *", "0 0 * jul 5L"] {
+            assert!(Calendar::parse(rule).unwrap().next(after).is_some());
+        }
+        assert!(Calendar::parse("0 0 * 7L *").is_none());
+    }
+
     #[test]
     fn reject_invalid_rules() {
         for r in [
