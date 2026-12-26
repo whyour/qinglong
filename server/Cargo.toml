@@ -28,6 +28,14 @@ tempfile = "3"
 tar = { version = "0.4.46", default-features = false }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "fs", "io-util", "time", "process"] }
 
+# Keep debug logins responsive without changing password parameters or
+# optimizing the panel code that developers step through.
+[profile.dev.package.scrypt]
+opt-level = 3
+
+[profile.dev.package.salsa20]
+opt-level = 3
+
 # Keep the panel and its per-task supervisor compact without changing
 # optimization of SQLite, crypto or the async runtime.
 [profile.release.package.qinglong-server]
