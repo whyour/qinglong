@@ -172,9 +172,24 @@ mod tests {
             .find_map(|l| l.trim().strip_prefix("IdentityFile "))
             .unwrap();
         assert_eq!(std::fs::read_to_string(key)?, "fixture-key\n");
+        // Keep an independent reference to each inode so it cannot be recycled.
+        // Another test can reuse a closed descriptor number immediately.
+        use std::os::unix::fs::MetadataExt;
+        let originals = [(path, File::open(path)?), (key, File::open(key)?)];
         drop(access);
-        assert!(!std::path::Path::new(path).exists());
-        assert!(!std::path::Path::new(key).exists());
+        let _replacement = tempfile::tempfile()?;
+        for (slot, original) in originals {
+            let expected = original.metadata()?;
+            match std::fs::metadata(slot) {
+                Ok(current) => assert_ne!(
+                    (current.dev(), current.ino()),
+                    (expected.dev(), expected.ino()),
+                    "credential descriptor still open"
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
         Ok(())
     }
 
