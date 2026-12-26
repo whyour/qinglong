@@ -98,8 +98,8 @@ function fixture() {
       },
       '@/utils/http': {
         request: {
-          put: async (url) => {
-            requests.push({ url });
+          put: async (url, body) => {
+            requests.push({ url, body });
             if (url.endsWith('update-check'))
               return {
                 code: 200,
@@ -107,6 +107,8 @@ function fixture() {
                   hasNewVersion: true,
                   lastVersion: '2.24.0',
                   lastLog: 'Notes',
+                  nativeAvailable: true,
+                  upgradeTarget: 'c'.repeat(64),
                 },
               };
             const result = responses.shift();
@@ -279,6 +281,7 @@ test('download is nonblocking, progress survives closing the log, and ready expo
   p.render();
   await p.nodes('Button')[0].props.onClick();
   await f.confirms.at(-1).onOk();
+  assert.equal(f.requests.at(-1).body.upgradeTarget, 'c'.repeat(64));
   f.store.setJob({
     status: 'running',
     phase: 'downloading',
@@ -303,12 +306,15 @@ test('download is nonblocking, progress survives closing the log, and ready expo
     p.nodes('Button').map((node) => node.props.children),
     ['查看更新日志'],
   );
-  f.store.setJob({ status: 'ready' });
+  f.store.setJob({ status: 'ready', id: 'confirmed' });
   p.render();
   p.nodes('Button')[0].props.onClick();
+  f.store.setJob({ status: 'ready', id: 'other' });
+  p.render();
   assert.equal(f.confirms.at(-1).okText, '重启并更新');
   await f.confirms.at(-1).onOk();
   assert.ok(f.requests.some((r) => r.url.endsWith('update/system')));
+  assert.equal(f.requests.at(-1).body.downloadId, 'confirmed');
   assert.equal(f.storage.getItem(f.hooks.reloadKey), 'apply');
 });
 

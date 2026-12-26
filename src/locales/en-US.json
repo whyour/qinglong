@@ -1,4 +1,11 @@
 {
+  "待核对": "Needs review",
+  "核对": "Review",
+  "核对中断的订阅": "Review interrupted subscription",
+  "确认并解除隔离": "Confirm and clear hold",
+  "上次执行结果未知，确认后不会重放中断的执行。请先核对进程、日志、文件和钩子结果。": "The last result is unknown. Check the process, logs, files and hook effects first. Confirming will not replay the interrupted run.",
+  "保留另一次已到期的补跑，取消勾选将丢弃该次补跑。": "Keep the separate pending run. Uncheck to discard it.",
+  "我已核对结果并确认原进程已退出": "I have reviewed the result and confirmed the original process has exited.",
   "展开侧栏": "Expand sidebar",
   "收起侧栏": "Collapse sidebar",
   "日期已变化，已关闭旧明细并刷新今日调度。": "The date changed. Previous details were closed and today’s schedule was refreshed.",
@@ -410,6 +417,7 @@
   "日志管理": "Log Management",
   "日志管理（只读）": "Logs (read only)",
   "时": "hour(s)",
+  "时区已保存，重启面板后应用到调度和脚本": "Time zone saved. Restart the panel to apply it to schedules and scripts.",
   "时区": "Timezone",
   "是": "Yes",
   "是目前检测到的最新可用版本了。": "It is the latest available version currently detected.",
@@ -946,5 +954,16 @@
   "可选，点击通知时打开。支持自定义协议，最多 2048 个字符。": "Opens on tap. Custom schemes are allowed. Up to 2048 characters.",
   "请输入不超过 2048 个字符的完整链接": "Enter an absolute URI of up to 2048 characters",
   "喵Push 使用说明": "Paste your push key or connect MeowPush to authorize Qinglong. <a href='https://docs.meowpush.com/en/applications/' target='_blank' rel='noopener noreferrer' style='white-space:nowrap'>Learn more</a>",
-  "喵Push 手动配置说明": "Paste your push key or set up HTTPS for one-click authorization. <a href='https://docs.meowpush.com/en/push-keys/' target='_blank' rel='noopener noreferrer' style='white-space:nowrap'>Learn more</a>"
+  "喵Push 手动配置说明": "Paste your push key or set up HTTPS for one-click authorization. <a href='https://docs.meowpush.com/en/push-keys/' target='_blank' rel='noopener noreferrer' style='white-space:nowrap'>Learn more</a>",
+  "更新版本已变化，请重新检查更新": "The release changed. Check for updates again.",
+  "远程版本低于当前版本，已停止更新": "The remote version is older. The update was stopped.",
+  "暂时无法验证升级索引，请稍后重新检查": "The update index could not be verified. Check again later.",
+  "当前平台暂无匹配的升级包": "No matching update package is available for this platform.",
+  "下载超时，已保留完整分段，请重试": "The download timed out. Completed parts have been saved. Try again.",
+  "下载连接中断，已保留完整分段，请重试": "The connection was interrupted. Completed parts have been saved. Try again.",
+  "升级包分段响应不匹配，已停止下载": "Invalid range response. The download was stopped.",
+  "升级包校验失败，请重新检查更新": "The package failed verification. Check for updates again.",
+  "升级索引网络连接失败，请稍后重试": "Unable to reach the release index. Try again later.",
+  "升级服务器拒绝请求或文件不存在": "The update server rejected the request or the file is missing.",
+  "升级服务器证书验证失败": "The update server certificate could not be verified."
 }

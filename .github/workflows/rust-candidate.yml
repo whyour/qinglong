@@ -1,0 +1,368 @@
+name: Rust candidate images
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: rust-candidate-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  regression:
+    uses: ./.github/workflows/validate.yml
+
+  rust:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    env:
+      RUSTUP_TOOLCHAIN: '1.90.0'
+      QL_RUST_SOURCE_COMMIT: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - run: cargo test --manifest-path server/Cargo.toml --locked --release
+
+  static:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      matrix: ${{ steps.targets.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+        with:
+          version: '8.3.1'
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: '.nvmrc'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Read the production upgrade matrix without invoking publication
+        id: targets
+        run: |
+          node <<'NODE' >> "$GITHUB_OUTPUT"
+          const matrix = require('./docker/targets.json');
+          const targets = matrix.include;
+          const platforms = require('./scripts/publish-upgrade-bundles.cjs').platforms;
+          require('node:assert/strict').deepEqual(targets.map(t => 'linux-' + t.name).sort(), [...platforms].sort());
+          targets.sort((a,b) => Number(b.platform==='linux/amd64')-Number(a.platform==='linux/amd64'));
+          console.log('matrix=' + JSON.stringify(matrix));
+          NODE
+      - run: pnpm build:front && node scripts/write-build-info.cjs --ui
+      - uses: actions/upload-artifact@v6
+        with:
+          name: rust-static-${{ github.sha }}
+          path: static/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+      - name: Fetch the two pinned Zig wheels once for all build hosts
+        run: |
+          set -euo pipefail
+          mkdir wheels
+          curl -fsSL --retry 3 --retry-all-errors --max-time 240 -o "wheels/ziglang-0.14.1-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.musllinux_1_1_aarch64.whl" \
+            "https://files.pythonhosted.org/packages/94/84/2ca431d4f7984a260b5115a5ab130c1459d0b0ed08c5ae7d4093e52cb4a3/ziglang-0.14.1-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.musllinux_1_1_aarch64.whl"
+          echo "7994b27f3cbfcedea43f9b7552e38b45857bdf0e9a45065474092dd74e7048cf  wheels/ziglang-0.14.1-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.musllinux_1_1_aarch64.whl" | sha256sum -c -
+          curl -fsSL --retry 3 --retry-all-errors --max-time 240 -o "wheels/ziglang-0.14.1-py3-none-manylinux_2_12_x86_64.manylinux2010_x86_64.musllinux_1_1_x86_64.whl" \
+            "https://files.pythonhosted.org/packages/9d/ef/494f128ea7ec3345850bbd75d2cb7b987006fb5601c37543e8fa83e5e3d4/ziglang-0.14.1-py3-none-manylinux_2_12_x86_64.manylinux2010_x86_64.musllinux_1_1_x86_64.whl"
+          echo "6eb9d4d759b292c83810dbee2e9e8e3fbfbf01d864e6e9811bae711fd74e1c2f  wheels/ziglang-0.14.1-py3-none-manylinux_2_12_x86_64.manylinux2010_x86_64.musllinux_1_1_x86_64.whl" | sha256sum -c -
+      - uses: actions/upload-artifact@v6
+        with:
+          name: zig-wheels-0.14.1
+          path: wheels/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  images:
+    needs: static
+    runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-22.04' }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.static.outputs.matrix) }}
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      TARGET_NAME: ${{ matrix.name }}
+      LIBC: ${{ matrix.libc }}
+      SOURCE_BRANCH: ${{ github.ref_name }}
+      SOURCE_COMMIT: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: rust-static-${{ github.sha }}
+          path: static/
+      - uses: docker/setup-qemu-action@v4
+        if: matrix.platform != 'linux/arm64' && matrix.platform != 'linux/amd64'
+        with:
+          cache-image: false
+      - uses: docker/setup-buildx-action@v4
+      - uses: actions/download-artifact@v7
+        if: matrix.rust != 'x86_64-unknown-linux-gnu'
+        with:
+          name: zig-wheels-0.14.1
+          path: ${{ runner.temp }}/wheels
+      - name: Compile the pinned Rust binary
+        env:
+          RUST_TARGET: ${{ matrix.rust }}
+          RUSTUP_TOOLCHAIN: '1.90.0'
+          QL_RUST_SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          if [ "$RUST_TARGET" = s390x-unknown-linux-musl ]; then
+            rustup component add rust-src
+            export RUSTC_BOOTSTRAP=1
+          else
+            rustup target add "$RUST_TARGET"
+          fi
+          if [ "$RUST_TARGET" != x86_64-unknown-linux-gnu ]; then
+            python3 -m pip install --no-index --no-deps --only-binary=:all: \
+              --find-links "$RUNNER_TEMP/wheels" --target "$RUNNER_TEMP/zig" ziglang==0.14.1
+            export PATH="$RUNNER_TEMP/zig/ziglang:$PATH"
+          fi
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/rust-target" QL_MATRIX_WORK="$RUNNER_TEMP/matrix" QL_MATRIX_PROFILE=release
+          python3 server/tools/check-linux-targets.py --export "$RUNNER_TEMP/native" "$RUST_TARGET" || {
+            tail -100 "$QL_MATRIX_WORK/$RUST_TARGET/build.log" || true
+            exit 1
+          }
+          mkdir candidate
+          cp "$QL_MATRIX_WORK/$RUST_TARGET/result.json" candidate/build.json
+      - name: Build Python 3.12 and 3.11 images and one native upgrade archive
+        env:
+          BUILDX_NO_DEFAULT_ATTESTATIONS: '1'
+        run: |
+          export NATIVE_DIR=./.tmp/candidate-native
+          mkdir -p "$NATIVE_DIR"
+          install -m755 "$RUNNER_TEMP/native/qinglong-server" "$NATIVE_DIR/"
+          cmp "$NATIVE_DIR/qinglong-server" "$RUNNER_TEMP/native/qinglong-server"
+          # Serial probes avoid overlapping emulated ARMv7 processes.
+          docker buildx bake -f docker/rust-candidate.hcl candidate upgrade
+          docker load -i candidate.tar
+          python3 server/acceptance/verify-candidate.py candidate
+          if [[ "$TARGET_NAME" == x64-musl ]]; then
+            native=$(jq -er .image candidate/image.json)
+            python3 server/acceptance/verify-interrupted.py "$native"
+            legacy=whyour/qinglong@sha256:38e245dd55ec31cb8aa54b6de27d4ee4591d7bffd4e5c01ba9fb49f312088925
+            docker pull "$legacy"
+            old=$(docker image inspect -f '{{.Id}}' "$legacy")
+            test "$old" = sha256:aef1a48145a697837343c87e23de4fff805e150bcad7bf8d6485609802f5a458
+            bash server/acceptance/verify-image-migration.sh "$old" "$native"
+            for scheduler in node system; do
+              python3 server/acceptance/verify-legacy.py "$old" "$native" "$scheduler" --direct
+            done
+          fi
+          gzip -1 <candidate.tar > candidate/image.tar.gz
+          (cd candidate && sha256sum image.tar.gz image.json build.json upgrade/* > SHA256SUMS)
+          docker buildx bake -f docker/rust-candidate.hcl python311
+          docker load -i python311.tar
+          mkdir python311
+          cp candidate/build.json python311/
+          python3 server/acceptance/verify-candidate.py python311
+          gzip -1 <python311.tar > python311/image.tar.gz
+          (cd python311 && sha256sum image.tar.gz image.json build.json > SHA256SUMS)
+      - uses: actions/upload-artifact@v6
+        with:
+          name: rust-${{ matrix.name }}-${{ github.sha }}
+          path: candidate/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 2
+      - uses: actions/upload-artifact@v6
+        with:
+          name: python311-${{ matrix.name }}-${{ github.sha }}
+          path: python311/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 2
+
+      - name: Retain only the upgrade archive and its verification records for future transitions
+        run: |
+          mkdir baseline
+          cp -r candidate/{upgrade,image.json,build.json} baseline/
+          (cd baseline && sha256sum image.json build.json upgrade/* > SHA256SUMS)
+      - uses: actions/upload-artifact@v6
+        with:
+          name: baseline-${{ matrix.name }}-${{ github.sha }}
+          path: baseline/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 90
+
+  verify-release:
+    needs: images
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    services:
+      registry:
+        image: registry:2.8.3
+        ports:
+          - '127.0.0.1:5000:5000'
+          - '127.0.0.1:5001:5000'
+    steps:
+      - uses: docker/setup-buildx-action@v4
+        with:
+          driver-opts: network=host
+          buildkitd-config-inline: |
+            [registry."127.0.0.1:5000"]
+              http = true
+            [registry."127.0.0.1:5001"]
+              http = true
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: rust-*-${{ github.sha }}
+          path: artifacts
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: python311-*-${{ github.sha }}
+          path: artifacts
+      - name: Verify both Python image matrices and native upgrade checksums
+        run: |
+          bash docker/check-release.sh artifacts
+          bash docker/release-images.sh rehearse artifacts develop
+          bash docker/publish-rust-preview.sh rehearse
+          bash docker/release-images.sh check artifacts master
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-inventory-${{ github.sha }}
+          path: release-inventory.json
+          if-no-files-found: error
+
+  baseline:
+    needs: static
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run: ${{ steps.baseline.outputs.run }}
+      sha: ${{ steps.baseline.outputs.sha }}
+      build: ${{ steps.baseline.outputs.build }}
+      prefix: ${{ steps.baseline.outputs.prefix }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Select an earlier verified release or complete candidate
+        id: baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGETS: ${{ needs.static.outputs.matrix }}
+          QL_BASELINE_RUN: ${{ vars.QL_BASELINE_RUN }}
+        run: bash docker/select-baseline.sh
+
+  channels:
+    needs: [baseline, images]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+        with:
+          version: '8.3.1'
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: '.nvmrc'
+          cache: pnpm
+      - run: pnpm install --prod --frozen-lockfile && npm --prefix cli ci
+      - run: node scripts/build-bundle-installer.cjs installer.cjs
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: ${{ needs.baseline.outputs.prefix }}-*-${{ needs.baseline.outputs.sha }}
+          path: prior
+          run-id: ${{ needs.baseline.outputs.run }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: rust-*-${{ github.sha }}
+          path: current
+      - name: Prepare both official indexes without publishing
+        env:
+          OLD_SHA: ${{ needs.baseline.outputs.sha }}
+          OLD_BUILD: ${{ needs.baseline.outputs.build }}
+        run: |
+          for item in prior/*; do
+            if [[ $item == prior/rust-static-* ]]; then continue; fi
+            (cd "$item" && sha256sum -c SHA256SUMS)
+            name=$(basename "$item")
+            if [[ $name == baseline-* ]]; then mv "$item" "prior/rust-${name#baseline-}"; fi
+          done
+          node server/acceptance/channel-index.cjs prior indexes/prior "$OLD_SHA" "$OLD_BUILD" installer.cjs
+          node server/acceptance/channel-index.cjs current indexes/current "$GITHUB_SHA" "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" installer.cjs
+          for branch in develop master; do
+            node docker/verify-release-index.cjs current/verified indexes/current "$branch"
+          done
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-upgrades-${{ github.sha }}
+          path: current/verified/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 2
+      - uses: actions/upload-artifact@v6
+        with:
+          name: indexes-${{ github.sha }}
+          path: indexes/
+          if-no-files-found: error
+          retention-days: 7
+
+  transition:
+    needs: [static, baseline, channels]
+    runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-22.04' }}
+    timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.static.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@v4
+        if: matrix.platform != 'linux/amd64' && matrix.platform != 'linux/arm64'
+      - uses: actions/download-artifact@v7
+        with:
+          name: ${{ needs.baseline.outputs.prefix }}-${{ matrix.name }}-${{ needs.baseline.outputs.sha }}
+          path: prior
+          run-id: ${{ needs.baseline.outputs.run }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v7
+        with:
+          name: rust-${{ matrix.name }}-${{ github.sha }}
+          path: current
+      - uses: actions/download-artifact@v7
+        with:
+          name: indexes-${{ github.sha }}
+          path: indexes
+      - name: Exercise installation, upgrade and rollback in a disconnected container
+        run: |
+          for d in prior current; do (cd "$d" && sha256sum -c SHA256SUMS); done
+          docker load -i current/image.tar.gz
+          python3 server/acceptance/rehearse-channel.py current prior indexes result
+      - uses: actions/upload-artifact@v6
+        with:
+          name: transition-${{ matrix.name }}-${{ github.sha }}
+          path: result/
+          if-no-files-found: error
+          retention-days: 7

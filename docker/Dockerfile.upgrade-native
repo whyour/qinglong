@@ -1,0 +1,20 @@
+# The npm migration fixture keeps using Dockerfile.upgrade-bundle.
+# Both official channels use the exact panel image and ELF from this run.
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE} AS bundle
+ARG BASE_IMAGE
+ARG SOURCE_COMMIT
+ARG TARGETARCH
+ARG TARGETVARIANT
+USER root
+WORKDIR /ql
+COPY --from=rustbin --chmod=0755 /qinglong-server /native
+COPY server/tools/package-platform.cjs /package-platform.cjs
+RUN --network=none set -eu; ulimit -c 0; \
+    if [ "$TARGETARCH/$TARGETVARIANT" = arm/v6 ]; then \
+      export QEMU_CPU=arm1176; set -- --jitless; \
+    fi; \
+    QL_BUNDLE_BASE_IMAGE="$BASE_IMAGE" QL_RUST_SOURCE_COMMIT="$SOURCE_COMMIT" \
+      node "$@" /package-platform.cjs
+FROM scratch
+COPY --from=bundle /out/ /

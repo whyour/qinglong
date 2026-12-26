@@ -13,7 +13,7 @@ const step = workflow.jobs.gitlab.steps[0];
 
 test('source mirroring includes CLI-only pushes and runs independently of publication', () => {
   assert.deepEqual(workflow.on.push, {
-    branches: ['develop', 'master'],
+    branches: ['develop', 'master', 'rust'],
     tags: ['v*'],
   });
   assert.equal(
@@ -91,6 +91,16 @@ test('source sync pushes only requested refs and fails on drift or rejection', (
   });
   assert.equal(tag.status, 0, tag.stderr);
   assert.doesNotMatch(refs(target), /refs\/heads\/master/);
+  git('-C', source, 'branch', 'rust');
+  const preview = sync({
+    GITHUB_EVENT_NAME: 'push',
+    GITHUB_REF: 'refs/heads/rust',
+  });
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.equal(
+    git('-C', target, 'rev-parse', 'refs/heads/rust'),
+    git('-C', source, 'rev-parse', 'refs/heads/rust'),
+  );
   const before = refs(target);
   for (const vars of [
     { MIRROR_SSH_KEY: '' },

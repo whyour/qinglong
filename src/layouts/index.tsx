@@ -45,7 +45,7 @@ export interface SharedContext {
 }
 
 interface TSystemInfo {
-  branch: 'develop' | 'master';
+  branch: 'develop' | 'master' | 'rust';
   isInitialized: boolean;
   publishTime: number;
   version: string;
@@ -368,7 +368,9 @@ function PanelLayout() {
             {systemInfo?.version && (
               <Tooltip
                 title={`v${systemInfo.version} · ${
-                  systemInfo.branch === 'develop'
+                  systemInfo.branch === 'rust'
+                    ? 'Rust · ' + intl.get('开发版')
+                    : systemInfo.branch === 'develop'
                     ? intl.get('开发版')
                     : intl.get('正式版')
                 }`}
@@ -381,7 +383,13 @@ function PanelLayout() {
                     window.open(systemInfo.changeLogLink, '_blank');
                   }}
                 >
-                  <Badge size="small" dot={systemInfo.branch === 'develop'}>
+                  <Badge
+                    size="small"
+                    dot={
+                      systemInfo.branch === 'develop' ||
+                      systemInfo.branch === 'rust'
+                    }
+                  >
                     <span className="brand-version">v{systemInfo.version}</span>
                   </Badge>
                 </span>

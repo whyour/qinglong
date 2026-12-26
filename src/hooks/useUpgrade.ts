@@ -13,6 +13,7 @@ export interface UpgradeJob {
   totalBytes?: number | null;
   percent?: number | null;
   version?: string;
+  sourceCommit?: string;
   error?: string;
   log?: string;
 }

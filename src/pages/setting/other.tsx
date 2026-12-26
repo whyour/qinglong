@@ -125,7 +125,11 @@ const Other = ({
       )
       .then(({ code, data }) => {
         if (code === 200) {
-          message.success(intl.get('更新成功'));
+          if (path === 'timezone' && data?.restartRequired) {
+            message.info(intl.get('时区已保存，重启面板后应用到调度和脚本'));
+          } else {
+            message.success(intl.get('更新成功'));
+          }
           if (path === 'cron-concurrency') getSystemConfig();
           if (path === 'panel-title') {
             reloadSystemConfig();

@@ -220,35 +220,13 @@ test('invalid mirror parameters fail before polling', (t) => {
   }
 });
 
-test('Gitee verifies static snapshots without gating image publication', () => {
+test('manual Gitee verification remains independent of Rust builds', () => {
   const workflow = require('js-yaml').load(
     fs.readFileSync('.github/workflows/build-docker-image.yml', 'utf8'),
   );
   assert.equal(workflow.jobs.code_gitee, undefined);
   assert.equal(workflow.jobs.static_gitee, undefined);
-  const job = workflow.jobs['verify-static-gitee'];
-  assert.equal(job.needs, 'build-static');
-  assert.equal(job['timeout-minutes'], 14);
-  assert.deepEqual(job.permissions, { contents: 'read' });
-  assert.equal(job.strategy, undefined);
-  assert.doesNotMatch(
-    JSON.stringify(workflow),
-    /whyour\/qinglong\.git|QL_MIRROR_NOTIFY_ON_START/,
-  );
-  const notify = job.steps.find((step) =>
-    /Notify and wait/.test(step.name || ''),
-  );
-  assert.equal(notify.if, undefined);
-  assert.equal(notify.env.MIRROR_REF, '${{ github.ref_name }}');
-  assert.equal(notify.env.MIRROR_REF_TYPE, '${{ github.ref_type }}');
-  assert.equal(notify.env.GH_TOKEN, '${{ secrets.API_TOKEN }}');
-  assert.match(notify.run, /bash scripts\/wait-for-mirror.sh/);
-  assert.equal(notify.env.QL_MIRROR_NOTIFY_REPO, 'whyour/qinglong-static');
-  assert.equal(notify.env.QL_MIRROR_INCLUDE_VERSION_BRANCH, 'true');
-  assert.doesNotMatch(
-    JSON.stringify(job),
-    /GITEE_TOKEN|git@gitee|sync-static|ssh-keyscan/,
-  );
+  assert.equal(workflow.jobs['verify-static-gitee'], undefined);
   const backfill = workflow.jobs['verify-existing-static-gitee'];
   assert.match(backfill.if, /workflow_dispatch.*inputs.static_sync_only/);
   assert.equal(backfill.needs, undefined);
@@ -265,12 +243,14 @@ test('Gitee verifies static snapshots without gating image publication', () => {
     'whyour/qinglong-static',
   );
   assert.equal(verifyExisting.env.QL_MIRROR_INCLUDE_VERSION_BRANCH, 'true');
-  assert.deepEqual(workflow.on.push.branches, ['master', 'develop']);
+  assert.deepEqual(workflow.on.push.branches, [
+    'master',
+    'develop',
+    'codex/rust-*',
+  ]);
   assert.doesNotMatch(
     JSON.stringify(backfill),
     /GITEE_TOKEN|git@gitee|sync-static|ssh-keyscan/,
   );
-  for (const name of ['build-alpine', 'build-debian']) {
-    assert.equal(workflow.jobs[name].needs, 'build-static');
-  }
+  assert.equal(workflow.jobs.build.needs, undefined);
 });

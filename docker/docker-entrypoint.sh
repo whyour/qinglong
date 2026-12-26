@@ -95,7 +95,7 @@ if ! grep -qE '^::1[[:space:]]+.*localhost' /etc/hosts 2>/dev/null; then
 fi
 
 # 自定义用户（非 qinglong/root）可能 HOME 为空或不可写
-# 修正 HOME 确保 npm/pip/pm2 等工具有可用的缓存目录
+# 修正 HOME 确保 npm/pip 等工具有可用的缓存目录
 if [ ! -w "$HOME" ]; then
   mkdir -p "$QL_DIR/.tmp"
   export HOME="$QL_DIR/.tmp"
@@ -107,41 +107,82 @@ ensure_ql_permissions
 log_with_style "INFO" "🚀  1. 检测配置文件..."
 load_ql_envs
 export_ql_envs
-. $dir_shell/env.sh
+# Capture the logical boot once. Native upgrades re-exec without changing it.
+export QL_RUST_START_AT="$(date +%s)000"
+export QL_RUST_BOOT_ID="${QL_RUST_BOOT_ID:-$(cat /proc/sys/kernel/random/boot_id)-$(awk '{print $22}' /proc/1/stat)}"
+. "$dir_shell/env.sh"
 import_config "$@"
 fix_config
+export_ql_envs
+export QL_DATA_DIR="$dir_data" QlBaseUrl="$ql_base_url"
+unset QL_RUST_ROLLBACK QL_RUST_PARENT_PID QL_RUST_CRON_HANDOFF QL_RUST_STARTUP QL_RUST_SCHEDULER QL_RUST_CRON_IDS
+export QL_RUST_BIN="$QL_DIR/bin/qinglong-server" QL_RUST_PANEL=1
+mkdir -p "$dir_config/.rust-scheduler" "$dir_db" || exit 1
 
-# Try to initialize PM2, but don't fail if it doesn't work
-pm2 l &>/dev/null || log_with_style "WARN" "PM2 初始化可能失败，将在启动时尝试使用备用方案"
-
-log_with_style "INFO" "⚙️  2. 启动 pm2 服务..."
-reload_pm2
-
-if [[ $AutoStartBot == true ]]; then
-  log_with_style "INFO" "🤖  3. 启动 bot..."
-  nohup ql bot >"$dir_log/bot.log" 2>&1 &
+# Match the original Alpine default. Only Rust admits tasks, crond sends hints.
+unset QL_RUST_AUTO_CROND
+if [[ -z ${QL_SCHEDULER:-} ]] && command -v crond >/dev/null; then
+  export QL_SCHEDULER=system QL_RUST_AUTO_CROND=1
+fi
+if [[ ${QL_SCHEDULER:-} == system ]]; then
+  export QL_RUST_CROND_DIR="${QL_RUST_CROND_DIR:-$(readlink -f /etc/crontabs)}"
+  [[ -d $QL_RUST_CROND_DIR ]] && command -v crond >/dev/null || {
+    echo "Missing BusyBox crond or spool" >&2
+    exit 1
+  }
 fi
 
-if [[ $EnableExtraShell == true ]]; then
-  log_with_style "INFO" "🛠️  4. 执行自定义脚本..."
-  nohup ql extra >"$dir_log/extra.log" 2>&1 &
-fi
-
-log_with_style "SUCCESS" "🎉  容器启动成功!"
-
-# 自动检测调度模式：有 crond 二进制 → system 模式，否则 node 模式
-if [ -z "$QL_SCHEDULER" ]; then
-  if command -v crond &>/dev/null; then
-    export QL_SCHEDULER="system"
+# Old scripts may call these by absolute path. Leave custom entries intact.
+if [[ -n ${HOME:-} && ! -L $HOME/bin ]] && mkdir -p "$HOME/bin"; then
+  if [[ -n ${QL_CLI_ROOT:-} ]]; then
+    # Only an explicit local installation may replace the per-user commands.
+    # Use the CLI's own entrypoint and crontab installers, as in the 2.x loader.
+    [[ $QL_CLI_ROOT = /* ]] || { echo "QL_CLI_ROOT must be absolute" >&2; exit 1; }
+    node - "$HOME/bin" "$QL_CLI_ROOT" "$dir_config/crontab.list" <<'JS' || exit 1
+const [bin, root, table] = process.argv.slice(2);
+const { installCliEntrypoints } = require(root + '/dist/local/entrypoints.js');
+const { installCronEntrypoint } = require(root + '/dist/local/cronEntrypoint.js');
+(async () => {
+  await installCliEntrypoints(bin, root);
+  await installCronEntrypoint(bin, root, table, process.env);
+})().catch(() => {
+  console.error('Failed to install QL_CLI_ROOT entrypoints');
+  process.exitCode = 1;
+});
+JS
+    export PATH="$HOME/bin:$PATH"
   else
-    export QL_SCHEDULER="node"
+    for command in ql task; do
+      [[ -e $HOME/bin/$command || -L $HOME/bin/$command ]] || ln -s "/usr/local/bin/$command" "$HOME/bin/$command"
+    done
   fi
 fi
 
-if [ "$QL_SCHEDULER" = "system" ]; then
-  crond -f > /dev/null
-else
-  tail -f /dev/null
+# Create the signing key once, without overwriting a concurrent first start.
+# Keep it outside the config and script trees and out of diagnostic output.
+if [[ -z ${JWT_SECRET:-} ]]; then
+  key="$dir_data/.panel-jwt"
+  if [[ ! -e "$key" && ! -L "$key" ]]; then
+    (
+      umask 077
+      tmp=$(mktemp "$dir_data/.jwt.XXXXXXXX") || exit 1
+      trap 'rm -f "$tmp"' EXIT
+      openssl rand -hex 48 > "$tmp" || exit 1
+      ln -T "$tmp" "$key" 2>/dev/null || [[ -f "$key" ]]
+    ) || exit 1
+  fi
+  [[ ! -L "$key" && -f "$key" && $(stat -c '%a:%u:%s' "$key") == "600:$(id -u):97" ]] &&
+    IFS= read -r JWT_SECRET < "$key" && [[ $JWT_SECRET =~ ^[a-f0-9]{96}$ ]] || {
+      echo "Invalid stored signing key" >&2
+      exit 1
+    }
+  export JWT_SECRET
 fi
 
-exec "$@"
+if [[ $AutoStartBot == true ]]; then
+  nohup ql bot >"$dir_log/bot.log" 2>&1 &
+fi
+if [[ $EnableExtraShell == true ]]; then
+  nohup ql extra >"$dir_log/extra.log" 2>&1 &
+fi
+exec "$QL_RUST_BIN" --http "$dir_db/database.sqlite" "$BACK_PORT"
