@@ -45,6 +45,11 @@ jobs:
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
       - run: pnpm build:back
       - run: pnpm test:runtime
+      - name: Verify the packaged CLI against the Rust server
+        run: |
+          npm ci --prefix cli --ignore-scripts --no-audit --no-fund
+          npm run build --prefix cli
+          python3 -B test/runtime/cli.py server/target/release/qinglong-server
       - run: pnpm benchmark:execution -- --runs=10 --output=execution-baseline.json
       - uses: actions/upload-artifact@v6
         with:
