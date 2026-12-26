@@ -10,6 +10,7 @@
 
 - `pnpm start:back` 单独监听后端源码变化，`pnpm panel` 启动一次。首次编译期间前端 API 可能暂不可用。容器退出后保留启动日志中标明的工作树专属数据卷，重启沿用。仓库的 `data/` 不会自动导入。
 - `pnpm build:back` 编译 release。Linux 已有 Cargo 时用本机工具链，产物在 `server/target/release/`。其他情况用 Docker，产物在 `.tmp/rust-dev/target/release/`。可设置 `QL_RUST_BUILD=native` 或 `docker` 选择构建与验证方式。开发服务始终使用容器构建的 debug 版本。
+- `qinglong-back` 的 Vercel 项目仍要求分发旧版 `static/build`。仅在 `VERCEL=1` 且未指定原生或容器构建时，`pnpm build:back` 调用旧版编译命令。此入口不会将 Rust 二进制作为静态文件公开。
 - `pnpm test:runtime` 在临时数据目录验证鉴权、环境变量及重启。运行 `pnpm benchmark:execution -- --runs=10 --output=execution-baseline.json` 验证 Rust 监护进程、日志和退出回执。原生运行要求 Python 3、Node.js 和 Bash。新基准的 CPU 包括子进程，不与旧 Node 观察器的父进程 CPU 直接对比。
 - 旧 npm 面板使用 `pnpm start:legacy`、`pnpm build:back:legacy` 和 `pnpm panel:legacy`。原有前后端测试保留在 `pnpm test`，旧基准为 `pnpm benchmark:execution:legacy`。这些命令可能使用原来的本地数据。
 

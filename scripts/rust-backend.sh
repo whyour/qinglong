@@ -18,6 +18,11 @@ if [[ $mode == dev || $mode == front ]]; then
   fi
 fi
 kind=${QL_RUST_BUILD:-auto}
+# The qinglong-back static deployment consumes static/build from the legacy
+# compiler. Never publish the native executable as a public static asset.
+if [[ $mode == build && $kind == auto && ${VERCEL:-} == 1 ]]; then
+  exec pnpm run build:back:legacy
+fi
 if [[ $kind == auto ]]; then
   if [[ $(uname -s) == Linux ]] && command -v cargo >/dev/null; then
     kind=native
