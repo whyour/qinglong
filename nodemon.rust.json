@@ -1,0 +1,13 @@
+{
+  "watch": [
+    "server/src",
+    "server/Cargo.toml",
+    "server/Cargo.lock",
+    "server/build.rs",
+    "scripts/rust-backend.sh",
+    ".env"
+  ],
+  "ext": "rs,toml,lock,sql,sh,env",
+  "signal": "SIGTERM",
+  "delay": 350
+}

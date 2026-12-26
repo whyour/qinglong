@@ -119,7 +119,7 @@ pnpm start
 
 打开你的浏览器，访问 <http://127.0.0.1:8000>，开发服务器会将 API 请求代理到后端的 5700 端口。
 
-后端通过 `ts-node/register/transpile-only` 启动，开发时跳过类型检查；修改源码后自动重启。完整类型检查使用 `pnpm build:back`。`[boot:timing]` 日志记录各启动阶段耗时。开发环境不生成 gzip 文件，生产构建保留 gzip 压缩。日常开发保留前端缓存和 `data` 目录，可避免重复编译依赖、初始化数据库和生成证书。
+`pnpm start` 使用本机 Docker 中的 Linux 构建环境编译 Rust 面板。修改 Rust 源码后会自动重启后端。开发数据使用当前工作树专属的 Docker 卷，不会挂载仓库的 `data` 目录。首次启动需要下载构建镜像和依赖。非容器版 Node 开发入口保留为 `pnpm start:legacy`。详见[开发与验证](server/README.md)。
 
 ## 链接
 
