@@ -57,9 +57,8 @@ def request(port, route, method='GET', body=None, token=None, expected=200):
         return obj.get('data')
 
 
-def main():
-    if not __debug__:
-        raise RuntimeError('Assertions required')
+@contextlib.contextmanager
+def fixture():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         for directory in ['static/dist', '.tmp', 'shell/preload', 'data/config/.rust-scheduler', 'data/db', 'data/log', 'data/scripts']:
@@ -67,6 +66,13 @@ def main():
         (root / 'static/dist/index.html').write_text('<!doctype html>')
         (root / 'version.yaml').write_text('version: 2.25.0\npublishTime: 2026-01-01 00:00:00\n')
         (root / 'data/config/config.sh').touch()
+        yield root
+
+
+def main():
+    if not __debug__:
+        raise RuntimeError('Assertions required')
+    with fixture() as root:
         key = secrets.token_hex(32)
         auth = dict(username='isolated', password=secrets.token_hex(16) + 'Ab1')
         with panel(root, key) as port:

@@ -4,10 +4,50 @@ const { randomUUID } = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 const path = require('node:path');
 const fs = require('node:fs/promises');
+const os = require('node:os');
+
+// Verify the catalogue exported by the packaged CLI against the live router.
+// Do not send credentials or payloads while checking rejection of protected routes.
+async function checkCatalogue(url, operations) {
+  const publicRoutes = new Set([
+    'GET auth/token',
+    'GET system',
+    'POST user/login',
+    'PUT user/init',
+    'PUT user/two-factor/login',
+  ]);
+  const seen = new Set();
+  let denied = 0;
+  for (const op of operations) {
+    const key = op.method + ' ' + op.path;
+    assert.ok(!seen.has(key), key);
+    seen.add(key);
+    if (publicRoutes.has(key)) continue;
+    const endpoint = op.path.replace(/:([a-zA-Z]+)/g, (_, param) =>
+      op.uuidParams?.includes(param) ? randomUUID() : '1',
+    );
+    const response = await fetch(url + '/open/' + endpoint, {
+      method: op.method,
+      redirect: 'error',
+      signal: AbortSignal.timeout(5000),
+    });
+    await response.body?.cancel();
+    assert.equal(response.status, 401, key);
+    denied++;
+  }
+  for (const key of publicRoutes) assert.ok(seen.has(key), key);
+  assert.ok(denied > 0);
+  return denied;
+}
+
+let temp;
 
 (async () => {
   assert.equal(process.env.QL_PANEL_INTEGRATION, '1');
-  const url = 'http://127.0.0.1:5700';
+  const port = process.env.QL_RUST_FIXTURE_PORT ?? '5700';
+  assert.match(port, /^[1-9][0-9]{0,4}$/);
+  assert.ok(Number(port) <= 65535);
+  const url = 'http://127.0.0.1:' + port;
   const api = async (route, method = 'GET', body) => {
     const response = await fetch(url + '/api/' + route, {
       method,
@@ -26,7 +66,8 @@ const fs = require('node:fs/promises');
   };
   await api('user/init', 'PUT', credentials);
   const owner = (await api('user/login', 'POST', credentials)).token;
-  const config = '/tmp/ql-openapi-auth.json';
+  temp = await fs.mkdtemp(path.join(os.tmpdir(), 'ql-openapi-'));
+  const config = path.join(temp, 'auth.json');
   const entry = path.resolve(__dirname, '../../dist/npm/ql.js');
   const cli = (args, ownerMode = false, extra = {}) => {
     const result = spawnSync(process.execPath, [entry, ...args, '--json'], {
@@ -48,6 +89,9 @@ const fs = require('node:fs/promises');
     );
     return JSON.parse(result.stdout).data;
   };
+  const deniedRoutes = process.env.QL_RUST_FIXTURE_PORT
+    ? await checkCatalogue(url, cli(['api', 'routes'], true))
+    : undefined;
   const app = cli(
     [
       'app',
@@ -191,10 +235,10 @@ const fs = require('node:fs/promises');
   });
   cli(['auth', 'status']);
   cli(['app', 'delete', String(app.id)], true);
-  await fs.rm(config, { force: true });
   console.log(
     JSON.stringify({
       panelVersion: info.version,
+      deniedRoutes,
       taskCrud: true,
       subscriptionCrud: true,
       appCrudAndSecretRotation: true,
@@ -204,7 +248,11 @@ const fs = require('node:fs/promises');
       logAndDependencyRead: true,
     }),
   );
-})().catch((error) => {
-  console.error(error.message);
-  process.exitCode = 1;
-});
+})()
+  .finally(async () => {
+    if (temp) await fs.rm(temp, { recursive: true, force: true });
+  })
+  .catch((error) => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
