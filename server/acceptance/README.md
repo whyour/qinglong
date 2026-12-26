@@ -119,3 +119,13 @@ done
 官方 develop 和 master 的升级包由 `check-linux-targets.py --export` 和 `docker/Dockerfile.upgrade-native` 生成。单独导出二进制不代表平台验收通过。打包时要在对应目标镜像执行原生探针，归档后再解包核实并运行一次。发布器要求所有 11 个目标的记录都含有合规的 `rustUpgrade`，并将该字段写到索引的平台条目。旧索引仍按原有校验流程处理。索引摘要用于一致性校验，不能替代可信的发布来源。
 
 在 `ready` 状态，`backendSha256` 保持 Node 安装器的 app.js 摘要语义，`nativeSha256` 对应候选 Rust 可执行文件。应用前重新核对暂存元数据。切换成功后，`completed.backendSha256` 和健康检查的 `build.backendSha256` 都应等于暂存的 `nativeSha256`。
+
+## 订阅双向交接
+
+在隔离的 x64 Docker 测试环境执行，使用原版 Node 2.25 镜像 ID 与同一流水线验收的 Rust 镜像 ID。脚本仅使用独立命名卷和回环文件源。通过强杀、未提交写事务的进程异常退出模拟崩溃，不能代替物理断电测试。
+
+```sh
+python3 server/acceptance/verify-subscription-recovery.py "$NODE_IMAGE_ID" "$RUST_IMAGE_ID"
+```
+
+覆盖旧版并发池满载、未领取订阅恢复、结果未知隔离、拒绝旧确认、阻止提前回切、单次跨期补跑以及同卷 Rust、Node、Rust 连续调度。检测失败时不要将合成数据卷替换为业务卷。

@@ -238,12 +238,15 @@ pub(crate) struct Worker {
     wake: i64,
 }
 
-fn initialize_queue(db: &Connection) -> Result<()> {
+pub(super) fn initialize_queue(db: &Connection) -> Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS RustSubscriptionClock(id INTEGER PRIMARY KEY,due INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS RustSubscriptionDeadline ON RustSubscriptionClock(due);
-        CREATE TABLE IF NOT EXISTS RustSubscriptionQueue(id INTEGER PRIMARY KEY,queued INTEGER NOT NULL,started INTEGER NOT NULL DEFAULT 0,cancelled INTEGER NOT NULL DEFAULT 0, pending_due INTEGER);")?;
+        CREATE TABLE IF NOT EXISTS RustSubscriptionQueue(id INTEGER PRIMARY KEY,queued INTEGER NOT NULL,started INTEGER NOT NULL DEFAULT 0,cancelled INTEGER NOT NULL DEFAULT 0, pending_due INTEGER, review TEXT);")?;
     if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('RustSubscriptionQueue') WHERE name='pending_due')",[], |r| r.get::<_,bool>(0))? {
         db.execute("ALTER TABLE RustSubscriptionQueue ADD COLUMN pending_due INTEGER", [])?;
+    }
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('RustSubscriptionQueue') WHERE name='review')",[], |r| r.get::<_,bool>(0))? {
+        db.execute("ALTER TABLE RustSubscriptionQueue ADD COLUMN review TEXT", [])?;
     }
     db.execute_batch(
         "DELETE FROM RustSubscriptionClock;
@@ -291,6 +294,7 @@ impl Worker {
                 arm(&tx, &row?, at)?;
             }
         }
+        super::recovery::adopt(&tx, at)?;
         tx.commit()?;
         Ok(Some(Self {
             root,

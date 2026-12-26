@@ -1,4 +1,11 @@
 {
+  "待核对": "Needs review",
+  "核对": "Review",
+  "核对中断的订阅": "Review interrupted subscription",
+  "确认并解除隔离": "Confirm and clear hold",
+  "上次执行结果未知，确认后不会重放中断的执行。请先核对进程、日志、文件和钩子结果。": "The last result is unknown. Check the process, logs, files and hook effects first. Confirming will not replay the interrupted run.",
+  "保留另一次已到期的补跑，取消勾选将丢弃该次补跑。": "Keep the separate pending run. Uncheck to discard it.",
+  "我已核对结果并确认原进程已退出": "I have reviewed the result and confirmed the original process has exited.",
   "展开侧栏": "Expand sidebar",
   "收起侧栏": "Collapse sidebar",
   "日期已变化，已关闭旧明细并刷新今日调度。": "The date changed. Previous details were closed and today’s schedule was refreshed.",

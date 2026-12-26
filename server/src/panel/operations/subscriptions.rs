@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 mod access;
 mod cleanup;
 pub(super) use cleanup::Cleanup;
+pub(super) mod recovery;
 mod worker;
 pub(crate) use worker::{Worker, connect};
 
@@ -321,6 +322,9 @@ fn enqueue(db: &Connection, id: i64, at: i64) -> Result<()> {
 
 pub(super) fn write(db: &Connection, c: &Call, tail: &str) -> Result<Value> {
     let at = worker::millis();
+    if tail == "/reconcile" && c.method == "PUT" {
+        return recovery::reconcile(db,c,at);
+    }
     if tail.is_empty() && matches!(c.method.as_str(), "POST" | "PUT") {
         return save(db, c, at);
     }

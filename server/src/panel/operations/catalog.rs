@@ -69,6 +69,9 @@ pub(super) fn serve(db: &Connection, c: &Call) -> Result<Value> {
                 }
             }
         }
+        if !dep && c.panel_request && c.session.is_some() && crate::bootstrap::enabled() {
+            subscriptions::recovery::annotate(db, &mut out)?;
+        }
         return Ok(success(Value::Array(out)));
     }
     if c.method == "GET" {
@@ -84,9 +87,12 @@ pub(super) fn serve(db: &Connection, c: &Call) -> Result<Value> {
                 item,
             )
             .optional()?;
-        let Some(row) = row else {
+        let Some(mut row) = row else {
             return Ok(json!({"code":404}));
         };
+        if !dep && c.panel_request && c.session.is_some() && crate::bootstrap::enabled() {
+            subscriptions::recovery::annotate(db, std::slice::from_mut(&mut row))?;
+        }
         return Ok(match parts.next() {
             None => success(row),
             Some("logs") if row["log_path"].as_str().unwrap_or("").is_empty() => {

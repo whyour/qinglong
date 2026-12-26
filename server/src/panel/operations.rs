@@ -49,6 +49,7 @@ pub(in crate::panel) fn app_scope(path: &str) -> Option<&'static str> {
 
 pub(crate) fn routes(store: Database) -> Router<Database> {
     let mut r = Router::new()
+        .route("/api/subscriptions/reconcile", put(handle))
         .route("/api/system", get(handle))
         .route("/open/system", get(handle))
         .route("/api/system/config", get(handle))
@@ -173,6 +174,7 @@ fn success(data: Value) -> Value {
     json!({"code":200,"data":data})
 }
 struct Call {
+    panel_request: bool,
     path: String,
     method: String,
     params: Query,
@@ -233,6 +235,7 @@ async fn handle(State(db): State<Database>, request: Request) -> Response {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let mut c = Call {
+        panel_request: parts.uri.path().starts_with("/api/"),
         data: data.to_owned(),
         root: std::env::var_os("QL_DIR")
             .map(PathBuf::from)
@@ -278,7 +281,8 @@ async fn handle(State(db): State<Database>, request: Request) -> Response {
         .strip_prefix("/api/subscriptions/")
         .filter(|_| c.method == "GET")
         .and_then(|id| id.parse::<i64>().ok());
-    let no_store = c.method == "GET" && c.path.starts_with("/api/dependencies/refresh/");
+    let no_store = c.method == "GET" && (c.path.starts_with("/api/dependencies/refresh/")
+        || c.path.starts_with("/api/subscriptions"));
     let result = tokio::task::spawn_blocking(move || -> Result<Value> {
         if c.method == "GET" {
             let mut conn = crate::open(&db.path)?;
@@ -353,6 +357,7 @@ async fn handle(State(db): State<Database>, request: Request) -> Response {
             let status = match v["code"].as_u64() {
                 Some(501) => StatusCode::NOT_IMPLEMENTED,
                 Some(401) => return crate::panel::denied("invalid_token"),
+                Some(403) => StatusCode::FORBIDDEN,
                 Some(409) => StatusCode::CONFLICT,
                 Some(503) => StatusCode::SERVICE_UNAVAILABLE,
                 Some(404) => StatusCode::NOT_FOUND,
