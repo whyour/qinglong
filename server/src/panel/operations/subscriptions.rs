@@ -386,7 +386,8 @@ pub(super) fn write(db: &Connection, c: &Call, tail: &str) -> Result<Value> {
                 arm(db, &doc, at)?;
                 if disabled == 1 {
                     db.execute(
-                        "UPDATE RustSubscriptionQueue SET cancelled=1 WHERE id=?1 AND started=0",
+                        "UPDATE RustSubscriptionQueue SET pending_due=NULL,
+                         cancelled=CASE WHEN started=0 THEN 1 ELSE cancelled END WHERE id=?1",
                         [id],
                     )?;
                 }

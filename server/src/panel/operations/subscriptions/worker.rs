@@ -238,6 +238,36 @@ pub(crate) struct Worker {
     wake: i64,
 }
 
+fn initialize_queue(db: &Connection) -> Result<()> {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS RustSubscriptionClock(id INTEGER PRIMARY KEY,due INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS RustSubscriptionDeadline ON RustSubscriptionClock(due);
+        CREATE TABLE IF NOT EXISTS RustSubscriptionQueue(id INTEGER PRIMARY KEY,queued INTEGER NOT NULL,started INTEGER NOT NULL DEFAULT 0,cancelled INTEGER NOT NULL DEFAULT 0, pending_due INTEGER);")?;
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('RustSubscriptionQueue') WHERE name='pending_due')",[], |r| r.get::<_,bool>(0))? {
+        db.execute("ALTER TABLE RustSubscriptionQueue ADD COLUMN pending_due INTEGER", [])?;
+    }
+    db.execute_batch(
+        "DELETE FROM RustSubscriptionClock;
+        UPDATE RustSubscriptionQueue SET started=2 WHERE started=1;
+        DELETE FROM RustSubscriptionQueue WHERE id NOT IN (SELECT id FROM Subscriptions);",
+    )?;
+    Ok(())
+}
+
+// Only a clock tick can request a follow-up. An unclaimed row already
+// represents the next pull. Keep the first missed deadline for FIFO order.
+fn schedule_due(db: &Connection, doc: &Value, id: i64, due: i64) -> Result<()> {
+    if doc["status"] == 0 {
+        db.execute(
+            "UPDATE RustSubscriptionQueue SET pending_due=?1
+            WHERE id=?2 AND started=1 AND cancelled=0 AND pending_due IS NULL",
+            params![due, id],
+        )?;
+    } else if doc["status"] != 3 {
+        enqueue(db, id, due)?;
+    }
+    Ok(())
+}
+
 impl Worker {
     pub(crate) fn start(db: &mut Connection, path: &Path) -> Result<Option<Self>> {
         if !crate::bootstrap::enabled() {
@@ -249,12 +279,7 @@ impl Worker {
             .ok_or("missing data directory")?
             .join("log");
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch("CREATE TABLE IF NOT EXISTS RustSubscriptionClock(id INTEGER PRIMARY KEY,due INTEGER NOT NULL);
-        CREATE INDEX IF NOT EXISTS RustSubscriptionDeadline ON RustSubscriptionClock(due);
-        CREATE TABLE IF NOT EXISTS RustSubscriptionQueue(id INTEGER PRIMARY KEY,queued INTEGER NOT NULL,started INTEGER NOT NULL DEFAULT 0,cancelled INTEGER NOT NULL DEFAULT 0);
-        DELETE FROM RustSubscriptionClock;
-        UPDATE RustSubscriptionQueue SET started=2 WHERE started=1;
-        DELETE FROM RustSubscriptionQueue WHERE id NOT IN (SELECT id FROM Subscriptions);")?;
+        initialize_queue(&tx)?;
         // Re-arm from startup, as develop does. A claimed operation with no
         // local child handle is ambiguous. Never issue another pull for it.
         let at = millis();
@@ -316,18 +341,14 @@ impl Worker {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let due = tx
                 .prepare(
-                    "SELECT id FROM RustSubscriptionClock WHERE due<=?1 ORDER BY due,id LIMIT 128",
+                    "SELECT id,due FROM RustSubscriptionClock WHERE due<=?1 ORDER BY due,id LIMIT 128",
                 )?
-                .query_map([at], |r| r.get::<_, i64>(0))?
+                .query_map([at], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            for id in due {
+            for (id, deadline) in due {
                 if let Some(doc) = find(&tx, id)? {
-                    if ready(&doc)
-                        && doc["is_disabled"] != 1
-                        && doc["status"] != 0
-                        && doc["status"] != 3
-                    {
-                        enqueue(&tx, id, at)?;
+                    if ready(&doc) && doc["is_disabled"] != 1 {
+                        schedule_due(&tx, &doc, id, deadline)?;
                     }
                     arm(&tx, &doc, at)?;
                 } else {
@@ -379,11 +400,89 @@ impl Worker {
         Ok(())
     }
     fn finish(db: &Connection, id: i64) -> Result<()> {
-        db.execute(
-            &format!("UPDATE Subscriptions SET status=1,pid=NULL,updatedAt={STAMP} WHERE id=?1"),
+        // Settle and requeue in the same transaction. A stop or disable
+        // committed during the final poll must win over the deferred run.
+        let queued = db.execute(
+            "UPDATE RustSubscriptionQueue SET started=0,queued=pending_due,pending_due=NULL
+             WHERE id=?1 AND started=1 AND pending_due IS NOT NULL AND cancelled=0
+             AND EXISTS(SELECT 1 FROM Subscriptions WHERE id=?1 AND is_disabled IS NOT 1)",
             [id],
+        )? == 1;
+        db.execute(
+            &format!("UPDATE Subscriptions SET status=?1,pid=NULL,updatedAt={STAMP} WHERE id=?2"),
+            params![if queued { 3 } else { 1 }, id],
         )?;
-        db.execute("DELETE FROM RustSubscriptionQueue WHERE id=?1", [id])?;
+        if !queued {
+            db.execute("DELETE FROM RustSubscriptionQueue WHERE id=?1", [id])?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn running() -> Result<Connection> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE Subscriptions(id INTEGER PRIMARY KEY,status INTEGER,pid INTEGER,is_disabled INTEGER,updatedAt TEXT);
+            INSERT INTO Subscriptions VALUES(1,0,100,0,NULL);
+            CREATE TABLE RustSubscriptionQueue(id INTEGER PRIMARY KEY,queued INTEGER NOT NULL,started INTEGER NOT NULL DEFAULT 0,cancelled INTEGER NOT NULL DEFAULT 0);
+            INSERT INTO RustSubscriptionQueue VALUES(1,10,0,0);")?;
+        initialize_queue(&db)?;
+        db.execute("UPDATE RustSubscriptionQueue SET started=1", [])?;
+        Ok(db)
+    }
+
+    #[test]
+    fn busy_periods_become_one_fifo_follow_up_and_survive_restart() -> Result<()> {
+        let mut db = running()?;
+        let tx = db.transaction()?;
+        enqueue(&tx, 1, 15)?;
+        let doc = json!({"status":0});
+        for at in [20, 30, 40] {
+            schedule_due(&tx, &doc, 1, at)?;
+        }
+        tx.execute(
+            "INSERT INTO RustSubscriptionQueue(id,queued) VALUES(2,18),(3,25)",
+            [],
+        )?;
+        Worker::finish(&tx, 1)?;
+        tx.commit()?;
+        db.execute("INSERT INTO Subscriptions(id) VALUES(2),(3)", [])?;
+        initialize_queue(&db)?;
+        assert_eq!(db.query_row("SELECT group_concat(id) FROM (SELECT id FROM RustSubscriptionQueue ORDER BY queued,id)",[],|r|r.get::<_,String>(0))?, "2,1,3");
+        schedule_due(&db, &json!({"status":3}), 1, 50)?;
+        assert!(db.query_row("SELECT started=0 AND queued=20 AND pending_due IS NULL AND status=3 AND pid IS NULL FROM RustSubscriptionQueue JOIN Subscriptions USING(id) WHERE id=1",[],|r|r.get::<_,bool>(0))?);
+        db.execute("UPDATE RustSubscriptionQueue SET started=1 WHERE id=1", [])?;
+        enqueue(&db, 1, 60)?;
+        Worker::finish(&db, 1)?;
+        assert!(!super::super::busy(&db, 1)?);
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_disabled_and_unresolved_pulls_do_not_replay() -> Result<()> {
+        let doc = json!({"status":0});
+        for change in [
+            "UPDATE RustSubscriptionQueue SET cancelled=1",
+            "UPDATE Subscriptions SET is_disabled=1",
+        ] {
+            let db = running()?;
+            schedule_due(&db, &doc, 1, 20)?;
+            db.execute(change, [])?;
+            Worker::finish(&db, 1)?;
+            assert!(!super::super::busy(&db, 1)?);
+        }
+        let db = running()?;
+        schedule_due(&db, &doc, 1, 20)?;
+        initialize_queue(&db)?;
+        schedule_due(&db, &doc, 1, 30)?;
+        assert!(db.query_row(
+            "SELECT started=2 AND pending_due=20 FROM RustSubscriptionQueue WHERE id=1",
+            [],
+            |r| r.get::<_, bool>(0)
+        )?);
         Ok(())
     }
 }
