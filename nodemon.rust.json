@@ -5,9 +5,10 @@
     "server/Cargo.lock",
     "server/build.rs",
     "scripts/rust-backend.sh",
-    ".env"
+    ".env",
+    ".env.local"
   ],
-  "ext": "rs,toml,lock,sql,sh,env",
+  "ext": "rs,toml,lock,sql,sh,env,local",
   "signal": "SIGTERM",
   "delay": 350
 }

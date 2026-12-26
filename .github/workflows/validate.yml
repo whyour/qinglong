@@ -43,6 +43,7 @@ jobs:
         with:
           node-version-file: '.nvmrc'
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - run: node --test test/runtime/ports.test.cjs
       - run: pnpm build:back
       - run: pnpm test:runtime
       - run: pnpm benchmark:execution -- --runs=10 --output=execution-baseline.json

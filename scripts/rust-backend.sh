@@ -5,8 +5,18 @@ cd "$(dirname "$0")/.."
 root=$(pwd -P)
 builder=rust:1.90.0-slim-bookworm
 runtime=ghcr.io/whyour/qinglong@sha256:f21a5ec0d8a6236b5640998b17fe9d62d40d9daa40c3dbbb0bb79a10f5d4ad75
-mode=${1:?expected build, dev, smoke or benchmark}
+mode=${1:?expected build, dev, front, smoke or benchmark}
 shift
+# Umi loads .env over process.env. Resolve the port once per launcher before
+# that happens, with the same shell > .env.local > .env precedence for both.
+if [[ $mode == dev || $mode == front ]]; then
+  port=$(node --env-file-if-exists=.env --env-file-if-exists=.env.local -p 'process.env.BACK_PORT || 5700')
+  [[ $port =~ ^[1-9][0-9]{0,4}$ && $port -le 65535 ]] || { echo 'Invalid BACK_PORT' >&2; exit 2; }
+  if [[ $mode == front ]]; then
+    export QL_DEV_BACK_PORT=$port
+    exec max dev
+  fi
+fi
 kind=${QL_RUST_BUILD:-auto}
 if [[ $kind == auto ]]; then
   if [[ $(uname -s) == Linux ]] && command -v cargo >/dev/null; then
@@ -50,9 +60,7 @@ build_backend() {
 }
 
 dev_backend() {
-  local port key name
-  port=$(node --env-file-if-exists=.env -p 'process.env.BACK_PORT || 5700')
-  [[ $port =~ ^[1-9][0-9]{0,4}$ && $port -le 65535 ]] || { echo 'Invalid BACK_PORT' >&2; exit 2; }
+  local key name
   key=$(node -p 'require("node:crypto").createHash("sha256").update(process.cwd()).digest("hex").slice(0,16)')
   name="ql-dev-$key"
   build_backend

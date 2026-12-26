@@ -6,7 +6,7 @@
 
 ## 从源码开发
 
-在仓库根目录安装前端依赖后运行 `pnpm start`。前端继续使用 Umi Max。开发面板要求本机有可用的 Linux Docker 引擎，支持 macOS 上的 Linux 容器。构建器只读挂载 `server/`，用 Rust 1.90 和 Cargo.lock 编译当前源码。面板只读挂载本次编译的可执行文件，脚本、工具链以外的运行依赖和静态页面来自固定摘要的 Debian 预览镜像。用 8000 端口查看本地前端改动。后端只发布到 127.0.0.1，默认 5700，可通过 BACK_PORT 修改。
+在仓库根目录安装前端依赖后运行 `pnpm start`。前端继续使用 Umi Max。开发面板要求本机有可用的 Linux Docker 引擎，支持 macOS 上的 Linux 容器。构建器只读挂载 `server/`，用 Rust 1.90 和 Cargo.lock 编译当前源码。面板只读挂载本次编译的可执行文件，脚本、工具链以外的运行依赖和静态页面来自固定摘要的 Debian 预览镜像。用 8000 端口查看本地前端改动。后端只发布到 127.0.0.1，默认 5700，可通过 `BACK_PORT` 修改。两个进程依次优先使用启动环境、`.env.local`、`.env` 中的值。改端口后需重新运行 `pnpm start`。
 
 - `pnpm start:back` 单独监听后端源码变化，`pnpm panel` 启动一次。首次编译期间前端 API 可能暂不可用。容器退出后保留启动日志中标明的工作树专属数据卷，重启沿用。仓库的 `data/` 不会自动导入。
 - `pnpm build:back` 编译 release。Linux 已有 Cargo 时用本机工具链，产物在 `server/target/release/`。其他情况用 Docker，产物在 `.tmp/rust-dev/target/release/`。可设置 `QL_RUST_BUILD=native` 或 `docker` 选择构建与验证方式。开发服务始终使用容器构建的 debug 版本。

@@ -64,7 +64,7 @@
     "cli": "node cli/dist/index.js",
     "start": "concurrently -k -n back,front npm:start:back npm:start:front",
     "start:back": "nodemon --config nodemon.rust.json --exitcrash --exec bash scripts/rust-backend.sh dev",
-    "start:front": "max dev",
+    "start:front": "bash scripts/rust-backend.sh front",
     "build:front": "max build",
     "build:back": "bash scripts/rust-backend.sh build",
     "test": "TS_NODE_PROJECT=back/tsconfig.json node -r ts-node/register/transpile-only --test test/back/*.test.cjs test/front/*.test.cjs",
