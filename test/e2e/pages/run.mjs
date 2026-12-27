@@ -149,16 +149,21 @@ try {
   const entry = html.match(/(?:src=["'])([^"']*umi\.[a-z0-9]+\.js)["']/)?.[1];
   if (!entry) throw Error('Umi entry absent from index.html');
   const relative = entry.replace(/^\.\//, '').replace(/^\//, '');
+  const backendPath = docker(
+    'exec',
+    container,
+    'sh',
+    '-ec',
+    'if [ -x /ql/bin/qinglong-server ]; then echo /ql/bin/qinglong-server; else echo /ql/static/build/services/config.js; fi',
+  ).trim();
   const manifest = {
     image,
     containerImageId: docker('inspect', '--format', '{{.Image}}', container),
     backendBuild: health.build,
-    backendConfigSha256: docker(
-      'exec',
-      container,
-      'sha256sum',
-      '/ql/static/build/services/config.js',
-    ).split(/\s+/)[0],
+    backendPath,
+    backendSha256: docker('exec', container, 'sha256sum', backendPath).split(
+      /\s+/,
+    )[0],
     frontend: {
       indexSha256: sha(html),
       entry: relative,

@@ -2,7 +2,7 @@ name: Sync source mirrors
 
 on:
   push:
-    branches: [develop, master]
+    branches: [develop, master, rust]
     tags: ['v*']
   schedule:
     - cron: '23 19 * * *'

@@ -100,6 +100,9 @@ class GrpcClient {
 
     return async (params = {}) => {
       if (this.#closed) throw new Error('Channel has been shut down');
+      if (process.env.QL_RUST_PANEL === '1') {
+        return require('./script-api.cjs')(methodName, params);
+      }
       if (!this.#client) this.#initializeClient();
       return new Promise((resolve, reject) => {
         const metadata = new this.#Metadata();

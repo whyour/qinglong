@@ -1,0 +1,70 @@
+{
+  "include": [
+    {
+      "platform": "linux/amd64",
+      "libc": "musl",
+      "name": "x64-musl",
+      "rust": "x86_64-unknown-linux-musl"
+    },
+    {
+      "platform": "linux/arm/v6",
+      "libc": "musl",
+      "name": "armv6-musl",
+      "rust": "arm-unknown-linux-musleabihf"
+    },
+    {
+      "platform": "linux/arm/v7",
+      "libc": "musl",
+      "name": "armv7-musl",
+      "rust": "armv7-unknown-linux-musleabihf"
+    },
+    {
+      "platform": "linux/arm64",
+      "libc": "musl",
+      "name": "arm64-musl",
+      "rust": "aarch64-unknown-linux-musl"
+    },
+    {
+      "platform": "linux/ppc64le",
+      "libc": "musl",
+      "name": "ppc64-musl",
+      "rust": "powerpc64le-unknown-linux-musl"
+    },
+    {
+      "platform": "linux/s390x",
+      "libc": "musl",
+      "name": "s390x-musl",
+      "rust": "s390x-unknown-linux-musl"
+    },
+    {
+      "platform": "linux/386",
+      "libc": "musl",
+      "name": "ia32-musl",
+      "rust": "i686-unknown-linux-musl"
+    },
+    {
+      "platform": "linux/amd64",
+      "libc": "glibc",
+      "name": "x64-glibc",
+      "rust": "x86_64-unknown-linux-gnu"
+    },
+    {
+      "platform": "linux/arm64",
+      "libc": "glibc",
+      "name": "arm64-glibc",
+      "rust": "aarch64-unknown-linux-gnu"
+    },
+    {
+      "platform": "linux/ppc64le",
+      "libc": "glibc",
+      "name": "ppc64-glibc",
+      "rust": "powerpc64le-unknown-linux-gnu"
+    },
+    {
+      "platform": "linux/s390x",
+      "libc": "glibc",
+      "name": "s390x-glibc",
+      "rust": "s390x-unknown-linux-gnu"
+    }
+  ]
+}

@@ -84,6 +84,8 @@ jobs:
       - run: npm ci --prefix cli --no-audit --no-fund
       - run: npm run check:cli
       - run: npm run test:cli
+      - name: Verify the legacy Node API and loader
+        run: node --test cli/test/legacy/*.test.cjs cli/test/linux/entrypoints.test.cjs
       - name: Verify offline package installation
         env:
           QL_CLI_PACKAGE_OUTPUT: ${{ runner.temp }}/cli-package

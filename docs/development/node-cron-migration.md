@@ -31,7 +31,7 @@ Node 调度路径使用固定版本 `node-cron@4.6.0`，普通任务（含额外
 
 ## 验证
 
-`npm test` 和 `npm run build:back`。
+`npm test` 和 `npm run build:back:legacy`。
 
 - `test/fixtures/legacy-cron.json` 是迁移前使用 node-schedule 2.1.1 / cron-parser 4.9.0 保存的快照：269 条语法判定，18 组日历序列，每组 10 次执行。
 - 真正的 node-cron 实例配合虚拟时钟验证日期/星期 OR、交集去重、闰年、L/#、8 秒迟到补执行、取消释放、回调拒绝和夏令时。

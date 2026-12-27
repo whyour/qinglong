@@ -10,17 +10,24 @@ type Lease = {
   token: string;
   owner: string;
   command_identity: string | null;
+  settling_owner: string | null;
   targets?: string | null;
   name?: string;
   at?: number;
 };
 const leaseQuery = `SELECT l.*,s.targets,COALESCE(NULLIF(c.name,''),c.command,l.trigger_id) AS name,
- COALESCE(t.started_at,t.queued_at,t.observed_at) AS at FROM CronConcurrencyLeases l
+ COALESCE(t.started_at,t.queued_at,t.observed_at) AS at,
+ CASE WHEN t.source='system' AND t.state='running' AND t.owner LIKE 'crond:%'
+   AND t.owner=l.owner AND t.command_identity=l.command_identity THEN t.owner END AS settling_owner
+ FROM CronConcurrencyLeases l
  LEFT JOIN CronTriggers t ON t.id=l.trigger_id LEFT JOIN CronStopRequests s ON s.instance_id=t.instance_id
  LEFT JOIN Crontabs c ON c.id=t.cron_id`;
 function liveLease(lease: Lease) {
   return (
     budgetOwnerAlive(lease.command_identity || lease.owner) ||
+    // The shell exits before systemCron finish commits the receipt. During
+    // that gap the next queued minute would see a running trigger and skip.
+    (lease.settling_owner && budgetOwnerAlive(lease.settling_owner)) ||
     Boolean(
       lease.targets &&
         (JSON.parse(lease.targets) as string[]).some(budgetOwnerAlive),
@@ -177,7 +184,8 @@ export class GlobalCronBudget {
         `
       UNION ALL SELECT t.id,'inherited',COALESCE(t.command_identity,t.process_identity),
         COALESCE(t.command_identity,t.process_identity),s.targets,
-        COALESCE(NULLIF(c.name,''),c.command,t.id),COALESCE(t.started_at,t.queued_at,t.observed_at)
+        COALESCE(NULLIF(c.name,''),c.command,t.id),COALESCE(t.started_at,t.queued_at,t.observed_at),
+        CASE WHEN t.source='system' AND t.owner LIKE 'crond:%' THEN t.owner END
       FROM CronTriggers t LEFT JOIN CronStopRequests s ON s.instance_id=t.instance_id
       LEFT JOIN Crontabs c ON c.id=t.cron_id
       WHERE t.state='running' AND COALESCE(t.command_identity,t.process_identity) IS NOT NULL

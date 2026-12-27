@@ -128,3 +128,31 @@ QL_TRIGGER_ID=../invalid; handle_log_path same.py
 [[ "$log_path" == common/2026-09-12-23-59-59-999.log ]]`,
   );
 });
+
+test('log and entry stamp use the same trigger ID boundaries', (t) => {
+  run(
+    t,
+    `
+. "${path.resolve('shell/task-timeout.sh')}"
+dir_tmp=$TEST_DIR
+unset QL_SCRIPT_START_FILE
+touch "$TEST_DIR/item.py"
+python3() { stamp=\${QL_SCRIPT_START_FILE:-}; }
+log_name=common
+for id in a a-z9 '${'a'.repeat(120)}' '' '${'b'.repeat(
+      121,
+    )}' ../invalid A-b 'a b'; do
+  QL_TRIGGER_ID=$id
+  handle_log_path item.py
+  run_task_command python3 "$TEST_DIR/item.py"
+  case $id in
+    a|a-z9|'${'a'.repeat(120)}')
+      [[ $log_path == *"-$id.log" && $stamp == "$TEST_DIR/cron-start-$id" ]] ;;
+    *)
+      [[ $log_path == "common/$log_time.log" && -z $stamp ]] ;;
+  esac
+  [[ ! \${QL_SCRIPT_START_FILE+x} ]]
+done
+`,
+  );
+});

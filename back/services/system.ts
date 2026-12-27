@@ -142,9 +142,10 @@ export default class SystemService {
         info: { ...oDoc.info, ...info, cronConcurrency: limit },
       });
       await taskLimit.setCustomLimit(limit || Math.max(os.cpus().length, 4));
-      await cronClient.setConcurrency(limit);
+      if (process.env.QL_RUST_STARTUP !== '1')
+        await cronClient.setConcurrency(limit);
       return { code: 200, data: info };
-    });
+    }, 'concurrency');
   }
 
   public async restoreCronConcurrency() {

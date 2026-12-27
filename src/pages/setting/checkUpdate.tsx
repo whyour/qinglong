@@ -20,11 +20,14 @@ const CheckUpdate = ({ systemInfo }: any) => {
   const ready = job.status === 'ready';
   const completed = job.status === 'completed';
 
-  const startUpdate = async () => {
+  const startUpdate = async (upgradeTarget?: string) => {
     if (busy || active) return;
     if (!upgradeStore.beginMutation()) return;
     try {
-      const result = await request.put(`${config.apiPrefix}system/update`);
+      const result = await request.put(
+        `${config.apiPrefix}system/update`,
+        upgradeTarget ? { upgradeTarget } : undefined,
+      );
       if (result.code !== 200) throw new Error(result.message);
       upgradeStore.setJob(result.data);
     } catch {
@@ -41,6 +44,21 @@ const CheckUpdate = ({ systemInfo }: any) => {
         `${config.apiPrefix}system/update-check`,
       );
       if (code !== 200) throw new Error('Update check failed');
+      if (data.olderRelease) {
+        message.warning(intl.get('远程版本低于当前版本，已停止更新'));
+        return;
+      }
+      if (data.nativeAvailable === null) {
+        message.error(intl.get('暂时无法验证升级索引，请稍后重新检查'));
+        return;
+      }
+      if (
+        data.nativeAvailable === false ||
+        (data.nativeAvailable && !data.upgradeTarget)
+      ) {
+        message.warning(intl.get('当前平台暂无匹配的升级包'));
+        return;
+      }
       Modal.confirm({
         width: 500,
         title: intl.get(data.hasNewVersion ? '更新可用' : '已经是最新版了！'),
@@ -61,7 +79,7 @@ const CheckUpdate = ({ systemInfo }: any) => {
         ),
         okText: intl.get(data.hasNewVersion ? '下载更新' : '重新下载'),
         cancelText: intl.get('以后再说'),
-        onOk: startUpdate,
+        onOk: () => startUpdate(data.upgradeTarget),
       });
     } catch {
       message.error(intl.get('检查更新失败，请检查网络后重试'));
@@ -75,6 +93,7 @@ const CheckUpdate = ({ systemInfo }: any) => {
     try {
       const result = await request.put(
         `${config.apiPrefix}update/${apply ? 'system' : 'reload'}`,
+        apply && job.id ? { downloadId: job.id } : undefined,
       );
       if (result.code !== 200) throw new Error(result.message);
       if (apply) {
@@ -94,7 +113,16 @@ const CheckUpdate = ({ systemInfo }: any) => {
   const showReloadModal = () =>
     Modal.confirm({
       title: intl.get('确认重启'),
-      content: intl.get('更新已就绪，重启后应用新版本'),
+      content: (
+        <>
+          {intl.get('更新已就绪，重启后应用新版本')}
+          {job.version && (
+            <p>
+              v{job.version} {job.sourceCommit?.slice(0, 12)}
+            </p>
+          )}
+        </>
+      ),
       okText: intl.get('重启并更新'),
       cancelText: intl.get('以后再说'),
       onOk: () => reloadSystem(true),

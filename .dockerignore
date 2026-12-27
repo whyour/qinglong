@@ -12,3 +12,15 @@ src/.umi*
 .turbopack
 **/__pycache__
 **/*.log
+# Kept in the repository for existing non-container Node installations.
+back
+shell/start*.sh
+shell/panel-*.sh
+shell/upgrade.cjs
+shell/install-*.cjs
+shell/check.sh
+shell/system-cron.sh
+shell/preload/client.js
+shell/preload/notificationAudit.js
+shell/pub.sh
+shell/cron-command-native.c

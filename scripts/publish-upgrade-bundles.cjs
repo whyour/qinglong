@@ -43,7 +43,23 @@ function releaseIndex(directory, commit, repository, options = {}) {
       record.sha256 !== sha256(bytes)
     )
       throw new Error(`Unverified platform bundle: ${target}`);
+    const stamp = record.rustUpgrade;
+    if (options.requireNative || stamp !== undefined) {
+      if (
+        !stamp ||
+        stamp.format !== 1 ||
+        stamp.target !== target ||
+        stamp.sourceCommit !== commit ||
+        !/^v\d+\.\d+\.\d+$/.test(stamp.node) ||
+        !Number.isSafeInteger(stamp.napi) ||
+        stamp.napi < 6 ||
+        !/^[a-f0-9]{64}$/.test(stamp.nodeSha256) ||
+        !/^[a-f0-9]{64}$/.test(stamp.backendSha256)
+      )
+        throw new Error(`Unverified native platform bundle: ${target}`);
+    }
     packages[target] = {
+      ...(stamp && { rustUpgrade: stamp }),
       size: record.size,
       sha256: record.sha256,
       url: `https://github.com/${repository}/releases/download/${encodeURIComponent(
@@ -90,20 +106,19 @@ function stageReleaseAssets(directory, commit, buildId, channel) {
 function stageDevelopmentAssets(directory, commit, buildId) {
   return stageReleaseAssets(directory, commit, buildId, 'develop');
 }
-function publishBundles({
+// Shared by the read-only candidate rehearsal and the release writer.
+// No token, network calls or moving release pointers while preparing indexes.
+function buildChannelIndex({
   directory,
   commit,
   repository,
   branch,
   version,
   buildId,
-  gh = (...args) =>
-    execFileSync('gh', args, {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-    }),
+  rustChannel = false,
 }) {
-  if (!['master', 'develop'].includes(branch))
+  const preview = branch === 'rust' && rustChannel === true;
+  if (!preview && !['master', 'develop'].includes(branch))
     throw new Error('Only master or develop images publish bundles');
   if (!/^\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/.test(version || ''))
     throw new Error('Invalid bundle version');
@@ -112,13 +127,19 @@ function publishBundles({
   // Rebuilding a version gets new download URLs, including when its commit is
   // unchanged. Only the version/channel pointer is overwritten, never bytes
   // that an in-flight download has already selected by hash.
-  const development = branch === 'develop';
-  const tag = development ? 'upgrade-develop' : `upgrade-v${version}`;
+  const development = preview || branch === 'develop';
+  const prefix = rustChannel ? 'upgrade-rust' : 'upgrade';
+  const tag = preview
+    ? 'upgrade-rust-preview'
+    : development
+    ? `${prefix}-develop`
+    : `${prefix}-v${version}`;
   const index = {
     ...releaseIndex(directory, commit, repository, {
       version,
       releaseTag: tag,
       assetBuildId: buildId,
+      requireNative: true,
     }),
     version,
     buildId,
@@ -132,6 +153,31 @@ function publishBundles({
       tag,
     )}/install-bundle-${buildId}.cjs`,
   };
+  return { index, development, tag };
+}
+function publishBundles({
+  directory,
+  commit,
+  repository,
+  branch,
+  version,
+  buildId,
+  rustChannel = false,
+  gh = (...args) =>
+    execFileSync('gh', args, {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }),
+}) {
+  const { index, development, tag } = buildChannelIndex({
+    directory,
+    commit,
+    repository,
+    branch,
+    version,
+    buildId,
+    rustChannel,
+  });
   fs.writeFileSync(
     path.join(directory, 'latest.json'),
     JSON.stringify(index) + '\n',
@@ -192,7 +238,9 @@ function publishBundles({
   try {
     ensureRelease(
       tag,
-      development ? 'Upgrade channel develop' : `Platform upgrade v${version}`,
+      development
+        ? 'Upgrade channel ' + branch
+        : `Platform upgrade v${version}`,
     );
     const assets = staged.assets;
     const published = lookup(tag);
@@ -230,7 +278,10 @@ function publishBundles({
     // Each channel serializes its image builds and pointer writes as one release.
     // A rerun of an earlier workflow is allowed to replace the same
     // version/commit; an obsolete source commit must never advance either alias.
-    const aliases = development ? ['upgrade-develop'] : [tag, 'upgrade-master'];
+    const rolling = rustChannel
+      ? `upgrade-rust-${branch}`
+      : `upgrade-${branch}`;
+    const aliases = development ? [tag] : [tag, rolling];
     for (const ref of aliases) {
       if (!currentSource()) {
         console.log(
@@ -240,7 +291,7 @@ function publishBundles({
       }
       ensureRelease(
         ref,
-        ref === `upgrade-${branch}`
+        ref === rolling
           ? `Upgrade channel ${branch}`
           : `Platform upgrade v${version}`,
       );
@@ -264,7 +315,8 @@ function publishBundles({
     }
     // Only prune development releases after the complete new batch and its
     // channel pointer are verified. Production versions and aliases are retained.
-    if (development && currentSource()) {
+    // Keep older preview bundles available while deployed panels finish downloading.
+    if (branch === 'develop' && currentSource()) {
       const currentAssets = new Set(assets.map((file) => path.basename(file)));
       for (const asset of lookup(tag).assets) {
         if (
@@ -283,6 +335,8 @@ function publishBundles({
           );
         }
       }
+      // Historical Node releases and their live download pointers are separate.
+      if (rustChannel) return true;
       const pages = JSON.parse(
         gh(
           'api',
@@ -317,9 +371,52 @@ function publishBundles({
     fs.rmSync(staged.staged, { recursive: true, force: true });
   }
 }
-module.exports = { releaseIndex, platforms, publishBundles };
+// A failed publish job can be rerun without rebuilding the matrix. The run
+// stays the same but its attempt advances. Only the verified index can name
+// the tested build. Recompute every URL and checksum before using that ID.
+function verifiedBuildId(
+  { directory, indexes, branch, repository, version, commit },
+  env = process.env,
+) {
+  const assert = require('node:assert/strict');
+  assert.ok(
+    ['master', 'develop'].includes(branch) ||
+      (branch === 'rust' && env.GITHUB_REF === 'refs/heads/rust'),
+  );
+  const tested = JSON.parse(
+    fs.readFileSync(path.join(indexes, branch + '.json'), 'utf8'),
+  );
+  const match = /^([1-9]\d*)-([1-9]\d*)$/.exec(tested.buildId);
+  assert.ok(
+    match &&
+      match[1] === env.GITHUB_RUN_ID &&
+      /^[1-9]\d*$/.test(env.GITHUB_RUN_ATTEMPT) &&
+      BigInt(match[2]) <= BigInt(env.GITHUB_RUN_ATTEMPT),
+    'Unexpected upgrade build ID',
+  );
+  const { index } = buildChannelIndex({
+    directory,
+    commit,
+    repository,
+    branch,
+    version,
+    buildId: tested.buildId,
+    rustChannel: true,
+  });
+  assert.deepEqual(index, tested);
+  assert.equal(Object.keys(index.packages).length, 11);
+  return index.buildId;
+}
+module.exports = {
+  releaseIndex,
+  platforms,
+  buildChannelIndex,
+  publishBundles,
+  verifiedBuildId,
+};
 if (require.main === module) {
-  const [directory, commit, repository, branch] = process.argv.slice(2);
+  const [directory, commit, repository, branch, indexes] =
+    process.argv.slice(2);
   const version = require('../package.json').version;
   if (
     require('js-yaml').load(
@@ -328,11 +425,19 @@ if (require.main === module) {
   )
     throw new Error('Package and image release versions differ');
   publishBundles({
+    rustChannel: true,
     directory,
     commit,
     repository,
     branch,
     version,
-    buildId: `${process.env.GITHUB_RUN_ID}-${process.env.GITHUB_RUN_ATTEMPT}`,
+    buildId: verifiedBuildId({
+      directory,
+      indexes,
+      branch,
+      repository,
+      version,
+      commit,
+    }),
   });
 }

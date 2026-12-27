@@ -50,6 +50,15 @@ function fixture(t) {
           filename,
           size: bytes.length,
           sha256: sha256(bytes),
+          rustUpgrade: {
+            format: 1,
+            sourceCommit: commit,
+            target,
+            backendSha256: sha256(bytes),
+            node: 'v24.24.0',
+            napi: 10,
+            nodeSha256: sha256(Buffer.from('node')),
+          },
         }),
       );
     }
@@ -78,6 +87,7 @@ function fixture(t) {
         return notFound();
       }
       const route = args[1];
+      if (route.endsWith('/git/ref/heads/rust')) return state.rustHead;
       if (route.endsWith('/git/ref/heads/master')) return state.head;
       if (route.endsWith('/git/ref/heads/develop')) return state.developHead;
       if (route.endsWith('/releases?per_page=100'))
@@ -592,4 +602,146 @@ test('a newer development commit during upload preserves the published channel a
   assert.ok(
     !f.state.calls.some((a) => a[0] === 'release' && a[1] === 'delete'),
   );
+});
+
+test('only verified native bundles can advance an official channel', (t) => {
+  const f = fixture(t);
+  const target = platforms[0];
+  const pathName = path.join(
+    f.directory,
+    `qinglong-${f.options.commit}-${target}.tar.gz.json`,
+  );
+  const original = JSON.parse(fs.readFileSync(pathName));
+  for (const stamp of [
+    undefined,
+    null,
+    { ...original.rustUpgrade, sourceCommit: 'b'.repeat(40) },
+    { ...original.rustUpgrade, target: platforms[1] },
+    { ...original.rustUpgrade, backendSha256: 'wrong' },
+    { ...original.rustUpgrade, nodeSha256: '' },
+    { ...original.rustUpgrade, napi: 1 },
+  ]) {
+    fs.writeFileSync(
+      pathName,
+      JSON.stringify({ ...original, rustUpgrade: stamp }),
+    );
+    assert.throws(() => f.publish(), /Unverified native platform/);
+    assert.equal(f.state.calls.length, 0);
+  }
+  fs.writeFileSync(pathName, JSON.stringify(original));
+  assert.equal(f.publish(), true);
+  assert.deepEqual(
+    f.index().packages[target].rustUpgrade,
+    original.rustUpgrade,
+  );
+});
+
+test('Rust publication keeps legacy Node indexes and assets untouched', (t) => {
+  const f = fixture(t);
+  for (const branch of ['master', 'develop']) {
+    const commit = branch === 'master' ? f.state.head : f.state.developHead;
+    f.write(commit);
+    f.publish({ branch, commit });
+  }
+  const before = JSON.stringify(
+    Array.from(f.state.releases, ([tag, assets]) => [tag, [...assets]]),
+  );
+  const existing = [...f.state.releases.keys()];
+  for (const branch of ['master', 'develop']) {
+    const commit = branch === 'master' ? f.state.head : f.state.developHead;
+    f.write(commit);
+    assert.equal(f.publish({ branch, commit, rustChannel: true }), true);
+    const index = f.index('upgrade-rust-' + branch);
+    const tag =
+      branch === 'master' ? 'upgrade-rust-v2.24.0' : 'upgrade-rust-develop';
+    assert.deepEqual(f.index(tag), index);
+    for (const asset of [...Object.values(index.packages), index.installer]) {
+      assert.ok(asset.url.includes('/releases/download/' + tag + '/'));
+    }
+  }
+  assert.equal(
+    JSON.stringify(
+      existing.map((tag) => [tag, [...f.state.releases.get(tag)]]),
+    ),
+    before,
+  );
+});
+
+test('preview is native-only, uses rust HEAD and leaves earlier downloads and production untouched', (t) => {
+  const f = fixture(t);
+  f.state.rustHead = 'b'.repeat(40);
+  const options = {
+    branch: 'rust',
+    rustChannel: true,
+    commit: f.state.rustHead,
+  };
+  f.write(options.commit);
+  assert.throws(() => f.publish({ ...options, rustChannel: false }));
+  assert.equal(f.state.calls.length, 0);
+  assert.equal(f.publish(options), true);
+  const tag = 'upgrade-rust-preview';
+  const index = f.index(tag);
+  assert.equal(index.channel, 'rust');
+  assert.equal(index.sourceCommit, options.commit);
+  assert.equal(Object.keys(index.packages).length, 11);
+  assert.equal(f.publish({ ...options, buildId: '101-1' }), true);
+  assert.equal(f.index(tag).buildId, '101-1');
+  for (const a of [...Object.values(index.packages), index.installer]) {
+    assert.ok(
+      a.url.startsWith(
+        'https://github.com/whyour/qinglong/releases/download/' + tag + '/',
+      ),
+    );
+    assert.ok(f.state.releases.get(tag).has(path.basename(a.url)));
+  }
+  f.state.rustHead = 'd'.repeat(40);
+  assert.equal(f.publish({ ...options, buildId: '102-1' }), false);
+  assert.equal(f.index(tag).buildId, '101-1');
+  assert.deepEqual([...f.state.releases.keys()], [tag]);
+});
+
+test('partial publish reruns keep the tested build, reject other attempts and channel drift', (t) => {
+  const {
+    buildChannelIndex,
+    verifiedBuildId,
+  } = require('../../scripts/publish-upgrade-bundles.cjs');
+  const { directory, options } = fixture(t);
+  for (const branch of ['master', 'develop', 'rust']) {
+    const source = {
+      ...options,
+      branch,
+      indexes: directory,
+      rustChannel: true,
+    };
+    const env = {
+      GITHUB_RUN_ID: '100',
+      GITHUB_RUN_ATTEMPT: '2',
+      GITHUB_REF: 'refs/heads/' + branch,
+    };
+    const check = () => verifiedBuildId(source, env);
+    const put = (id, patch = {}) => {
+      const { index } = buildChannelIndex({ ...source, buildId: id });
+      fs.writeFileSync(
+        path.join(directory, branch + '.json'),
+        JSON.stringify({ ...index, ...patch }),
+      );
+    };
+    put('100-1');
+    assert.equal(check(), '100-1');
+    put('100-2');
+    assert.equal(check(), '100-2');
+    for (const other of ['100-3', '101-1', '99-1', '100-0']) {
+      put(other);
+      assert.throws(check, /Unexpected upgrade build ID/);
+    }
+    for (const patch of [
+      { channel: 'other' },
+      { buildId: '100-2' },
+      { sourceCommit: 'b'.repeat(40) },
+      { packages: {} },
+    ]) {
+      put('100-1', patch);
+      assert.throws(check);
+    }
+  }
 });

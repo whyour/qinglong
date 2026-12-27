@@ -276,7 +276,7 @@ const Env = () => {
         return (
           <Space size="middle">
             <Tooltip title={isPc ? intl.get('编辑') : ''}>
-              <a onClick={() => editEnv(record, index)}>
+              <a onClick={() => editEnv(record)}>
                 <EditOutlined />
               </a>
             </Tooltip>
@@ -308,7 +308,7 @@ const Env = () => {
                   : ''
               }
             >
-              <a onClick={() => pinOrUnpinEnv(record, index)}>
+              <a onClick={() => pinOrUnpinEnv(record)}>
                 {record.isPinned === 1 ? (
                   <PushpinFilled />
                 ) : (
@@ -447,12 +447,12 @@ const Env = () => {
     setIsModalVisible(true);
   };
 
-  const editEnv = (record: any, index: number) => {
+  const editEnv = (record: any) => {
     setEditedEnv(record);
     setIsModalVisible(true);
   };
 
-  const pinOrUnpinEnv = (record: any, index: number) => {
+  const pinOrUnpinEnv = (record: any) => {
     Modal.confirm({
       title: intl.get('确认操作', {
         operation:

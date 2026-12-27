@@ -1,0 +1,69 @@
+# BuildKit named contexts panel and rustbin are supplied by docker/rust-candidate.hcl.
+# The same verified panel and executable are inputs to the separate upgrade archive.
+FROM panel AS runtime
+USER root
+WORKDIR /
+RUN set -eu; \
+    if [ -f /etc/debian_version ]; then \
+      apt-get update --error-on=any; \
+      mkdir /tmp/cron-cli; cd /tmp/cron-cli; \
+      apt-get download cron; dpkg-deb -x cron_*.deb payload; \
+      install -Dm755 payload/usr/bin/crontab /usr/bin/crontab; \
+      install -Dm644 payload/usr/share/doc/cron/copyright /usr/share/doc/cron/copyright; \
+      install -d -m700 /var/spool/cron/crontabs; \
+      cd /; rm -rf /tmp/cron-cli /var/lib/apt/lists/*; \
+    fi; command -v crontab
+RUN --network=none set -eu; \
+    for data in ip2region/data/ip2region.db ip2region/data/ipv6wry.db; do \
+      mkdir -p "/tmp/panel-assets/$(dirname "$data")"; \
+      cp -L "/ql/node_modules/$data" "/tmp/panel-assets/$data"; \
+      test -s "/tmp/panel-assets/$data"; \
+    done; \
+    cp -RL /ql/node_modules/undici /ql/node_modules/nodemailer /tmp/panel-assets/; \
+    cp /ql/.env.example /tmp/candidate-env; mv /ql/static/dist /tmp/panel-ui; \
+    find /ql -mindepth 1 -maxdepth 1 ! -name python-base ! -name data -exec rm -rf {} +; \
+    mv /tmp/candidate-env /ql/.env; mkdir -p /ql/static; mv /tmp/panel-ui /ql/static/dist; \
+    mv /tmp/panel-assets /ql/node_modules; \
+    rm -rf /usr/local/lib/node_modules/pm2 /usr/local/bin/pm2*; \
+    test -s /ql/static/dist/index.html; test -x /usr/local/bin/node || test -x /usr/bin/node
+
+# Compact the image only. The verified upgrade tree keeps its original files.
+RUN --network=none --mount=type=bind,source=docker/compact-ui.py,target=/tmp/compact-ui.py python3 -I /tmp/compact-ui.py /ql/static/dist
+
+# Flatten the filtered filesystem so PM2 and the Node backend are absent from all layers.
+FROM scratch
+COPY --from=runtime / /
+WORKDIR /ql
+COPY --chmod=0755 docker/docker-entrypoint.sh docker/
+COPY shell/ shell/
+COPY sample/ sample/
+COPY cli/src/internal/maintenance/ cli/src/internal/maintenance/
+COPY back/shared/managedExit.cjs back/shared/
+COPY back/cron/settlement/exitReceipt.cjs back/cron/settlement/
+COPY tsconfig.json version.yaml package.json pnpm-lock.yaml LICENSE ./
+COPY --from=rustbin --chmod=0755 /qinglong-server bin/qinglong-server
+ARG SOURCE_COMMIT
+ARG PANEL_HOME
+ARG PANEL_USER
+LABEL org.opencontainers.image.revision=$SOURCE_COMMIT ql.ui.revision=$SOURCE_COMMIT ql.role=rust
+ENV QL_DIR=/ql QL_BRANCH=develop QL_CONTAINER=true NODE_ENV=production \
+    QL_USER=$PANEL_USER QL_HOME=$PANEL_HOME HOME=$PANEL_HOME LANG=C.UTF-8 SHELL=/bin/bash \
+    PNPM_HOME=/ql/data/dep_cache/node PYTHON_HOME=/ql/data/dep_cache/python3 \
+    PYTHONUSERBASE=/ql/data/dep_cache/python3 NODE_PATH=/usr/local/bin:/usr/local/lib/node_modules \
+    QL_RUST_PANEL=1 QL_SCHEDULER=node QL_RUST_BIN=/ql/bin/qinglong-server \
+    QL_EXPERIMENTAL_SCRIPT_TASK=/usr/local/bin/task
+ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PNPM_HOME:$PYTHON_HOME/bin:$HOME/bin \
+    PIP_CACHE_DIR=$PYTHON_HOME/pip \
+    PYTHONPATH=$PYTHON_HOME:$PYTHON_HOME/lib/python3.11:$PYTHON_HOME/lib/python3.11/site-packages:/ql/python-base/lib/python3.11/site-packages
+RUN --network=none set -eu; chmod +x shell/*.sh; \
+    ln -s qinglong-server /ql/bin/qinglong-runtime-shadow; \
+    test -x /usr/local/bin/task; test -x /usr/local/bin/ql; \
+    test ! -e /ql/static/build; ! command -v pm2; \
+    node -e "require('./sample/notify.js'); require('nodemailer')"; \
+    python3 -c 'import requests'; \
+    test -x "$QL_RUST_BIN"; test -s /ql/static/dist/index.html
+VOLUME ["/ql/data"]
+EXPOSE 5700
+HEALTHCHECK --start-period=15s --start-interval=5s --interval=30s --timeout=2s --retries=3 \
+    CMD ["/ql/bin/qinglong-server", "--healthcheck"]
+ENTRYPOINT ["/bin/bash", "/ql/docker/docker-entrypoint.sh"]

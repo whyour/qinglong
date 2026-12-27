@@ -515,61 +515,18 @@ test('environment recovery uses only the exact retired package and never overwri
   );
 });
 
-test('npm publication consumes the exact archive whose isolated installation passed', () => {
-  const yaml = require('js-yaml');
-  const sync = require('node:fs');
-  const workflow = yaml.load(
-    sync.readFileSync('.github/workflows/build-docker-image.yml', 'utf8'),
-  );
-  const verify = workflow.jobs['verify-npm-package'];
-  assert.deepEqual(verify.needs, [
-    'build-static',
-    'build-npm-migration-bundle',
-  ]);
-  assert.ok(
-    verify.steps.some(
-      (step) => step.with?.name === 'npm-migration-bundle-${{ github.sha }}',
-    ),
-  );
-  const migration = workflow.jobs['build-npm-migration-bundle'];
-  assert.equal(migration.needs, 'build-debian');
-  assert.ok(
-    migration.steps.some((step) =>
-      /Dockerfile.upgrade-bundle/.test(step.run || ''),
-    ),
-  );
-  assert.ok(
-    !migration.steps.some((step) =>
-      /publish-upgrade-bundles/.test(step.run || ''),
-    ),
-  );
-  assert.deepEqual(verify.strategy.matrix.node, ['20.18.1', '24']);
-  assert.match(verify.container, /node:.*bookworm/);
-  const tools = verify.steps.find(
-    (step) => step.name === 'Install isolated service test tools',
-  );
-  assert.match(
-    tools.run,
-    /npm install --global --prefix \/usr\/local.*pm2@6\.0\.14/,
-  );
-  const service = verify.steps.find(
-    (step) => step.name === 'Install and upgrade the exact npm archive',
-  );
-  assert.equal(service.env.QL_PANEL_TEST_PM2, '/usr/local/bin/pm2');
-  assert.ok(workflow.jobs.publish.needs.includes('verify-npm-package'));
-  const download = workflow.jobs.publish.steps.find((step) =>
-    step.uses?.startsWith('actions/download-artifact@'),
-  );
-  assert.equal(download.with.name, 'qinglong-npm-${{ github.sha }}');
-  const publication = workflow.jobs.publish.steps.find(
-    (step) => step.name === 'Publish npm package with OIDC',
-  );
-  assert.match(publication.run, /npm publish "\.\/\$archive" --ignore-scripts/);
-  assert.ok(
-    !workflow.jobs.publish.steps.some((step) =>
-      /pnpm build/.test(step.run || ''),
-    ),
-  );
+test('non-container npm installation remains available without an automatic panel publication', () => {
+  const pkg = require('../../package.json');
+  for (const file of [
+    'shell/start.sh',
+    'shell/start-simplify.sh',
+    'shell/panel-service.sh',
+    'shell/panel-update.sh',
+    'shell/panel-token.sh',
+  ]) {
+    assert.ok(pkg.files.includes(file), file);
+    assert.ok(require('node:fs').existsSync(file));
+  }
 });
 
 for (const scenario of [

@@ -1,0 +1,605 @@
+//! Resume only completed ranges. The same exclusive upgrade lock protects
+//! the cache across worker restarts. Never trust cached data at activation.
+use super::{Job, Result, protocol, receive, regular, snapshot, transfer_error};
+use crate::panel::upgrade::lock;
+use std::{
+    fs,
+    io::{self, Read, Seek, Write},
+    path::Path,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+// A 1 MiB range cannot complete on an 8 KiB/s link in a 120s slice.
+const CHUNK: u64 = 512 << 10;
+const WIDTH: usize = 3;
+const INVALID: &str = "升级包分段响应不匹配，已停止下载";
+const TIMEOUT: &str = "下载超时，已保留完整分段，请重试";
+const INTERRUPTED: &str = "下载连接中断，已保留完整分段，请重试";
+
+// Older curl builds do not implement %header{...}. Keep headers in memory,
+// never in logs or the cache (redirects can include temporary credentials).
+fn final_range(headers: &[u8]) -> Result<Option<&str>> {
+    let mut value = None;
+    for line in headers.rsplit(|&b| b == b'\n') {
+        if line.starts_with(b"HTTP/") {
+            return Ok(value);
+        }
+        if let Some((name, rest)) = line.split_at_checked(b"Content-Range:".len())
+            && name.eq_ignore_ascii_case(b"Content-Range:")
+        {
+            if value.is_some() {
+                return Err(INVALID.into());
+            }
+            value = Some(std::str::from_utf8(rest).map_err(|_| INVALID)?.trim());
+        }
+    }
+    Ok(None)
+}
+
+#[test]
+fn range_metadata_belongs_to_the_last_response() {
+    let redirect =
+        b"HTTP/1.1 302 Found\r\nContent-Range: bytes 0-2/6\r\n\r\nHTTP/1.1 200 OK\r\n\r\n";
+    assert_eq!(final_range(redirect).unwrap(), None);
+    assert_eq!(
+        final_range(b"HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 3-5/6\r\n\r\n").unwrap(),
+        Some("bytes 3-5/6")
+    );
+    assert!(final_range(b"HTTP/1.1 206\r\ncontent-range: a\r\nContent-Range: b\r\n\r\n").is_err());
+}
+
+// Each retry owns the same verified prefix. Only finished segments are
+// published to the on-disk cache and counted in the status response.
+struct Segment {
+    start: u64,
+    prefix: Option<tempfile::NamedTempFile>,
+    stalls: u8,
+}
+
+enum Transfer {
+    Complete,
+    Retry,
+    NoRanges,
+}
+
+struct Window {
+    width: usize,
+    clean: u8,
+    previous_rate: u64,
+}
+
+impl Window {
+    fn new() -> Self {
+        Self {
+            width: 1,
+            clean: 0,
+            previous_rate: 0,
+        }
+    }
+
+    fn observe(&mut self, bytes: u64, elapsed: Duration, interrupted: bool) {
+        let rate = bytes.saturating_mul(1000) / (elapsed.as_millis() as u64).max(1);
+        let regression = self.width > 1 && rate < self.previous_rate / 2;
+        self.previous_rate = rate;
+        if interrupted || regression {
+            self.width = 1;
+            self.clean = 0;
+            return;
+        }
+        // Allow two streams on a steady slow link. Only probe a third
+        // when both workers are well above the per-range time budget.
+        self.clean = self.clean.saturating_add(1);
+        let fast = rate >= 32 * 1024 * self.width as u64;
+        if fast || (self.width == 1 && self.clean >= 2) {
+            self.width = (self.width + 1).min(WIDTH);
+            self.clean = 0;
+        }
+    }
+}
+
+struct Package<'a> {
+    url: &'a str,
+    cache: &'a Path,
+    size: u64,
+    until: Instant,
+}
+
+impl Package<'_> {
+    fn seconds(&self) -> Result<u64> {
+        let n = self
+            .until
+            .saturating_duration_since(Instant::now())
+            .as_secs();
+        if n == 0 {
+            return Err(TIMEOUT.into());
+        }
+        Ok(n)
+    }
+    fn length(&self, start: u64) -> u64 {
+        (self.size - start).min(CHUNK)
+    }
+    fn range(&self, part: &mut Segment) -> Result<Transfer> {
+        let start = part.start;
+        let n = self.length(start);
+        let end = start + n - 1;
+        let to = self.cache.join(start.to_string());
+        let prefix = match &part.prefix {
+            Some(tmp) => tmp.as_file().metadata()?.len(),
+            None => 0,
+        };
+        let span = format!("{}-{end}", start + prefix);
+        let piece = tempfile::NamedTempFile::new_in(self.cache)?;
+        let mut cmd = Command::new("curl");
+        cmd.args([
+            "--disable",
+            "--globoff",
+            "--http1.1",
+            "--silent",
+            "--fail",
+            "--location",
+            "--proto",
+            protocol(self.url)?,
+            "--proto-redir",
+            "=https",
+            "--user-agent",
+            "qinglong-server",
+            "--connect-timeout",
+            "30",
+            "--max-time",
+            &self.seconds()?.min(120).to_string(),
+            "--speed-limit",
+            "1024",
+            "--speed-time",
+            "90",
+            "--max-filesize",
+            &(n - prefix).to_string(),
+            "--range",
+            &span,
+            "--dump-header",
+            "-",
+            "--write-out",
+            "%{http_code}",
+            "--output",
+        ])
+        .arg(piece.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        let out = if super::asset::delivery_url(self.url) {
+            let mut child = cmd.args(["--config", "-"]).stdin(Stdio::piped()).spawn()?;
+            let sent = writeln!(child.stdin.take().unwrap(), "url = \"{}\"", self.url);
+            let out = child.wait_with_output()?;
+            sent?;
+            out
+        } else {
+            cmd.args(["--url", self.url])
+                .stdin(Stdio::null())
+                .output()?
+        };
+        let (headers, status) = out.stdout.split_last_chunk::<3>().ok_or(INVALID)?;
+        let range = final_range(headers)?;
+        if status == b"200"
+            && range.is_none()
+            && (out.status.success() || out.status.code() == Some(63))
+        {
+            return Ok(Transfer::NoRanges);
+        }
+        let received = piece.as_file().metadata()?.len();
+        let expected = format!("bytes {span}/{}", self.size);
+        let exact = status == b"206" && range == Some(expected.as_str());
+        if !out.status.success() {
+            if super::interrupted(out.status.code()) {
+                if received > 0 && (!exact || received >= n - prefix) {
+                    return Err(INVALID.into());
+                }
+                // Count consecutive stalls, not successful short reads.
+                // Require material progress to reset the counter. The
+                // shared package deadline still bounds all attempts.
+                if received >= 32 * 1024 {
+                    part.stalls = 0;
+                } else {
+                    part.stalls += 1;
+                }
+                if part.stalls >= 3 {
+                    return Err(if out.status.code() == Some(28) {
+                        TIMEOUT
+                    } else {
+                        INTERRUPTED
+                    }
+                    .into());
+                }
+                if received > 0 {
+                    if let Some(tmp) = &mut part.prefix {
+                        io::copy(&mut piece.as_file(), tmp.as_file_mut())?;
+                    } else {
+                        // curl wrote through a separate file descriptor.
+                        let mut piece = piece;
+                        piece.as_file_mut().seek(io::SeekFrom::End(0))?;
+                        part.prefix = Some(piece);
+                    }
+                }
+                return Ok(Transfer::Retry);
+            }
+            return Err(transfer_error(out.status.code(), false));
+        }
+        if !exact || received != n - prefix {
+            return Err(INVALID.into());
+        }
+        if let Some(mut tmp) = part.prefix.take() {
+            io::copy(&mut piece.as_file(), tmp.as_file_mut())?;
+            tmp.persist(&to)?;
+        } else {
+            piece.persist(&to)?;
+        }
+        Ok(Transfer::Complete)
+    }
+    fn collect(
+        &self,
+        job: &mut Job,
+        mut fallback: Option<impl FnOnce() -> Result<String>>,
+    ) -> Result<bool> {
+        let mut alternate = None;
+        let mut missing = std::collections::VecDeque::new();
+        let mut done = 0;
+        for start in (0..self.size).step_by(CHUNK as usize) {
+            let path = self.cache.join(start.to_string());
+            if path.try_exists()? && regular(&path)?.metadata()?.len() == self.length(start) {
+                done += self.length(start);
+            } else {
+                missing.push_back(Segment {
+                    start,
+                    prefix: None,
+                    stalls: 0,
+                });
+            }
+        }
+        job.progress(done, self.size)?;
+        let mut window = Window::new();
+        let mut probing = true;
+        while !missing.is_empty() {
+            let mut batch: Vec<_> = missing.drain(..window.width.min(missing.len())).collect();
+            let started = Instant::now();
+            // Join every started worker, even if a sibling failed or a
+            // later spawn was refused. No worker can commit after settlement.
+            let source = Package {
+                url: alternate.as_deref().unwrap_or(self.url),
+                ..*self
+            };
+            let source = &source;
+            let results = std::thread::scope(|scope| {
+                let workers: Vec<_> = batch
+                    .iter_mut()
+                    .map(|part| {
+                        std::thread::Builder::new().spawn_scoped(scope, move || source.range(part))
+                    })
+                    .collect();
+                workers
+                    .into_iter()
+                    .map(|worker| -> Result<Transfer> {
+                        worker?.join().map_err(|_| "download worker interrupted")?
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let mut failure = None;
+            let mut received = 0;
+            let mut retry = false;
+            let mut stalled = false;
+            for (part, outcome) in batch.into_iter().zip(results) {
+                match outcome {
+                    Ok(Transfer::Complete) => received += self.length(part.start),
+                    Ok(Transfer::Retry) => {
+                        retry = true;
+                        stalled |= part.stalls > 0;
+                        missing.push_front(part);
+                    }
+                    Ok(Transfer::NoRanges) if probing && alternate.is_none() => return Ok(false),
+                    Ok(Transfer::NoRanges) => {
+                        failure.get_or_insert_with(|| INVALID.into());
+                    }
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
+                }
+            }
+            if received > 0 {
+                done += received;
+                job.progress(done, self.size)?;
+                probing = false;
+            }
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            // Only change sources after all siblings have settled. Keep the
+            // same deadline, prefixes and stall counts across the handoff.
+            if stalled && let Some(resolve) = fallback.take() {
+                alternate = Some(resolve()?);
+                eprintln!("Upgrade transport interrupted, resuming via the official release API");
+            }
+            window.observe(received, started.elapsed(), retry);
+        }
+        Ok(true)
+    }
+}
+
+// Open at most one cached part at a time, including on low-fd systems.
+struct Parts<'a> {
+    dir: &'a Path,
+    next: u64,
+    size: u64,
+    part: Option<fs::File>,
+}
+impl Read for Parts<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if let Some(p) = &mut self.part {
+                let n = p.read(buf)?;
+                if n != 0 {
+                    return Ok(n);
+                }
+                self.part = None;
+            }
+            if self.next >= self.size {
+                return Ok(0);
+            }
+            self.part =
+                Some(regular(&self.dir.join(self.next.to_string())).map_err(io::Error::other)?);
+            self.next += CHUNK;
+        }
+    }
+}
+
+pub(super) fn download(
+    url: &str,
+    file: &Path,
+    size: u64,
+    hash: &str,
+    official: bool,
+    job: &mut Job,
+) -> Result<()> {
+    let until = Instant::now() + Duration::from_secs((size / 8192).clamp(600, 7200));
+    // Only a single validated SHA-256 namespace can occupy disk. The worker
+    // owns this private cache; it never accepts file names from a response.
+    let root = job.root.join(".tmp/upgrade-parts");
+    lock::ensure(&root)?;
+    let cache = root.join(hash);
+    for item in fs::read_dir(&root)? {
+        let p = item?;
+        let name = p.file_name();
+        if name.len() == 64
+            && name.as_encoded_bytes().iter().all(u8::is_ascii_hexdigit)
+            && p.path() != cache
+            && p.file_type()?.is_dir()
+        {
+            fs::remove_dir_all(p.path())?;
+        }
+    }
+    lock::ensure(&cache)?;
+    let package = Package {
+        url,
+        cache: &cache,
+        size,
+        until,
+    };
+    let fallback = official.then_some(|| super::asset::resolve(url, size, hash, until));
+    let actual = if (size > CHUNK || official) && package.collect(job, fallback)? {
+        snapshot(
+            Parts {
+                dir: &cache,
+                next: 0,
+                size,
+                part: None,
+            },
+            file,
+            size,
+            None,
+        )?
+    } else {
+        receive(
+            url,
+            file,
+            size,
+            Some(job),
+            package.seconds()?,
+            "Accept: */*",
+        )?
+    };
+    fs::remove_dir_all(&cache)?;
+    if actual != hash || file.metadata()?.len() != size {
+        return Err("升级包校验失败，请重新检查更新".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn interrupted_response_resumes_only_the_matching_suffix() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/asset", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for (first, data) in [(0, "ab"), (2, "cd"), (4, "ef")] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = BufReader::new(&stream)
+                .lines()
+                .map(|line| line.unwrap())
+                .take_while(|s| !s.is_empty())
+                .collect::<Vec<_>>();
+            assert!(
+                request
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(&format!("range: bytes={first}-5")))
+            );
+            write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {first}-5/6\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",6-first).unwrap();
+        }
+    });
+    let cache = tempfile::tempdir().unwrap();
+    let package = Package {
+        url: &url,
+        cache: cache.path(),
+        size: 6,
+        until: Instant::now() + Duration::from_secs(10),
+    };
+    let mut part = Segment {
+        start: 0,
+        prefix: None,
+        stalls: 0,
+    };
+    for expected in [b"ab".as_slice(), b"abcd".as_slice()] {
+        assert!(matches!(package.range(&mut part).unwrap(), Transfer::Retry));
+        assert!(!cache.path().join("0").exists());
+        assert_eq!(
+            fs::read(part.prefix.as_ref().unwrap().path()).unwrap(),
+            expected
+        );
+    }
+    assert!(matches!(
+        package.range(&mut part).unwrap(),
+        Transfer::Complete
+    ));
+    server.join().unwrap();
+    assert_eq!(fs::read(cache.path().join("0")).unwrap(), b"abcdef");
+}
+
+#[test]
+fn concurrency_recovers_gradually_and_shrinks_on_loss_or_throughput_collapse() {
+    let mut w = Window::new();
+    let fast = Duration::from_secs(1);
+    let slow = Duration::from_secs(64);
+    w.observe(CHUNK, slow, false);
+    assert_eq!(w.width, 1);
+    w.observe(CHUNK, slow, false);
+    assert_eq!(w.width, 2);
+    w.observe(CHUNK * 2, slow, false);
+    assert_eq!(w.width, 2);
+    w.observe(CHUNK * 2, fast, false);
+    assert_eq!(w.width, 3);
+    w.observe(CHUNK * 3, fast, false);
+    assert_eq!(w.width, 3);
+    w.observe(CHUNK * 3, slow, false);
+    assert_eq!(w.width, 1);
+    w.observe(CHUNK, fast, false);
+    w.observe(CHUNK, fast, true);
+    assert_eq!(w.width, 1);
+}
+
+#[test]
+fn failed_range_settles_successful_sibling_before_reporting_and_resumes_only_the_gap() {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/asset", listener.local_addr().unwrap());
+    let size = CHUNK * 2 + 127;
+    let server = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        for turn in 0..4 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let range = BufReader::new(&stream)
+                .lines()
+                .map(|x| x.unwrap().to_ascii_lowercase())
+                .take_while(|s| !s.is_empty())
+                .find_map(|s| s.strip_prefix("range: bytes=").map(str::to_owned))
+                .unwrap();
+            let (start, end) = range.split_once('-').unwrap();
+            let start: u64 = start.parse().unwrap();
+            let length = end.parse::<u64>().unwrap() - start + 1;
+            requests.push(start);
+            if start == CHUNK && turn < 3 {
+                write!(
+                    stream,
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            } else {
+                write!(stream,"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {range}/{size}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n").unwrap();
+                stream.write_all(&vec![7; length as usize]).unwrap();
+            }
+        }
+        requests
+    });
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join(".tmp")).unwrap();
+    let mut job = Job {
+        root: root.path().to_owned(),
+        state: serde_json::json!({}),
+    };
+    let package = Package {
+        url: &url,
+        cache: cache.path(),
+        size,
+        until: Instant::now() + Duration::from_secs(18),
+    };
+    assert!(
+        package
+            .collect(
+                &mut job,
+                Some(|| panic!("HTTP rejection must not switch sources"))
+            )
+            .is_err()
+    );
+    let recorded: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.path().join(super::super::super::JOB)).unwrap())
+            .unwrap();
+    assert_eq!(recorded["downloadedBytes"], CHUNK + 127);
+    assert!(!cache.path().join(CHUNK.to_string()).exists());
+    assert!(
+        package
+            .collect(
+                &mut job,
+                Some(|| panic!("HTTP rejection must not switch sources"))
+            )
+            .unwrap()
+    );
+    assert_eq!(job.state["downloadedBytes"], size);
+    let mut starts = server.join().unwrap();
+    assert_eq!(starts.pop(), Some(CHUNK));
+    starts.sort_unstable();
+    assert_eq!(starts, [0, CHUNK, 2 * CHUNK]);
+}
+
+#[test]
+fn transport_stall_switches_once_and_keeps_the_matching_prefix() -> Result<()> {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let server = std::thread::spawn(move || {
+        for (path, start, body) in [
+            ("/direct", 0, "ab"),
+            ("/backup", 2, "c"),
+            ("/backup", 3, "def"),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = BufReader::new(&stream)
+                .lines()
+                .map(|s| s.unwrap())
+                .take_while(|s| !s.is_empty())
+                .collect::<Vec<_>>();
+            assert!(request[0].starts_with(&format!("GET {path} ")));
+            assert!(
+                request
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(&format!("range: bytes={start}-5")))
+            );
+            write!(stream,"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-5/6\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",6-start).unwrap();
+        }
+    });
+    let root = tempfile::tempdir()?;
+    let cache = tempfile::tempdir()?;
+    fs::create_dir(root.path().join(".tmp"))?;
+    let mut job = Job {
+        root: root.path().to_owned(),
+        state: serde_json::json!({}),
+    };
+    let package = Package {
+        url: &format!("{url}/direct"),
+        cache: cache.path(),
+        size: 6,
+        until: Instant::now() + Duration::from_secs(10),
+    };
+    assert!(package.collect(&mut job, Some(|| Ok(format!("{url}/backup"))))?);
+    server.join().unwrap();
+    assert_eq!(job.state["downloadedBytes"], 6);
+    assert_eq!(fs::read(cache.path().join("0"))?, b"abcdef");
+    Ok(())
+}

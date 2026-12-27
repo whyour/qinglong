@@ -117,7 +117,7 @@ pnpm start
 
 Open your browser and visit <http://127.0.0.1:8000>. The development server proxies API requests to the backend on port 5700.
 
-The backend starts with `ts-node/register/transpile-only`, skipping type checking during development, and restarts automatically after source changes. Run `pnpm build:back` for full type checking. `[boot:timing]` logs report startup stages. Development builds skip gzip generation; production builds retain gzip compression. Keep frontend caches and the `data` directory during normal development to avoid rebuilding dependencies, initializing the database and generating certificates on each start.
+`pnpm start` builds the Rust backend in Linux using the local Docker engine and restarts it on source changes. Development data lives in a dedicated Docker volume per checkout. The first run downloads the build images and dependencies. Use `pnpm start:legacy` for the old Node development server. See the [development guide](server/README.md).
 
 ## Links
 

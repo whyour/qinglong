@@ -161,4 +161,15 @@ The before phase verifies live nginx/crond, creates a minute-scheduled task and 
 
 ## Remote OpenAPI CRUD gate
 
+On Linux the native regression job starts the Rust server on a dynamically assigned loopback port with fresh data and a private CLI configuration. Run from a disposable checkout with Rust, Node.js, and Python 3 installed.
+
+```sh
+pnpm build:back
+npm ci --prefix cli --ignore-scripts --no-audit --no-fund
+npm run build --prefix cli
+python3 -B test/runtime/cli.py server/target/release/qinglong-server
+```
+
+The fixture reads the route catalogue from the compiled CLI and verifies that protected routes reject unauthenticated requests. The five public entries are excluded from that count. Authenticated CRUD and secret rotation exercise the data path separately. The CLI workflow runs the legacy Node API and loader checks separately. To repeat those checks after building the CLI, run `node --test cli/test/legacy/*.test.cjs cli/test/linux/entrypoints.test.cjs` from the full source tree. The original container gate remains available below.
+
 `openapi.cjs` requires a separate fresh official panel and `QL_PANEL_INTEGRATION=1`; it refuses initialized panels. Mount cli read-only at /candidate/cli, run the official image without published ports or production data, then execute `docker exec -e QL_PANEL_INTEGRATION=1 <container> node /candidate/cli/test/linux/openapi.cjs`. It creates temporary owner/application credentials without printing them and verifies task/subscription/app/env CRUD, app secret rotation, script/config writes and reads, and log/dependency reads through the npm bundle. It does not execute system updates, data import, real dependency installation or every dashboard/user mutation. Always remove the disposable container and anonymous volumes with `docker rm -fv <container>`.

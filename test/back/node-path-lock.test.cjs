@@ -180,3 +180,14 @@ test('refresh leaves the caller file descriptor and umask unchanged', (t) => {
   assert.equal(fs.readFileSync(sentinel, 'utf8'), 'preserved');
   assert.equal(fs.readFileSync(mask, 'utf8').trim(), '0022');
 });
+
+test('standalone pnpm without Node still resolves the global path', (t) => {
+  const f = fixture(t);
+  fs.unlinkSync(path.join(f.bin, 'node'));
+  fs.writeFileSync(path.join(f.bin, 'sleep'), '#!/bin/bash\nexit 0\n', {
+    mode: 0o755,
+  });
+  check(f.run({ PATH: f.bin, LOOKUP_DELAY: '0' }));
+  assert.equal(f.count(), 1);
+  assert.equal(fs.existsSync(f.cache), false);
+});

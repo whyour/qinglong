@@ -324,7 +324,8 @@ export async function suite(env) {
           if (labels.has('已关闭')) break;
           await scrollProviders(1);
         }
-        assert.equal(labels.size, 26, 'notification provider count');
+        assert.equal(labels.size, 27, 'notification provider count');
+        assert(labels.has('喵Push'), 'MeowPush option is absent');
         await dismissPicker();
         for (const label of labels) {
           await chooseProvider(c, label, label === 'Gotify' ? -1 : 1);
@@ -666,14 +667,11 @@ export async function suite(env) {
       'other / English and Chinese language switch across reload',
       async () => {
         await tab('其他设置');
-        const c = pane().getByRole('combobox', { name: '语言' });
+        const c = field('语言').getByRole('combobox');
         await select(c, 'English');
         await p.getByRole('tab', { name: /Security/i }).waitFor();
         await tab('Other Settings');
-        await select(
-          pane().getByRole('combobox', { name: /Language/i }),
-          '简体中文',
-        );
+        await select(field(/Language/i).getByRole('combobox'), '简体中文');
         await p.getByRole('tab', { name: '安全设置' }).waitFor();
       },
     );
@@ -710,7 +708,7 @@ export async function suite(env) {
       },
     );
     await set(
-      'system log / date picker, editor navigation and clear synthetic logs',
+      'system log / date picker, editor navigation and clear panel logs',
       async () => {
         await tab('系统日志');
         await activate(button('vertical-align-top'));

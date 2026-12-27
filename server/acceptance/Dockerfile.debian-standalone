@@ -1,0 +1,27 @@
+# Apply only to the already assembled Debian standalone panel.
+# Use the authenticated Debian index in a throwaway stage. Do not copy the
+# daemon, package lists, default system jobs or setgid permissions into the panel.
+ARG PANEL_IMAGE
+FROM ${PANEL_IMAGE} AS tools
+RUN set -eu; \
+    test -x /usr/local/bin/task; \
+    test -x /ql/bin/qinglong-runtime-shadow; \
+    apt-get update --error-on=any; \
+    mkdir -p /tmp/cli; \
+    cd /tmp/cli; \
+    apt-get download cron; \
+    dpkg-deb -x cron_*.deb payload; \
+    install -Dm755 payload/usr/bin/crontab /out/usr/bin/crontab; \
+    install -Dm644 payload/usr/share/doc/cron/copyright /out/usr/share/doc/cron/copyright; \
+    install -d -m700 /out/var/spool/cron/crontabs; \
+    dpkg-deb -f cron_*.deb Version >/out/usr/share/doc/cron/version; \
+    sha256sum cron_*.deb >/out/usr/share/doc/cron/package.sha256
+
+FROM ${PANEL_IMAGE}
+COPY --from=tools /out/ /
+ENV QL_EXPERIMENTAL_SCRIPT_TASK=/usr/local/bin/task
+RUN set -eu; \
+    test -x "$QL_EXPERIMENTAL_SCRIPT_TASK"; \
+    test "$(id -u)" = 0; \
+    test -d /var/spool/cron/crontabs; \
+    (crontab -l 2>&1 || true) | grep -F 'no crontab for root'

@@ -1,4 +1,6 @@
 const fs = require('node:fs/promises');
+const { execFileSync } = require('node:child_process');
+const assert = require('node:assert/strict');
 const path = require('node:path');
 const tar = require('tar/core');
 const bundle = require('../cli/src/internal/maintenance/platformBundle.cjs');
@@ -19,6 +21,40 @@ async function normalizeModes(directory) {
   }
 }
 
+async function checkScriptModules(source) {
+  for (const name of [
+    'nodemailer',
+    'undici',
+    'dayjs',
+    'lodash',
+    'cron-parser',
+    'dotenv',
+    'uuid',
+    'js-yaml',
+    'sqlite3',
+  ]) {
+    const mod = path.join(source, 'node_modules', name);
+    await fs.access(path.join(mod, 'package.json'));
+    require(mod);
+  }
+  for (const db of ['ip2region.db', 'ipv6wry.db']) {
+    assert.ok(
+      (await fs.stat(path.join(source, 'node_modules/ip2region/data', db)))
+        .size > 0,
+    );
+  }
+  for (const name of [
+    'back',
+    'node_modules/sqlite3/vendor',
+    'node_modules/sqlite3/src',
+    'node_modules/pm2',
+    'node_modules/sequelize',
+    'node_modules/@grpc',
+  ]) {
+    await assert.rejects(fs.lstat(path.join(source, name)), { code: 'ENOENT' });
+  }
+}
+
 async function buildBundle(root, output) {
   root = path.resolve(root);
   output = path.resolve(output);
@@ -26,7 +62,8 @@ async function buildBundle(root, output) {
   if (process.platform !== 'linux')
     throw new Error('Release bundles must be built and probed on Linux');
   const build = await verifyUpgrade(root, path.join(root, 'static'));
-  await bundle.smokeDependencies(root);
+  assert.equal(build.panel, 'rust');
+  await checkScriptModules(root);
   await fs.mkdir(output, { recursive: true });
   const workspace = await fs.mkdtemp(path.join(output, '.bundle-'));
   try {
@@ -34,17 +71,16 @@ async function buildBundle(root, output) {
     const source = path.join(payload, 'source'),
       staticRoot = path.join(payload, 'static');
     await fs.mkdir(source, { recursive: true });
-    const excluded = new Set([
-      '.git',
-      '.tmp',
-      '.env',
-      'data',
-      'static',
-      'output',
-      'node_modules',
-    ]);
-    for (const name of await fs.readdir(root)) {
-      if (excluded.has(name)) continue;
+    // Never include the mutable volume, the Python prefix, repo or a second ELF.
+    for (const name of [
+      'shell',
+      'sample',
+      'tsconfig.json',
+      'package.json',
+      'pnpm-lock.yaml',
+      'version.yaml',
+      'LICENSE',
+    ]) {
       await fs.cp(path.join(root, name), path.join(source, name), {
         recursive: true,
         verbatimSymlinks: true,
@@ -63,6 +99,7 @@ async function buildBundle(root, output) {
     await normalizeModes(staticRoot);
     const manifest = {
       format: 2,
+      panel: 'rust',
       sourceCommit: build.sourceCommit,
       version: JSON.parse(
         await fs.readFile(path.join(root, 'package.json'), 'utf8'),
@@ -109,9 +146,43 @@ async function buildBundle(root, output) {
       static: path.join(roundtrip, 'qinglong/static'),
     };
     await bundle.verifyPayload(extracted, manifest, target);
-    await verifyUpgrade(extracted.source, extracted.static);
-    await bundle.smokeDependencies(extracted.source);
-    console.log('Archived production dependencies and SQLite verified');
+    const archived = await verifyUpgrade(extracted.source, extracted.static);
+    let rustUpgrade;
+    const native = 'build/qinglong-runtime-shadow';
+    {
+      // The uploaded artifact must run after tar round-trip, with the
+      // same script runtime, target and SQLite engine.
+      const key = bundle.targetKey(target);
+      assert.deepEqual(archived.rustUpgrade, {
+        format: 1,
+        node: process.version,
+        napi: Number(process.versions.napi),
+        nodeSha256: bundle.sha256(await fs.readFile(process.execPath)),
+      });
+      assert.equal(archived.sourceCommit, build.sourceCommit);
+      assert.equal(archived.files[native], build.files[native]);
+      const probe = JSON.parse(
+        execFileSync(path.join(extracted.static, native), ['--upgrade-probe'], {
+          timeout: 30000,
+          encoding: 'utf8',
+        }),
+      );
+      assert.deepEqual(probe, {
+        format: 1,
+        sourceCommit: build.sourceCommit,
+        target: key,
+        sqlite: 42,
+        slot: 2208988860000,
+      });
+      rustUpgrade = {
+        ...archived.rustUpgrade,
+        target: key,
+        sourceCommit: build.sourceCommit,
+        backendSha256: archived.files[native],
+      };
+    }
+    await checkScriptModules(extracted.source);
+    console.log('Archived script dependencies and native SQLite verified');
     const bytes = await fs.readFile(path.join(output, filename));
     const record = {
       format: 2,
@@ -120,6 +191,7 @@ async function buildBundle(root, output) {
       target: bundle.targetKey(target),
       filename,
       baseImage: process.env.QL_BUNDLE_BASE_IMAGE,
+      ...(rustUpgrade && { rustUpgrade }),
       size: bytes.length,
       sha256: bundle.sha256(bytes),
     };
@@ -133,7 +205,7 @@ async function buildBundle(root, output) {
     await fs.rm(workspace, { recursive: true, force: true });
   }
 }
-module.exports = { buildBundle, normalizeModes };
+module.exports = { buildBundle, normalizeModes, checkScriptModules };
 if (require.main === module)
   buildBundle(process.argv[2] || '/ql', process.argv[3] || '/out').catch(
     (e) => {

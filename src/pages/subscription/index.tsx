@@ -135,6 +135,7 @@ const Subscription = () => {
       dataIndex: 'status',
       width: 110,
       filters: [
+        { text: intl.get('待核对'), value: -1 },
         {
           text: intl.get('运行中'),
           value: 0,
@@ -149,40 +150,47 @@ const Subscription = () => {
         },
       ],
       onFilter: (value: number, record: any) => {
+        if (record.recovery) return value === -1;
         if (record.is_disabled && record.status !== 0) {
           return value === 2;
         } else {
           return record.status === value;
         }
       },
-      render: (text: string, record: any) => (
-        <>
-          {(!record.is_disabled ||
-            record.status !== SubscriptionStatus.idle) && (
-            <>
-              {record.status === SubscriptionStatus.idle && (
-                <Tag icon={<ClockCircleOutlined />} color="default">
-                  {intl.get('空闲中')}
-                </Tag>
-              )}
-              {record.status === SubscriptionStatus.running && (
-                <Tag
-                  icon={<Loading3QuartersOutlined spin />}
-                  color="processing"
-                >
-                  {intl.get('运行中')}
-                </Tag>
-              )}
-            </>
-          )}
-          {record.is_disabled === 1 &&
-            record.status === SubscriptionStatus.idle && (
-              <Tag icon={<CloseCircleOutlined />} color="error">
-                {intl.get('已禁用')}
-              </Tag>
+      render: (text: string, record: any) =>
+        record.recovery ? (
+          <Tag color="warning">{intl.get('待核对')}</Tag>
+        ) : (
+          <>
+            {record.status === SubscriptionStatus.queued && (
+              <Tag>{intl.get('排队中')}</Tag>
             )}
-        </>
-      ),
+            {(!record.is_disabled ||
+              record.status !== SubscriptionStatus.idle) && (
+              <>
+                {record.status === SubscriptionStatus.idle && (
+                  <Tag icon={<ClockCircleOutlined />} color="default">
+                    {intl.get('空闲中')}
+                  </Tag>
+                )}
+                {record.status === SubscriptionStatus.running && (
+                  <Tag
+                    icon={<Loading3QuartersOutlined spin />}
+                    color="processing"
+                  >
+                    {intl.get('运行中')}
+                  </Tag>
+                )}
+              </>
+            )}
+            {record.is_disabled === 1 &&
+              record.status === SubscriptionStatus.idle && (
+                <Tag icon={<CloseCircleOutlined />} color="error">
+                  {intl.get('已禁用')}
+                </Tag>
+              )}
+          </>
+        ),
     },
     {
       title: intl.get('操作'),
@@ -202,15 +210,26 @@ const Subscription = () => {
                 {intl.get('运行')}
               </a>
             )}
-            {record.status !== SubscriptionStatus.idle && (
+            {record.recovery ? (
               <a
                 onClick={(e) => {
                   e.stopPropagation();
-                  stopSubsciption(record, index);
+                  reviewSubscription(record);
                 }}
               >
-                {intl.get('停止')}
+                {intl.get('核对')}
               </a>
+            ) : (
+              record.status !== SubscriptionStatus.idle && (
+                <a
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    stopSubsciption(record, index);
+                  }}
+                >
+                  {intl.get('停止')}
+                </a>
+              )
             )}
             <a
               onClick={(e) => {
@@ -220,7 +239,9 @@ const Subscription = () => {
             >
               {intl.get('日志')}
             </a>
-            <MoreBtn key="more" record={record} index={index} />
+            {!record.recovery && (
+              <MoreBtn key="more" record={record} index={index} />
+            )}
           </Space>
         );
       },
@@ -239,6 +260,59 @@ const Subscription = () => {
   const tableRef = useRef<HTMLDivElement>(null);
   const tableScrollHeight = useTableScrollHeight(tableRef);
   const deleteCheckRef = useRef(false);
+
+  const reviewSubscription = (record: any) => {
+    const { token, pendingDue } = record.recovery;
+    let runPending = pendingDue != null;
+    let reviewed = false;
+    const modal = Modal.confirm({
+      title: intl.get('核对中断的订阅'),
+      okText: intl.get('确认并解除隔离'),
+      okButtonProps: { disabled: true },
+      content: (
+        <Space orientation="vertical">
+          <Text strong>{record.name || record.alias}</Text>
+          <Text>
+            {intl.get(
+              '上次执行结果未知，确认后不会重放中断的执行。请先核对进程、日志、文件和钩子结果。',
+            )}
+          </Text>
+          {pendingDue != null && (
+            <Checkbox
+              defaultChecked
+              onChange={(event) => {
+                runPending = event.target.checked;
+              }}
+            >
+              {intl.get('保留另一次已到期的补跑，取消勾选将丢弃该次补跑。')}{' '}
+              {new Date(pendingDue).toLocaleString()}
+            </Checkbox>
+          )}
+          <Checkbox
+            onChange={(event) => {
+              reviewed = event.target.checked;
+              modal.update({ okButtonProps: { disabled: !reviewed } });
+            }}
+          >
+            {intl.get('我已核对结果并确认原进程已退出')}
+          </Checkbox>
+        </Space>
+      ),
+      async onOk() {
+        if (!reviewed) return;
+        try {
+          await request.put(`${config.apiPrefix}subscriptions/reconcile`, {
+            id: record.id,
+            token,
+            reviewed,
+            runPending,
+          });
+        } finally {
+          getSubscriptions();
+        }
+      },
+    });
+  };
 
   const runSubscription = (record: any, index: number) => {
     Modal.confirm({

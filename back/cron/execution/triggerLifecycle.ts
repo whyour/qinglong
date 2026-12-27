@@ -856,10 +856,17 @@ export class TriggerLifecycle {
         },
       );
       if (!inserted) return false;
-      if (task.isDisabled) {
-        await this.finish(id, 'skipped', 'changed', null, transaction);
+      const skip = async (reason: 'changed' | 'overlap') => {
+        await this.finish(id, 'skipped', reason, null, transaction);
+        // The waiting Bash is alive until this refusal returns. It never ran
+        // the command, so release only this attempt in the same transaction.
+        await executionModel(this.database, 'CronConcurrencyLeases').destroy({
+          where: { trigger_id: id, owner, command_identity: commandIdentity },
+          transaction,
+        });
         return false;
-      }
+      };
+      if (task.isDisabled) return skip('changed');
       const multiple = task.allow_multiple_instances === 1;
       const claimed =
         (multiple ||
@@ -890,9 +897,8 @@ export class TriggerLifecycle {
           transaction,
         );
       }
-      if (!claimed)
-        await this.finish(id, 'skipped', 'overlap', null, transaction);
-      return claimed;
+      if (!claimed) return skip('overlap');
+      return true;
     });
   }
 

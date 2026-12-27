@@ -2,20 +2,34 @@
 
 # Cache discovery only, never the installed packages. Ordinary installs at the
 # same root are visible immediately. TTL bounds changes outside known inputs.
+# pnpm accepts mixed-case npm_config_* keys. Only exported variables
+# can reach its process. Do not print values outside the cache-key pipe.
+ql_node_config_names() {
+  # Negated compgen filters retain matching names, including on Bash 3.
+  compgen -e -X '![Nn][Pp][Mm]_[Cc][Oo][Nn][Ff][Ii][Gg]_*' || :
+  compgen -e -X '![Pp][Nn][Pp][Mm]_*' || :
+}
+
 ql_node_path_cache_key() {
   local pnpm_bin node_bin name directory file
   pnpm_bin=$(type -P pnpm) || return 1
   node_bin=$(type -P node) || return 1
   {
-    printf '%s\n' 'v1' "$EUID" "$PWD" "$PATH" "${HOME:-}" \
+    printf '%s\n' 'v2' "$EUID" "$PWD" "$PATH" "${HOME:-}" \
       "${PNPM_HOME:-}" "${XDG_CONFIG_HOME:-}" "${XDG_DATA_HOME:-}" \
       "$pnpm_bin" "$node_bin"
-    for name in ${!npm_config_@} ${!NPM_CONFIG_@}; do
+    printf '%s\n' "${QL_RUST_PANEL:-}" "${QL_CONTAINER:-}" "${QL_DIR:-}" "${NODE_OPTIONS:-}"
+    while IFS= read -r name; do
+      [[ $name != *[!a-zA-Z0-9_]* ]] || continue
       printf '%s=%s\n' "$name" "${!name}"
-    done
+    done < <(ql_node_config_names)
     # Follow executable symlinks, detecting upgrades at the same command path.
-    stat -Lc '%n:%i:%s:%Y:%Z' "$pnpm_bin" "$node_bin" 2>/dev/null || \
-      stat -Lf '%N:%i:%z:%m:%c' "$pnpm_bin" "$node_bin" 2>/dev/null
+    set -- "$pnpm_bin" "$node_bin"
+    if [[ $pnpm_bin == /usr/local/bin/pnpm && -f /usr/local/lib/node_modules/pnpm/dist/pnpm.cjs ]]; then
+      set -- "$@" /usr/local/lib/node_modules/pnpm/dist/pnpm.cjs
+    fi
+    stat -Lc '%n:%i:%s:%Y:%Z' "$@" 2>/dev/null || \
+      stat -Lf '%N:%i:%z:%m:%c' "$@" 2>/dev/null
     directory=$PWD
     while :; do
       for file in "$directory/.npmrc" "$directory/pnpm-workspace.yaml"; do
@@ -29,7 +43,8 @@ ql_node_path_cache_key() {
       directory=${directory%/*}
       [[ -n "$directory" ]] || directory=/
     done
-    for file in "${HOME:-}/.npmrc" \
+    for file in /etc/npmrc /usr/local/etc/npmrc /usr/local/lib/node_modules/pnpm/npmrc \
+      "${HOME:-}/.npmrc" \
       "${XDG_CONFIG_HOME:-${HOME:-}/.config}/pnpm/rc" \
       "${npm_config_userconfig:-${NPM_CONFIG_USERCONFIG:-/dev/null}}" \
       "${npm_config_globalconfig:-${NPM_CONFIG_GLOBALCONFIG:-/dev/null}}"; do
@@ -59,6 +74,45 @@ ql_read_node_path_cache() {
     fi
   fi
   return 1
+}
+
+# The release images install pnpm@8.3.1 with npm. Only that unmodified
+# CLI and the stock container configuration have a known layout. Check the
+# shipped files on refresh, never on a warm cache hit. A package upgrade,
+# custom install or config must go through the real CLI.
+ql_bundled_node_global_path() {
+  [[ ${QL_RUST_PANEL:-} == 1 && ${QL_CONTAINER:-} == true && ${QL_DIR:-} == /ql && $PWD == /ql ]] || return 1
+  [[ ${PNPM_HOME:-} == /ql/data/dep_cache/node && -z ${NODE_OPTIONS:-} && -z ${XDG_CONFIG_HOME:-} ]] || return 1
+  [[ $(ql_node_config_names) == PNPM_HOME ]] || return 1
+  [[ ${HOME:-} == /root || ${HOME:-} == /home/qinglong ]] || return 1
+  local pkg=/usr/local/lib/node_modules/pnpm node_bin
+  [[ $(command -v pnpm) == /usr/local/bin/pnpm && /usr/local/bin/pnpm -ef "$pkg/bin/pnpm.cjs" ]] || return 1
+  node_bin=$(command -v node) || return 1
+  # Alpine's non-amd64 images use the apk binary directly. Never accept a
+  # PATH override, a broken local install or a user-supplied symlink.
+  case "$node_bin" in
+    /usr/local/bin/node) ;;
+    /usr/bin/node)
+      [[ -f /etc/alpine-release && ! -L /etc/alpine-release && ! -e /usr/local/bin/node && ! -L /usr/local/bin/node ]] || return 1
+      ;;
+    *) return 1 ;;
+  esac
+  [[ -f $node_bin && ! -L $node_bin && -x $node_bin ]] || return 1
+  local file
+  for file in /.npmrc /pnpm-workspace.yaml /ql/pnpm-workspace.yaml \
+    "$HOME/.npmrc" "$HOME/.config/pnpm/rc" /etc/npmrc /usr/local/etc/npmrc "$pkg/npmrc"; do
+    [[ ! -e $file && ! -L $file ]] || return 1
+  done
+  if [[ -e /ql/.npmrc || -L /ql/.npmrc ]]; then
+    [[ -f /ql/.npmrc && ! -L /ql/.npmrc ]] || return 1
+    printf '%s' strict-peer-dependencies=false | cmp -s - /ql/.npmrc || return 1
+  fi
+  # SHA-256 of the npm release entrypoint and the bundled implementation.
+  sha256sum -c - >/dev/null 2>&1 <<CHECKSUMS || return 1
+9ca301bb679237f0263ce3e965d1709d2744f10011cf1feb50db58ac5ad34e97  $pkg/bin/pnpm.cjs
+35ea5695fc1fc5e238c2597e734455d1ef6f980965cec73e08d5f2ba01bb2424  $pkg/dist/pnpm.cjs
+CHECKSUMS
+  printf '%s/global/5/node_modules\n' "$PNPM_HOME"
 }
 
 ql_discover_node_global_path() {
@@ -120,7 +174,7 @@ ql_refresh_node_global_path() (
   find "$dir_tmp" -maxdepth 1 -type f -user "$EUID" \
     -name "pnpm-root-${EUID}-*.cache" -mmin +60 -delete 2>/dev/null || true
   now=${EPOCHSECONDS:-$(date +%s)}
-  result=$(ql_discover_node_global_path 9>&-) || return $?
+  result=$(ql_bundled_node_global_path 9>&- || ql_discover_node_global_path 9>&-) || return $?
   # Never cache failed, empty, multiline or non-absolute answers.
   if [[ "$result" == /* && "$result" != *$'\n'* && "$result" != *$'\r'* ]]; then
     (
@@ -139,7 +193,9 @@ ql_refresh_node_global_path() (
 )
 
 ql_get_node_global_path() {
-  if [[ "${QL_NODE_PATH_CACHE:-1}" == 0 ]]; then
+  # Without Node the cache key cannot be built. Avoid three subshells
+  # while preserving the fallback for standalone pnpm executables.
+  if [[ "${QL_NODE_PATH_CACHE:-1}" == 0 ]] || ! type -P node &>/dev/null; then
     pnpm root -g 2>/dev/null
     return $?
   fi

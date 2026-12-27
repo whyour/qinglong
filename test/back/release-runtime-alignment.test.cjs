@@ -15,7 +15,7 @@ const verifier = path.join(root, 'scripts/verify-runtime-dependencies.cjs');
 
 test('CI uses the pinned production Node, retaining explicit compatibility coverage', () => {
   assert.match(productionNode, /^24\.\d+\.\d+$/);
-  for (const file of ['docker/Dockerfile', 'docker/Dockerfile.310']) {
+  for (const file of ['docker/Dockerfile']) {
     const versions = [...read(file).matchAll(/\bnode:(\d+\.\d+\.\d+)-alpine/g)];
     assert.ok(versions.length >= 2, file);
     for (const [, version] of versions)
@@ -32,17 +32,16 @@ test('CI uses the pinned production Node, retaining explicit compatibility cover
     read('docker/install-node-debian.sh').match(/^version=(.*)$/m)[1],
     productionNode,
   );
-  for (const file of [
-    'docker/Dockerfile.debian',
-    'docker/Dockerfile.debian310',
-  ]) {
-    const versions = [...read(file).matchAll(/"v(\d+\.\d+\.\d+)"/g)];
-    assert.ok(versions.length >= 2, file);
-    for (const [, version] of versions)
-      assert.equal(version, productionNode, file);
-  }
+  const recipe = read('docker/Dockerfile');
+  assert.match(
+    recipe,
+    /FROM python:\$\{PYTHON_MINOR\}-slim-trixie AS distro-glibc/,
+  );
+  assert.match(recipe, /ARG PYTHON_MINOR=3\.12/);
+  assert.match(read('docker/rust-candidate.hcl'), /PYTHON_MINOR = "3\.11"/);
   for (const name of [
     'validate',
+    'rust-candidate',
     'release-readiness',
     'build-docker-image',
     'cli-package',
@@ -78,45 +77,25 @@ test('CI uses the pinned production Node, retaining explicit compatibility cover
       }
     }
   }
-  const build = workflow('build-docker-image');
-  const runtime = build.jobs['build-static'].steps.find(
-    (s) => s.id === 'runtime',
-  );
-  assert.match(runtime.run, /cat \.nvmrc/);
   assert.equal(
-    build.jobs['build-static'].outputs['node-version'],
-    '${{ steps.runtime.outputs.node-version }}',
+    workflow('build-docker-image').jobs.build.uses,
+    './.github/workflows/rust-candidate.yml',
   );
-  const verify = build.jobs['verify-npm-package'];
-  const expression = verify.container
-    .match(/\$\{\{(.*?)\}\}/)[1]
-    .replace(
-      'needs.build-static.outputs.node-version',
-      JSON.stringify(productionNode),
-    );
-  for (const node of verify.strategy.matrix.node) {
-    const version = vm.runInNewContext(expression, { matrix: { node } });
-    assert.equal(version, node === '20.18.1' ? node : productionNode);
-  }
 });
 
-test('release readiness runs the source verifier offline and watches its inputs', () => {
+test('the release rehearsal runs the same recipe with isolated probes', () => {
   const readiness = workflow('release-readiness');
-  for (const file of [
-    '.nvmrc',
-    '.github/workflows/validate.yml',
-    'docker/install-node-debian.sh',
-    'scripts/verify-runtime-dependencies.cjs',
-    'test/back/release-runtime-alignment.test.cjs',
-  ]) {
-    assert.ok(readiness.on.pull_request.paths.includes(file), file);
-  }
-  const step = readiness.jobs.images.steps.find(
-    (s) =>
-      s.name === 'Verify native production runtime without external networking',
+  assert.equal(
+    readiness.jobs.images.uses,
+    './.github/workflows/rust-candidate.yml',
   );
-  assert.match(step.run, /docker run --rm -i --network none --entrypoint node/);
-  assert.match(step.run, /< scripts\/verify-runtime-dependencies\.cjs/);
+  const job = workflow('rust-candidate').jobs.images;
+  const build = job.steps.find((s) => s.env?.BUILDX_NO_DEFAULT_ATTESTATIONS);
+  for (const variant of ['candidate', 'python311'])
+    assert.ok(build.run.includes('verify-candidate.py ' + variant));
+  assert.match(read('server/acceptance/verify-candidate.py'), /--network=none/);
+  for (const file of ['.nvmrc', 'server/**', 'docker/**', 'shell/**'])
+    assert.ok(readiness.on.pull_request.paths.includes(file));
 });
 
 function fixture(t) {

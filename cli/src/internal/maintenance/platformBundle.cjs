@@ -193,30 +193,53 @@ async function verifyPayload(selected, manifest, target) {
     manifest.lockfileSha256
   )
     throw new Error('Platform bundle lockfile mismatch');
-  await fs.access(
-    path.join(selected.source, 'node_modules/sqlite3/package.json'),
-  );
+  if (manifest.panel === 'rust') {
+    await fs.access(
+      path.join(selected.static, 'build/qinglong-runtime-shadow'),
+    );
+    await fs.access(path.join(selected.source, 'shell/preload/script-api.cjs'));
+  } else {
+    await fs.access(
+      path.join(selected.source, 'node_modules/sqlite3/package.json'),
+    );
+  }
 }
 
-async function smokeDependencies(source, signal) {
-  // This probe is installed verifier code, never a verifier supplied by an archive.
-  const probe = `
-    const path = require('node:path'),fs = require('node:fs');
-    const root = fs.realpathSync(process.cwd());
-    const r = require('node:module').createRequire(path.join(root,'package.json'));
-    for (const name of ['sqlite3','sequelize','cron-parser','@grpc/grpc-js','undici']) {
-      if (!fs.realpathSync(r.resolve(name)).startsWith(root + path.sep)) throw new Error('Dependency outside staged payload: '+name);
-      r(name);
+// Shared by the isolated installer process and the ARMv7 build worker.
+// The staged directory never supplies the verifier itself.
+const dependencyProbe = `
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { parentPort, workerData } = require('node:worker_threads');
+  const root = fs.realpathSync(parentPort ? workerData.source : process.cwd());
+  const r = require('node:module').createRequire(path.join(root, 'package.json'));
+  for (const name of ['sqlite3', 'sequelize', 'cron-parser', '@grpc/grpc-js', 'undici']) {
+    if (!fs.realpathSync(r.resolve(name)).startsWith(root + path.sep)) {
+      throw new Error('Dependency outside staged payload: ' + name);
     }
-    const sqlite=r('sqlite3'), db=new sqlite.Database(':memory:');
-    db.serialize(()=>{db.run('CREATE TABLE verify_bundle(value INTEGER)');db.run('INSERT INTO verify_bundle VALUES(42)');
-      db.get('SELECT value FROM verify_bundle',(err,row)=>{if(err||row.value!==42){console.error(err||'SQLite readback failed');process.exitCode=1;}db.close();});});
-  `;
+    r(name);
+  }
+  const sqlite = r('sqlite3');
+  const db = new sqlite.Database(':memory:');
+  db.serialize(() => {
+    db.run('CREATE TABLE verify_bundle(value INTEGER)');
+    db.run('INSERT INTO verify_bundle VALUES(42)');
+    db.get('SELECT value FROM verify_bundle', (err, row) => {
+      if (err || row?.value !== 42) throw err || new Error('SQLite readback failed');
+      db.close((error) => {
+        if (error) throw error;
+        parentPort?.postMessage(42);
+      });
+    });
+  });
+`;
+
+async function smokeDependencies(source, signal) {
   // Match the server's normal runtime. Node 20.18's built-in HTTP parser needs
   // WebAssembly, which --jitless disables; only archive workers need that flag.
   await execute(
     process.execPath,
-    [...serverRuntimeArgs(process), '-e', probe],
+    [...serverRuntimeArgs(process), '-e', dependencyProbe],
     {
       cwd: source,
       env: { ...process.env, NODE_PATH: '', NODE_OPTIONS: '' },
@@ -455,19 +478,36 @@ async function stageBundle({
       await verifyStatic(selected.source, selected.static, env);
       await testCandidate(); // Exactly one repair; this failure propagates.
     }
-    await fs.writeFile(
-      path.join(workspace, 'prestart.json'),
-      JSON.stringify({
-        format: 1,
-        sourceCommit: manifest.sourceCommit,
-        manifestSha256: sha256(Buffer.from(JSON.stringify(manifest))),
-        node: process.version,
-        execPath: process.execPath,
-        completedAt: Date.now(),
-        ...(dependencyFiles ? { dependencyFiles } : {}),
-      }),
-      { flag: 'wx', mode: 0o600 },
-    );
+    // Only the experimental standalone installer reuses the completed
+    // smoke test. Bind the receipt to the exact runtime that ran the probe.
+    let nativeRuntime;
+    if (env.QL_RUST_PANEL === '1') {
+      const hash = crypto.createHash('sha256');
+      for await (const block of require('node:fs').createReadStream(
+        '/proc/self/exe',
+      )) {
+        hash.update(block);
+      }
+      nativeRuntime = {
+        target,
+        napi: Number(process.versions.napi),
+        sha256: hash.digest('hex'),
+      };
+    }
+    const receipt = JSON.stringify({
+      format: 1,
+      sourceCommit: manifest.sourceCommit,
+      manifestSha256: sha256(Buffer.from(JSON.stringify(manifest))),
+      node: process.version,
+      execPath: process.execPath,
+      completedAt: Date.now(),
+      ...(dependencyFiles ? { dependencyFiles } : {}),
+      ...(nativeRuntime ? { nativeRuntime } : {}),
+    });
+    await fs.writeFile(path.join(workspace, 'prestart.json'), receipt, {
+      flag: 'wx',
+      mode: 0o600,
+    });
     await fs.writeFile(
       path.join(workspace, 'bundle.json'),
       JSON.stringify(manifest),
@@ -481,6 +521,7 @@ async function stageBundle({
         sourceCommit: manifest.sourceCommit,
         dependenciesChanged: true,
         bundle: true,
+        ...(nativeRuntime ? { nativePrestart: sha256(receipt) } : {}),
       }),
       { flag: 'wx', mode: 0o600 },
     );
@@ -578,6 +619,7 @@ module.exports = {
   inventory,
   verifyPayload,
   smokeDependencies,
+  dependencyProbe,
   extractArchive,
   stageBundle,
   verifyStagedBundle,

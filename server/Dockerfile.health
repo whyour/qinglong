@@ -1,0 +1,5 @@
+# Add only the health configuration to a verified standalone Rust image.
+ARG PANEL_IMAGE
+FROM ${PANEL_IMAGE}
+HEALTHCHECK --start-period=15s --start-interval=5s --interval=30s --timeout=2s --retries=3 \
+  CMD ["/ql/bin/qinglong-runtime-shadow", "--healthcheck"]

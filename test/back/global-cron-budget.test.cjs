@@ -196,7 +196,8 @@ test('ready owner birth checks are shared only within each synchronous admission
       scan = undefined;
     }
     const rows = await query(sql, options);
-    if (sql.includes('SELECT w.*')) scan = { tasks: rows.length, checks: 0 };
+    if (typeof sql === 'string' && sql.includes('SELECT w.*'))
+      scan = { tasks: rows.length, checks: 0 };
     return rows;
   });
   const budget = new Budget(db);
@@ -298,6 +299,42 @@ test('ready owner permission failures roll back admission and never reuse a prev
   await assert.rejects(budget.acquire(second, { owner: identity }), {
     code: 'EACCES',
   });
+  assert.deepEqual(await leases(), []);
+});
+
+test('a live crond wrapper retains its slot between command exit and receipt settlement', async (t) => {
+  const { db, budget, enqueue, leases, history } = await fixture(t, 1);
+  const owner = systemOwner(process.pid);
+  const command = owner + '-exited';
+  await enqueue('previous', 'system');
+  const token = await budget.acquire('previous', {
+    owner,
+    commandIdentity: command,
+  });
+  await db.query(
+    "UPDATE CronTriggers SET owner=$owner,command_identity=$command WHERE id='previous'",
+    { bind: { owner, command } },
+  );
+  assert.equal(await history.start('previous'), true);
+  await budget.release('previous', token);
+  assert.equal((await leases()).length, 1);
+  const other = new GlobalCronBudget(db);
+  let admitted = false;
+  const pending = other.run(
+    await enqueue('next-minute', 'system'),
+    async () => {
+      admitted = true;
+    },
+  );
+  try {
+    await sleep(200);
+    assert.equal(admitted, false);
+  } finally {
+    await history.finish('previous', 'finished', null, 0);
+    await budget.release('previous', token);
+    await pending;
+  }
+  assert.equal(admitted, true);
   assert.deepEqual(await leases(), []);
 });
 
@@ -1112,5 +1149,50 @@ test('a stale release snapshot never deletes a permit bound to a new command ide
     },
   );
   await budget.release('late-bind', token);
+  assert.deepEqual(await leases(), []);
+});
+
+test('a refused crond shell gives back only its own permit before it exits', async (t) => {
+  const { db, tasks, history, budget, enqueue, leases } = await fixture(t);
+  await tasks.CrontabModel.create({
+    id: 1,
+    command: 'true',
+    status: 0,
+    pid: process.pid,
+    isDisabled: 0,
+  });
+  const owner = systemOwner(process.pid);
+  const token = await budget.acquire(await enqueue('winner'));
+  for (const reason of ['overlap', 'changed']) {
+    if (reason === 'changed')
+      await db.query('UPDATE Crontabs SET isDisabled=1');
+    const id = 'system-refused-' + reason;
+    await db.query(
+      "INSERT INTO CronTriggers(id,cron_id,source,state,owner,observed_at) VALUES ($id,1,'system','queued',$owner,1)",
+      { bind: { id, owner } },
+    );
+    const permit = await budget.acquire(id, { owner, commandIdentity: owner });
+    assert.ok(permit);
+    assert.equal((await leases()).length, 2);
+    assert.equal(
+      await history.startSystem(id, 1, owner, owner, {
+        at: Date.now(),
+        rule: '* * * * *',
+        dispatch: Date.now(),
+      }),
+      false,
+    );
+    assert.deepEqual(
+      (await leases()).map((r) => r.token),
+      [token],
+    );
+    await budget.release(id, permit);
+    const [row] = await db.query(
+      'SELECT state,reason,started_at FROM CronTriggers WHERE id=$id',
+      { bind: { id }, type: QueryTypes.SELECT },
+    );
+    assert.deepEqual(row, { state: 'skipped', reason, started_at: null });
+  }
+  await budget.release('winner', token);
   assert.deepEqual(await leases(), []);
 });

@@ -1,3 +1,11 @@
+import {
+  nativeStartup,
+  startNativeScheduler,
+} from '../cron/scheduling/nativeScheduler';
+import {
+  rollbackRequested,
+  returnToNode,
+} from '../cron/scheduling/nativeRollback';
 import DependenceService from '../services/dependence';
 import { exec } from 'child_process';
 import { Container } from 'typedi';
@@ -20,6 +28,16 @@ import Logger from './logger';
 import cronClient from '../schedule/client';
 import { TriggerHistory } from '../cron/history';
 import { setLang, systemLang } from '../shared/i18n';
+
+function configureNodeRecovery(
+  cronService: CronService,
+  systemService: SystemService,
+) {
+  cronClient.readiness.configure(async () => {
+    await cronService.autosave_crontab(true);
+    await systemService.restoreCronConcurrency();
+  });
+}
 
 export default async () => {
   const cronService = Container.get(CronService);
@@ -61,6 +79,10 @@ export default async () => {
     });
   }
 
+  let dependenciesReady: () => void;
+  const installed = new Promise<void>((resolve) => {
+    dependenciesReady = resolve;
+  });
   const installDependencies = async () => {
     const docs = await DependenceModel.findAll({
       where: {},
@@ -76,12 +98,21 @@ export default async () => {
       { where: { id: docs.map((x) => x.id!) } },
     );
 
-    setTimeout(async () => {
-      await dependenceService.installDependenceOneByOne(docs);
+    // Only cold rollback with no dependencies skips the installation delay.
+    // Keep the queue barrier even in this case.
+    setTimeout(
+      async () => {
+        await dependenceService.installDependenceOneByOne(docs);
 
-      const bootAfterLoader = await import('./bootAfter');
-      bootAfterLoader.default();
-    }, 5000);
+        if (nativeStartup || rollbackRequested) {
+          dependenciesReady();
+          return;
+        }
+        const bootAfterLoader = await import('./bootAfter');
+        bootAfterLoader.default();
+      },
+      rollbackRequested && docs.length === 0 ? 0 : 5000,
+    );
   };
 
   // 初始化更新 linux/python/nodejs 镜像源配置
@@ -219,13 +250,33 @@ export default async () => {
   // Replace legacy task environment files before recovered tasks can run.
   await envService.set_envs();
 
-  // 初始化保存一次ck和定时任务数据
-  cronClient.readiness.configure(async () => {
-    await cronService.autosave_crontab(true);
-    await systemService.restoreCronConcurrency();
-  });
-  await cronClient.readiness.recover();
-  await cronService.recoverQueuedTasks();
+  if (nativeStartup) {
+    void installed.then(startNativeScheduler);
+  } else {
+    const configure = () => configureNodeRecovery(cronService, systemService);
+    if (rollbackRequested) {
+      await installed;
+      await returnToNode(
+        CrontabModel.sequelize!,
+        cronClient.readiness,
+        async () => {
+          const { SystemCronAdapter } = await import(
+            '../cron/scheduling/systemCron'
+          );
+          await new SystemCronAdapter(Logger).publish(
+            (
+              await cronService.crontabs()
+            ).data,
+          );
+        },
+        configure,
+      );
+    } else {
+      configure();
+      await cronClient.readiness.recover();
+    }
+    await cronService.recoverQueuedTasks();
+  }
 
   const authInfo = await userService.getAuthInfo();
   await shareStore.updateAuthInfo(authInfo);

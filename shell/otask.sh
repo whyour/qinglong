@@ -99,8 +99,11 @@ append_node_dependency_path() {
 
   local pnpm_global_path
   if [[ -f "$dir_shell/node_path_cache.sh" ]]; then
-    . "$dir_shell/node_path_cache.sh"
-    pnpm_global_path=$(ql_get_node_global_path) || true
+    # Keep the cache helpers in the existing lookup subshell. Long-running
+    # tasks only need the resulting path, not the parsed helper functions.
+    pnpm_global_path=$(
+      . "$dir_shell/node_path_cache.sh" && ql_get_node_global_path
+    ) || true
   else
     pnpm_global_path=$(pnpm root -g 2>/dev/null) || true
   fi
@@ -208,7 +211,9 @@ run_concurrent() {
       export "${env_param}=${array[$i - 1]}"
       clear_non_sh_env
     fi
-    envParam="${env_param}" numParam="${i}" run_task_command ${which_program:+"$which_program"} "$file_param" "${script_params[@]}" &>"$single_log_path" &
+    # Without an explicit redirect Bash gives background jobs /dev/null.
+    # Share the caller's input stream just like the CLI runner.
+    envParam="${env_param}" numParam="${i}" run_task_command ${which_program:+"$which_program"} "$file_param" "${script_params[@]}" <&0 &>"$single_log_path" &
   done
 
   wait
@@ -283,15 +288,20 @@ run_else() {
       file_param="$saved_file_param"
 
       shift
-      local new_args=()
-      for arg in "$@"; do
-        if [[ "$arg" == "$script_for_dir" ]]; then
-          new_args+=("$adjusted_script")
-        else
-          new_args+=("$arg")
-        fi
-      done
-      set -- "${new_args[@]}"
+      if [[ $# == 1 ]]; then
+        set -- "$adjusted_script"
+      elif [[ $script_for_dir != "$adjusted_script" ]]; then
+        local new_args=()
+        for arg in "$@"; do
+          if [[ "$arg" == "$script_for_dir" ]]; then
+            new_args+=("$adjusted_script")
+          else
+            new_args+=("$arg")
+          fi
+        done
+        set -- "${new_args[@]}"
+        unset new_args
+      fi
     else
       # 没有找到脚本参数，只 cd 到 scripts 目录
       enter_script_workdir true || return $?
@@ -315,6 +325,8 @@ check_file() {
   if [[ -f $file_env ]]; then
     get_env_array
     if [[ $isJsOrPythonFile == 'true' ]]; then
+      # Only the user interpreter should load sitecustomize and run hooks.
+      append_node_dependency_path
       export PREV_NODE_OPTIONS="${NODE_OPTIONS:=}"
       export PREV_PYTHONPATH="${PYTHONPATH:=}"
       if [[ $1 == *.js ]] || [[ $1 == *.ts ]] || [[ $1 == *.mjs ]]; then
@@ -324,21 +336,20 @@ check_file() {
       else
         export PYTHONPATH="${dir_preload}:${dir_config}:${PYTHONPATH}"
       fi
-    else
-      . "$file_env"
+      return 0
     fi
+    . "$file_env"
   fi
+  # Shell exports may change PATH, PNPM_HOME or npm configuration.
+  append_node_dependency_path
 }
 
 check_nounset() {
-  local output=$(set -o)
-  while read -r line; do
-    if [[ "$line" =~ "nounset" ]] && [[ "$line" =~ "on" ]]; then
-      set_u_on="true"
-      set +u
-      break
-    fi
-  done <<<"$output"
+  # Bash already exposes the active options, including hook changes.
+  if [[ $- == *u* ]]; then
+    set_u_on="true"
+    set +u
+  fi
 }
 
 main() {
@@ -374,7 +385,6 @@ main() {
 
 handle_task_start "${task_shell_params[@]}"
 check_file "${task_shell_params[@]}"
-append_node_dependency_path
 if [[ $isJsOrPythonFile == 'false' ]]; then
   run_task_before "${task_shell_params[@]}"
 fi

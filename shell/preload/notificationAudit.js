@@ -6,6 +6,12 @@ module.exports = async function reportNotificationAudit(payload) {
   let client;
   try {
     if (!process.env.QL_DIR) return;
+    if (process.env.QL_RUST_PANEL === '1') {
+      const request = require('./script-api.cjs');
+      const entries = Array.isArray(payload) ? payload : [payload];
+      for (const record of entries) await request('recordNotifyLog', record);
+      return;
+    }
     const grpc = require('@grpc/grpc-js');
     const loader = require('@grpc/proto-loader');
     const certDir = path.join(

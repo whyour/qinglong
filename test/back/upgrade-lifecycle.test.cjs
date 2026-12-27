@@ -58,9 +58,12 @@ test('installed stop/start hooks do not match their own pkill and survive shell 
   const f = await fixture(t);
   // Only the test's random path can match; never signal a running panel.
   const marker = `review/${randomUUID()}/app.js`;
-  const helpers = (await fs.readFile('shell/share.sh', 'utf8')).replaceAll(
-    'static/build/app.js',
-    marker,
+  const helpers = await fs.readFile('shell/share.sh', 'utf8');
+  await fs.writeFile(
+    path.join(f.root, 'shell/panel-service.sh'),
+    (
+      await fs.readFile('shell/panel-service.sh', 'utf8')
+    ).replaceAll('static/build/app.js', marker),
   );
   await fs.writeFile(
     path.join(f.root, 'shell/share.sh'),
@@ -72,6 +75,10 @@ ${process.platform === 'darwin' ? 'pkill() { command pkill -a "$@"; }' : ''}
   await withUpgradeLock(f.tmp, () =>
     withLifecycleHooks(f.root, f.tmp, f.env, async (hook) => {
       await fs.writeFile(path.join(f.root, 'shell/share.sh'), 'exit 99');
+      await fs.writeFile(
+        path.join(f.root, 'shell/panel-service.sh'),
+        'exit 99',
+      );
       await hook('stop');
       await hook('start');
       assert.match(
@@ -99,9 +106,12 @@ test(
         }
       }
     });
-    const helpers = (await fs.readFile('shell/share.sh', 'utf8')).replaceAll(
-      'static/build/app.js',
-      marker,
+    const helpers = await fs.readFile('shell/share.sh', 'utf8');
+    await fs.writeFile(
+      path.join(f.root, 'shell/panel-service.sh'),
+      (
+        await fs.readFile('shell/panel-service.sh', 'utf8')
+      ).replaceAll('static/build/app.js', marker),
     );
     await fs.writeFile(
       path.join(f.root, 'shell/share.sh'),
@@ -289,6 +299,10 @@ npm_install_2() { printf '%s' "$1" > "$QL_DIR/installed"; exit_status=0; }
 
 test('offline selection and worker ownership do not leak into the restarted backend', async (t) => {
   const f = await fixture(t);
+  await fs.copyFile(
+    'shell/panel-service.sh',
+    path.join(f.root, 'shell/panel-service.sh'),
+  );
   await fs.writeFile(
     path.join(f.root, 'shell/share.sh'),
     `${await fs.readFile('shell/share.sh', 'utf8')}
