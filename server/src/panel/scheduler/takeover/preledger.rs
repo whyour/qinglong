@@ -5,6 +5,22 @@ use rusqlite::{Transaction, params};
 use std::{fs, io, path::Path};
 
 pub(super) fn reconcile(tx: &Transaction<'_>, database: &Path) -> Result<()> {
+    // 2.24 can leave the last completed PID on an idle task. A subsequent
+    // manual submission sets status=queued, making that PID look like a live
+    // overlap. Only retire an exact completed instance during offline takeover.
+    tx.execute_batch(
+        "UPDATE Crontabs AS c SET pid=NULL
+         WHERE c.status=1 AND c.pid>0
+           AND EXISTS(SELECT 1 FROM RunningInstances i
+                      WHERE i.cron_id=c.id AND i.pid=c.pid AND i.started_at=c.last_execution_time
+                        AND i.status IN (1,3) AND i.finished_at>=i.started_at
+                        AND NOT EXISTS(SELECT 1 FROM RunningInstances n
+                                       WHERE n.cron_id=c.id AND n.id>i.id))
+           AND NOT EXISTS(SELECT 1 FROM RunningInstances WHERE cron_id=c.id AND status=0)
+           AND NOT EXISTS(SELECT 1 FROM CronTriggers WHERE cron_id=c.id
+                          AND (state IN ('running','queued') OR resume_pending=1 OR exit_pending=1))
+           AND NOT EXISTS(SELECT 1 FROM CronStopRequests WHERE cron_id=c.id);",
+    )?;
     let at = super::super::now();
     // Never infer a successful exit from a dead PID. A matching, unbound
     // instance is required. A modern execution belongs to normal settlement.
@@ -161,6 +177,38 @@ mod tests {
                  json_object('id',1,'command','task original.sh','schedule','* * * * *'));",
         )?;
         Ok(db)
+    }
+
+    #[test]
+    fn completed_node_pid_is_not_a_running_instance() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("database.sqlite");
+        let mut db = seed()?;
+        let tx = db.transaction()?;
+        tx.execute_batch(
+            "INSERT INTO Crontabs(id,command,status,pid,last_execution_time,createdAt,updatedAt)
+             SELECT value,'task check.js',1,42,100,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP
+             FROM json_each('[2,3,4,5,6]');
+             INSERT INTO RunningInstances(cron_id,pid,started_at,finished_at,status,createdAt,updatedAt)
+             SELECT id,42,100,102,1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP FROM Crontabs WHERE id>1;
+             UPDATE Crontabs SET pid=43 WHERE id=3;
+             UPDATE Crontabs SET last_execution_time=101 WHERE id=4;
+             UPDATE RunningInstances SET status=0,finished_at=NULL WHERE cron_id=5;
+             UPDATE Crontabs SET status=3 WHERE id=6;",
+        )?;
+        reconcile(&tx, &path)?;
+        reconcile(&tx, &path)?;
+        assert!(tx.query_row(
+            "SELECT count(*)=4 AND min(id)=3 FROM Crontabs WHERE pid>0",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?);
+        assert!(tx.query_row(
+            "SELECT status=1 AND pid IS NULL FROM Crontabs WHERE id=2",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?);
+        Ok(())
     }
 
     #[test]
