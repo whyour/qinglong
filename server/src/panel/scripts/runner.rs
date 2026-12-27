@@ -1,3 +1,4 @@
+use axum::extract::State;
 //! Manually run a temporary editor buffer with the existing task wrapper.
 //! Never pass client-supplied command text to a shell or signal a caller's PID.
 use super::{
@@ -240,7 +241,7 @@ impl Drop for Group {
 }
 
 pub(super) async fn run(
-    Extension(scripts): Extension<Scripts>,
+    State(scripts): State<Scripts>,
     Extension(hub): Extension<Hub>,
     Extension(en): Extension<bool>,
     mut request: Request,
@@ -343,7 +344,7 @@ pub(super) async fn run(
 }
 
 pub(super) async fn stop(
-    Extension(scripts): Extension<Scripts>,
+    State(scripts): State<Scripts>,
     Extension(en): Extension<bool>,
     mut request: Request,
 ) -> Reply {

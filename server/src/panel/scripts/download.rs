@@ -1,3 +1,4 @@
+use axum::extract::State;
 use super::{
     Extension, Input, PanelJson, Request, Scripts, failure, forbidden, open_file, param, required,
     unknown,
@@ -61,7 +62,7 @@ fn disposition(name: &str) -> Result<HeaderValue, Response> {
 }
 
 pub(super) async fn serve(
-    Extension(scripts): Extension<Scripts>,
+    State(scripts): State<Scripts>,
     Extension(en): Extension<bool>,
     req: Request,
 ) -> Result<Response, Response> {

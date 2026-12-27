@@ -24,6 +24,7 @@ pub(in crate::panel) use cron::{routes as cron_logs, subscription_log};
 
 #[derive(Clone)]
 struct Logs {
+    db: Database,
     root: PathBuf,
     readers: Arc<Semaphore>,
     ends: chunk::Ends,
@@ -31,6 +32,7 @@ struct Logs {
 
 pub(super) fn routes(db: &Database) -> Router<Database> {
     let logs = Logs {
+        db: db.clone(),
         root: db
             .path
             .parent()
@@ -54,7 +56,7 @@ pub(super) fn routes(db: &Database) -> Router<Database> {
             .route(&format!("{base}/download"), download.clone())
             .route(&format!("{base}/{{file}}"), get(retired_log));
     }
-    router.layer(Extension(logs))
+    router.with_state(logs)
 }
 
 async fn retired_log(Extension(en): Extension<bool>) -> PanelJson {
@@ -92,7 +94,7 @@ pub(super) fn file(root: &Path, parent: &str, name: &str) -> io::Result<File> {
 }
 
 async fn download_log(
-    Extension(logs): Extension<Logs>,
+    State(logs): State<Logs>,
     Extension(en): Extension<bool>,
     req: Request,
 ) -> Result<Response, Response> {
@@ -100,8 +102,7 @@ async fn download_log(
 }
 
 async fn browse(
-    State(db): State<Database>,
-    Extension(logs): Extension<Logs>,
+    State(logs): State<Logs>,
     Extension(en): Extension<bool>,
     mut req: Request,
 ) -> Reply {
@@ -139,7 +140,7 @@ async fn browse(
             Err(_) => return Err(forbidden(en)),
         };
         let log_path = format!("{}/{name}", values["path"].as_str().unwrap_or("undefined"));
-        let running: bool = crate::open(&db.path)
+        let running: bool = crate::open(&logs.db.path)
             .and_then(|conn| {
                 conn.query_row(
                     "SELECT EXISTS(SELECT 1 FROM RunningInstances WHERE log_path=?1 AND status=0)",
@@ -155,8 +156,7 @@ async fn browse(
 }
 
 async fn remove(
-    State(db): State<Database>,
-    Extension(logs): Extension<Logs>,
+    State(logs): State<Logs>,
     Extension(en): Extension<bool>,
     Extension(writer): Extension<Writer>,
     Extension(body): Extension<Input>,
@@ -174,7 +174,7 @@ async fn remove(
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let target = target(&logs.root, &parent, &name).map_err(|_| forbidden(en))?;
-        if !writer.active(&db.path).map_err(|_| failure())? {
+        if !writer.active(&logs.db.path).map_err(|_| failure())? {
             return Err(super::super::denied("invalid_token"));
         }
         target.remove().map_err(|_| failure())?;
