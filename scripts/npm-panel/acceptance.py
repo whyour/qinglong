@@ -87,6 +87,7 @@ def exercise(tmp, legacy, native):
     nonce = secrets.token_hex(12)
     credentials = {"username": "npm_verify", "password": "Test_" + nonce + "!"}
     settings = "BIND_HOST=127.0.0.1\nBIND_HOST_GRPC=127.0.0.1\nBACK_PORT=15990\nGRPC_PORT=15991\nJWT_SECRET=" + secrets.token_hex(48) + "\n"
+    settings += "CORS_ORIGIN=https://allowed.example\nQL_BRANCH=rust\nDeployEnv=production\n"
     (old / ".env").write_text(settings)
     env = dict(HOME=str(home), QL_DATA_DIR=str(data), NODE_ENV="production", QL_CONTAINER="false",
                QL_SCHEDULER="node", SHELL="/bin/bash", PATH="/usr/local/bin:/usr/bin:/bin")
@@ -134,6 +135,18 @@ def exercise(tmp, legacy, native):
         else:
             runtime.update(BACK_PORT="15990", GRPC_PORT="15991", QlPort="15990", QlGrpcPort="15991")
         with running(package, runtime, rust):
+            if rust:
+                for origin in ["https://allowed.example", "https://other.example"]:
+                    req = urllib.request.Request(
+                        "http://127.0.0.1:15990/api/user/login",
+                        headers={"Origin": origin, "Access-Control-Request-Method": "POST"},
+                        method="OPTIONS",
+                    )
+                    with urllib.request.urlopen(req, timeout=5) as response:
+                        expected_origin = origin if origin == "https://allowed.example" else None
+                        assert response.headers.get("Access-Control-Allow-Origin") == expected_origin
+                assert api("system")["branch"] == "rust"
+                print("CORS allow-list and branch from .env ok", flush=True)
             if not index:
                 api("user/init", "PUT", credentials)
             token = api("user/login", "POST", credentials)["token"]
