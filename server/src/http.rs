@@ -145,6 +145,7 @@ fn panel_alias(route: &str) -> Option<String> {
         "user" | "update" => {}
         "system" => match suffix.strip_suffix('/').unwrap_or(suffix) {
             "system" | "system/notify" | "system/notify-log" | "system/auth/reset" => return None,
+            "system/config" | "system/config/cron-concurrency" => return None,
             path if path.starts_with("system/storage-retention/") => return None,
             _ => {}
         },
@@ -165,6 +166,8 @@ fn panel_alias_keeps_separate_app_authority() {
         "/open/system/notify-log",
         "/open/system/auth/reset/",
         "/open/system/storage-retention/logs",
+        "/open/system/config",
+        "/open/system/config/cron-concurrency/",
         "/open/userinfo",
         "/api/user",
     ] {
@@ -174,7 +177,7 @@ fn panel_alias_keeps_separate_app_authority() {
         "user",
         "user/login",
         "user/two-factor/login",
-        "system/config",
+        "system/config/lang",
         "update/data",
     ] {
         assert_eq!(

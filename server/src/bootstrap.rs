@@ -34,6 +34,10 @@ pub(crate) fn prepare(path: &Path, target: Target) -> Result<(), Box<dyn Error>>
     {
         return Err("missing built UI".into());
     }
+    prepare_database(path, data, target, false)
+}
+
+fn prepare_database(path: &Path, data: &Path, target: Target, preflight: bool) -> Result<(), Box<dyn Error>> {
     let mut db = Connection::open(path)?;
     db.busy_timeout(Duration::from_secs(5))?;
     db.execute(
@@ -57,6 +61,9 @@ pub(crate) fn prepare(path: &Path, target: Target) -> Result<(), Box<dyn Error>>
         |r| r.get::<_, i64>(0),
     )? == 0;
     if fresh {
+        if preflight {
+            return Err("existing volume has no panel schema".into());
+        }
         if data.join("config/auth.json").exists()
             || tx.query_row(
                 "SELECT count(*) FROM cache.sqlite_master WHERE type='table'",
@@ -115,7 +122,7 @@ pub(crate) fn prepare(path: &Path, target: Target) -> Result<(), Box<dyn Error>>
             "SELECT value FROM cache.keyv WHERE key='keyv:authInfo'",
             [],
             |r| r.get(0),
-        )?;
+        ).optional()?.ok_or("missing Keyv account snapshot; recover the stopped Node volume first")?;
         let envelope: Value = serde_json::from_str(&raw)?;
         if !super::panel::matching_snapshot(&auth, &envelope)? {
             return Err("inconsistent account snapshots".into());
@@ -147,4 +154,44 @@ pub(crate) fn prepare(path: &Path, target: Target) -> Result<(), Box<dyn Error>>
         fs::create_dir_all(data.join(dir))?;
     }
     Ok(())
+}
+
+/// Offline check. Never let SQLite open the source or create journals on it.
+pub(crate) fn preflight(data: &Path) -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if data.join(".rust-restore-pending").try_exists()? {
+        return Err("complete the pending restore before migration".into());
+    }
+    let source = data.join("db");
+    if !source.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Err("missing or unsafe db directory; legacy auth.json alone is insufficient".into());
+    }
+    let scratch = tempfile::tempdir()?;
+    let db = scratch.path().join("db");
+    fs::create_dir(&db)?;
+    for name in ["database.sqlite", "keyv.sqlite"] {
+        for suffix in ["-wal", "-journal"] {
+            match source.join(format!("{name}{suffix}")).symlink_metadata() {
+                Ok(m) if m.is_file() && m.len() == 0 => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                _ => return Err(format!("unsettled {name}{suffix}; recover and stop the source first").into()),
+            }
+        }
+        let mut input = fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(source.join(name)).map_err(|_| format!("missing or unreadable db/{name}"))?;
+        if !input.metadata()?.is_file() || input.metadata()?.len() == 0 {
+            return Err(format!("invalid db/{name}").into());
+        }
+        let copy = db.join(name);
+        let mut output = fs::File::create_new(&copy)?;
+        std::io::copy(&mut input, &mut output)?;
+        drop(output);
+        let check = Connection::open(&copy)?;
+        check.execute_batch("PRAGMA trusted_schema=OFF")?;
+        if check.query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0))? != "ok" {
+            return Err(format!("invalid SQLite database: {name}").into());
+        }
+    }
+    prepare_database(&db.join("database.sqlite"), scratch.path(), Target::Staged, true)
 }

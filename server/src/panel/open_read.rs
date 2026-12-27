@@ -113,7 +113,11 @@ pub(super) async fn authorize(db: &Database, request: &mut Request) -> Access {
                     .is_some_and(|s| s.iter().any(|v| v == name))
             };
             let operation = super::operations::app_scope(request.uri().path());
-            let allowed = if let Some(key) = operation {
+            let allowed = if operation == Some("system") {
+                // Only the built-in CLI can read configuration and set the timer budget.
+                // The writer rechecks identity, expiry and scope inside BEGIN IMMEDIATE.
+                app["name"] == "system" && has("system")
+            } else if let Some(key) = operation {
                 has(key)
                     || (matches!(
                         *request.method(),

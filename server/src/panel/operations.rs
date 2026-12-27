@@ -23,6 +23,8 @@ use std::{
     path::{Path, PathBuf},
 };
 mod catalog;
+mod cache;
+pub(in crate::panel) use cache::cache_name;
 mod catalog_input;
 mod dashboard;
 pub(crate) mod dependencies;
@@ -40,6 +42,7 @@ pub(crate) fn matches(path: &str) -> bool {
 }
 pub(in crate::panel) fn app_scope(path: &str) -> Option<&'static str> {
     match path.strip_prefix("/open/")?.split('/').next()? {
+        "system" if matches!(path, "/open/system/config" | "/open/system/config/cron-concurrency") => Some("system"),
         "dependencies" => Some("dependencies"),
         "subscriptions" => Some("subscriptions"),
         "dashboard" => Some("dashboard"),
@@ -53,6 +56,8 @@ pub(crate) fn routes(store: Database) -> Router<Database> {
         .route("/api/system", get(handle))
         .route("/open/system", get(handle))
         .route("/api/system/config", get(handle))
+        .route("/open/system/config", get(handle))
+        .route("/open/system/config/cron-concurrency", put(handle))
         .route("/api/system/client-ip/config", get(handle).put(handle))
         .route("/api/system/client-ip/diagnose", get(handle))
         .route("/api/system/update-status", get(handle))
@@ -488,7 +493,7 @@ impl Call {
                     if !base.symlink_metadata()?.is_dir() {
                         return Err("invalid cache".into());
                     }
-                    let dir = base.join(name);
+                    let dir = base.join(cache_name(&self.data, name)?);
                     if dir.exists() {
                         if !dir.symlink_metadata()?.is_dir() {
                             return Err("invalid cache type".into());

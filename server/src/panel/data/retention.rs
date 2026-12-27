@@ -161,7 +161,8 @@ impl Cache {
         };
         for key in keys {
             let bytes = if let Some(dir) = &cache.directory {
-                match Directory::open(&dir.path().join(key), Path::new("")) {
+                let folder = crate::panel::operations::cache_name(root, key)?;
+                match Directory::open(&dir.path().join(folder), Path::new("")) {
                     Ok(inner) => size(&inner, 0)?,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
                     Err(e) => return Err(e),
@@ -174,10 +175,10 @@ impl Cache {
         }
         Ok(cache)
     }
-    fn clear(&self, keys: &[&str]) -> io::Result<()> {
+    fn clear(&self, root: &Path, keys: &[&str]) -> io::Result<()> {
         if let Some(dir) = &self.directory {
             for key in keys {
-                if let Err(e) = fs::remove_dir_all(dir.path().join(key))
+                if let Err(e) = fs::remove_dir_all(dir.path().join(crate::panel::operations::cache_name(root, key)?))
                     && e.kind() != io::ErrorKind::NotFound
                 {
                     return Err(e);
@@ -369,7 +370,7 @@ fn execute(path: &Path, writer: Writer, action: &str, p: Policy) -> Reply {
             if let Some(batch) = receipts {
                 batch.finish();
             }
-            cache.clear(&p.caches).map_err(|_| failure())?;
+            cache.clear(root, &p.caches).map_err(|_| failure())?;
             let compact = p.compact && (runs + stats + triggers) > 0;
             if compact {
                 db.execute_batch("VACUUM").map_err(|_| failure())?

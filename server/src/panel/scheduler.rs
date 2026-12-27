@@ -527,6 +527,9 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
             json!({"ready":true,"tasks":timers.tasks.len(),"rules":timers.next.len()})
         );
     }
+    if standalone {
+        startup_hooks();
+    }
     let mut watcher = refresh::Refresh::new(&paths.db);
     let mut refresh = false;
     let mut valid = true;
@@ -900,4 +903,31 @@ pub(in crate::panel) fn prepare_restore(live: &Path, next: &Path) -> Result<()> 
             rusqlite::params![directory,spool.as_ref().map(|_| &external),external])?;
     }
     Ok(())
+}
+
+fn startup_hooks() {
+    use std::{env, process::Stdio};
+    let Some(ticket) = env::var_os("QL_RUST_HOOK_TICKET") else { return };
+    let path = Path::new(&ticket);
+    if draining() || path.parent() != Some(Path::new("/tmp"))
+        || !path.file_name().is_some_and(|name| name.as_encoded_bytes().starts_with(b"ql-start."))
+        || fs::remove_dir(path).is_err() {
+        return;
+    }
+    let Some(data) = env::var_os("QL_DATA_DIR") else { return };
+    for (setting, action) in [("QL_RUST_START_BOT", "bot"), ("QL_RUST_START_EXTRA", "extra")] {
+        if env::var(setting).as_deref() != Ok("true") { continue; }
+        let log = Path::new(&data).join("log").join(format!("{action}.log"));
+        let start = || -> io::Result<tokio::process::Child> {
+            let out = fs::OpenOptions::new().write(true).create(true).truncate(true)
+                .custom_flags(libc::O_NOFOLLOW).open(log)?;
+            tokio::process::Command::new("nohup").arg("ql").arg(action)
+                .env_remove("JWT_SECRET").stdin(Stdio::null())
+                .stderr(out.try_clone()?).stdout(out).spawn()
+        };
+        match start() {
+            Ok(mut child) => { tokio::spawn(async move { let _ = child.wait().await; }); }
+            Err(error) => eprintln!("Cannot start {action}: {error}"),
+        }
+    }
 }

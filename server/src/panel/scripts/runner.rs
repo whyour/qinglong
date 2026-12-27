@@ -14,6 +14,7 @@ use std::{
     collections::HashMap,
     fs::{self, OpenOptions},
     io::{self, Write},
+    os::fd::AsRawFd,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Stdio,
@@ -93,6 +94,8 @@ fn swap_path(body: &Value, stop: bool, en: bool) -> Result<PathBuf, Response> {
 // verify the inode on cleanup in case the file was replaced during execution.
 struct Swap {
     _directory: Directory,
+    _owners: Directory,
+    owner: PathBuf,
     path: PathBuf,
     file: fs::File,
 }
@@ -101,19 +104,58 @@ impl Swap {
     fn create(root: &Path, name: &Path, contents: &str) -> io::Result<Self> {
         let directory = Directory::open(root, name.parent().unwrap())?;
         let path = directory.path().join(name.file_name().unwrap());
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .mode(0o600)
-            .open(&path)?;
-        let mut guard = Self {
-            _directory: directory,
-            path,
-            file,
-        };
+        // A hard link outside the editable tree is durable proof of ownership.
+        // No glob cleanup or trust in a stale PID. Never unlink an unmarked file.
+        let data = if root.ends_with("scripts") { root.parent().unwrap() } else { root };
+        let base = data.join(".rust-editor");
+        fs::create_dir_all(&base)?;
+        let owners = Directory::open(&base, Path::new(""))?;
+        let key = ring::digest::digest(&ring::digest::SHA256, name.as_os_str().as_encoded_bytes());
+        let owner = owners.path().join(data_encoding::HEXLOWER.encode(key.as_ref()));
+        let mut guard = Self::claim(directory, owners, owner, path)?;
         guard.file.write_all(contents.as_bytes())?;
+        guard.file.sync_all()?;
+        // Publish only a complete script. A crash before this point leaves just
+        // the private link; the next attempt reclaims it under the same lock.
+        match fs::hard_link(&guard.owner, &guard.path) {
+            Ok(()) => (),
+            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+                // Separately mounted scripts cannot share an inode with data.
+                // Retain exclusive creation and fail closed on an orphan.
+                let script = OpenOptions::new().write(true).create_new(true)
+                    .custom_flags(libc::O_NOFOLLOW).mode(0o600).open(&guard.path)?;
+                script.try_lock().map_err(io::Error::from)?;
+                fs::remove_file(&guard.owner)?;
+                guard.file = script;
+                guard.file.write_all(contents.as_bytes())?;
+            }
+            Err(e) => return Err(e),
+        }
         Ok(guard)
+    }
+
+    fn claim(directory: Directory, owners: Directory, owner: PathBuf, path: PathBuf) -> io::Result<Self> {
+        let conflict = || io::Error::from(io::ErrorKind::AlreadyExists);
+        let file = OpenOptions::new().write(true).create(true).truncate(false)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).mode(0o600).open(&owner)?;
+        file.try_lock().map_err(|_| conflict())?;
+        let meta = file.metadata()?;
+        let linked = |m: &fs::Metadata| (m.dev(), m.ino()) == (meta.dev(), meta.ino());
+        if !meta.is_file() || !linked(&owner.symlink_metadata()?) {
+            return Err(conflict());
+        }
+        match path.symlink_metadata() {
+            Ok(m) if linked(&m) && meta.nlink() == 2 => fs::remove_file(&path)?,
+            Ok(_) => {
+                if meta.nlink() == 1 { fs::remove_file(&owner)?; }
+                return Err(conflict());
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound && meta.nlink() == 1 => (),
+            Err(e) => return Err(e),
+            _ => return Err(conflict()),
+        }
+        file.set_len(0)?;
+        Ok(Self { _directory: directory, _owners: owners, owner, path, file })
     }
 }
 impl Drop for Swap {
@@ -123,6 +165,11 @@ impl Drop for Swap {
             && old.ino() == current.ino()
         {
             let _ = fs::remove_file(&self.path);
+        }
+        if let (Ok(old), Ok(marker)) = (self.file.metadata(), fs::symlink_metadata(&self.owner))
+            && old.dev() == marker.dev() && old.ino() == marker.ino()
+        {
+            let _ = fs::remove_file(&self.owner);
         }
     }
 }
@@ -250,6 +297,17 @@ pub(super) async fn run(
             .stderr(Stdio::piped())
             .process_group(0)
             .kill_on_drop(true);
+        // Keep the flock while the wrapper survives a panel crash. Only
+        // change this descriptor in the forked child, never in other jobs.
+        let fd = swap.file.as_raw_fd();
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         let child = command.spawn().map_err(|_| failure())?;
         let pid = child.id().ok_or_else(failure)?;
         registry.insert(name.clone(), Running { pid, cancel });
@@ -339,6 +397,26 @@ mod tests {
             fs::read_to_string(root.path().join(name)).unwrap(),
             "replaced"
         );
+    }
+
+    #[test]
+    fn only_reclaim_proven_unlocked_editor_files() {
+        let root = tempfile::tempdir().unwrap();
+        let name = Path::new("aborted.swap.sh");
+        let first = Swap::create(root.path(), name, "original").unwrap();
+        let child = first.file.try_clone().unwrap();
+        // Release the parent's descriptor without running Drop, as on SIGKILL.
+        let mut first = first;
+        first.file = fs::File::open("/dev/null").unwrap();
+        drop(first);
+        assert!(Swap::create(root.path(), name, "too early").is_err());
+        drop(child);
+        let replacement = Swap::create(root.path(), name, "second").unwrap();
+        assert_eq!(fs::read(root.path().join(name)).unwrap(), b"second");
+        drop(replacement);
+        fs::write(root.path().join(name), "unowned").unwrap();
+        assert!(Swap::create(root.path(), name, "unsafe").is_err());
+        assert_eq!(fs::read(root.path().join(name)).unwrap(), b"unowned");
     }
 
     #[test]

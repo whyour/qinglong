@@ -179,10 +179,11 @@ if [[ -z ${JWT_SECRET:-} ]]; then
   export JWT_SECRET
 fi
 
-if [[ $AutoStartBot == true ]]; then
-  nohup ql bot >"$dir_log/bot.log" 2>&1 &
-fi
-if [[ $EnableExtraShell == true ]]; then
-  nohup ql extra >"$dir_log/extra.log" 2>&1 &
+# Only the scheduler owner may launch hooks. A single marker survives exec
+# into an active release, and is consumed before running either command.
+unset QL_RUST_HOOK_TICKET QL_RUST_START_BOT QL_RUST_START_EXTRA
+if [[ ! -v QL_RUST_LEGACY_DRAIN && ( $AutoStartBot == true || $EnableExtraShell == true ) ]]; then
+  QL_RUST_HOOK_TICKET=$(mktemp -d /tmp/ql-start.XXXXXXXX) || exit 1
+  export QL_RUST_HOOK_TICKET QL_RUST_START_BOT="$AutoStartBot" QL_RUST_START_EXTRA="$EnableExtraShell"
 fi
 exec "$QL_RUST_BIN" --http "$dir_db/database.sqlite" "$BACK_PORT"
