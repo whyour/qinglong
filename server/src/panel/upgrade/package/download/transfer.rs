@@ -41,8 +41,12 @@ fn protocol(url: &str) -> Result<&'static str> {
 }
 
 pub(super) fn fetch(url: &str, file: &Path, limit: u64, job: Option<&mut Job>) -> Result<String> {
-    if url == channel("rust") && limit == INDEX && job.is_none() {
-        return preview::index(file);
+    if limit == INDEX && job.is_none() {
+        for branch in ["rust", "develop", "master"] {
+            if url == channel(branch) {
+                return preview::index(branch, file);
+            }
+        }
     }
     let timeout = if limit <= INDEX && job.is_none() {
         30
@@ -54,6 +58,7 @@ pub(super) fn fetch(url: &str, file: &Path, limit: u64, job: Option<&mut Job>) -
 
 mod asset;
 mod parts;
+mod mirrors;
 mod preview;
 
 fn receive(
@@ -117,7 +122,7 @@ fn receive(
 }
 
 fn interrupted(code: Option<i32>) -> bool {
-    matches!(code, Some(5 | 6 | 7 | 18 | 28 | 52 | 55 | 56 | 92))
+    matches!(code, Some(5 | 6 | 7 | 18 | 28 | 35 | 52 | 55 | 56 | 92))
 }
 
 fn transfer_error(code: Option<i32>, index: bool) -> Box<dyn std::error::Error + Send + Sync> {
@@ -129,7 +134,10 @@ fn transfer_error(code: Option<i32>, index: bool) -> Box<dyn std::error::Error +
         .into();
     }
     match code {
-        Some(22) => "升级服务器拒绝请求或文件不存在".into(),
+        Some(22) => std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "升级服务器拒绝请求或文件不存在",
+        ).into(),
         Some(51 | 60 | 77) => "升级服务器证书验证失败".into(),
         Some(28) => "upgrade transfer timed out (curl 28)".into(),
         Some(63) => "upgrade exceeds expected size".into(),

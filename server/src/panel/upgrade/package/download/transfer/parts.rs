@@ -188,7 +188,11 @@ impl Package<'_> {
         let expected = format!("bytes {span}/{}", self.size);
         let exact = status == b"206" && range == Some(expected.as_str());
         if !out.status.success() {
-            if super::interrupted(out.status.code()) {
+            if super::interrupted(out.status.code())
+                || (out.status.code() == Some(22)
+                    && (status == b"429" || status[0] == b'5')
+                    && self.url.starts_with("https://github.com/whyour/qinglong/releases/download/upgrade-rust-"))
+            {
                 if received > 0 && (!exact || received >= n - prefix) {
                     return Err(INVALID.into());
                 }
@@ -233,11 +237,41 @@ impl Package<'_> {
         }
         Ok(Transfer::Complete)
     }
+    // The static host serves independent, content-addressed objects. A
+    // successful response must have exactly one segment, even without Range.
+    fn replica(&self, base: &str, part: &mut Segment) -> Result<Transfer> {
+        let n = self.length(part.start);
+        let dir = tempfile::tempdir_in(self.cache)?;
+        let file = dir.path().join("segment");
+        match receive(
+            &format!("{base}/{}", part.start),
+            &file,
+            n,
+            None,
+            self.seconds()?.min(120),
+            "Accept: application/octet-stream",
+        ) {
+            Ok(_) if file.metadata()?.len() == n => {
+                fs::rename(file, self.cache.join(part.start.to_string()))?;
+                Ok(Transfer::Complete)
+            }
+            Ok(_) => Err(INVALID.into()),
+            Err(e) if super::mirrors::unavailable(e.as_ref()) => {
+                part.stalls += 1;
+                Ok(Transfer::Retry)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     fn collect(
         &self,
         job: &mut Job,
         mut fallback: Option<impl FnOnce() -> Result<String>>,
     ) -> Result<bool> {
+        // Only an official, already bound package may use static replicas.
+        let mut replicas = super::mirrors::segments(self.url, self.cache, fallback.is_some());
+        let mut replica: Option<String> = None;
         let mut alternate = None;
         let mut missing = std::collections::VecDeque::new();
         let mut done = 0;
@@ -266,11 +300,18 @@ impl Package<'_> {
                 ..*self
             };
             let source = &source;
+            let switching_from_replica = replica.is_some();
+            let current = replica.as_deref();
             let results = std::thread::scope(|scope| {
                 let workers: Vec<_> = batch
                     .iter_mut()
                     .map(|part| {
-                        std::thread::Builder::new().spawn_scoped(scope, move || source.range(part))
+                        std::thread::Builder::new().spawn_scoped(scope, move || {
+                            match current {
+                                Some(base) => source.replica(base, part),
+                                None => source.range(part),
+                            }
+                        })
                     })
                     .collect();
                 workers
@@ -292,6 +333,11 @@ impl Package<'_> {
                         stalled |= part.stalls > 0;
                         missing.push_front(part);
                     }
+                    Ok(Transfer::NoRanges) if !replicas.is_empty() => {
+                        retry = true;
+                        stalled = true;
+                        missing.push_front(part);
+                    }
                     Ok(Transfer::NoRanges) if probing && alternate.is_none() => return Ok(false),
                     Ok(Transfer::NoRanges) => {
                         failure.get_or_insert_with(|| INVALID.into());
@@ -311,9 +357,22 @@ impl Package<'_> {
             }
             // Only change sources after all siblings have settled. Keep the
             // same deadline, prefixes and stall counts across the handoff.
-            if stalled && let Some(resolve) = fallback.take() {
-                alternate = Some(resolve()?);
-                eprintln!("Upgrade transport interrupted, resuming via the official release API");
+            if stalled {
+                if let Some(base) = replicas.pop_front() {
+                    replica = Some(base);
+                    eprintln!("Resuming verified upgrade segments via a static mirror");
+                } else if let Some(resolve) = fallback.take() {
+                    replica = None;
+                    alternate = Some(resolve()?);
+                    eprintln!("Resuming upgrade via the official release API");
+                }
+                // Each alternate is consumed once. The original deadline and
+                // completed cache entries apply to all of them.
+                if replica.is_some() || alternate.is_some() && switching_from_replica {
+                    for part in &mut missing {
+                        part.stalls = 0;
+                    }
+                }
             }
             window.observe(received, started.elapsed(), retry);
         }
@@ -601,5 +660,33 @@ fn transport_stall_switches_once_and_keeps_the_matching_prefix() -> Result<()> {
     server.join().unwrap();
     assert_eq!(job.state["downloadedBytes"], 6);
     assert_eq!(fs::read(cache.path().join("0"))?, b"abcdef");
+    Ok(())
+}
+
+#[test]
+fn static_replica_accepts_an_exact_segment_without_range_support() -> Result<()> {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let server = std::thread::spawn(move || {
+        for body in ["bad", "abcdef"] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request: Vec<_> = BufReader::new(&stream).lines()
+                .map(|s| s.unwrap()).take_while(|s| !s.is_empty()).collect();
+            assert!(request[0].starts_with("GET /524288 "));
+            assert!(!request.iter().any(|v| v.to_lowercase().starts_with("range:")));
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        }
+    });
+    let cache = tempfile::tempdir()?;
+    let package = Package {url: &base, cache: cache.path(), size: CHUNK+6, until: Instant::now()+Duration::from_secs(12)};
+    let mut part = Segment {start: CHUNK, prefix: None, stalls: 0};
+    let target = cache.path().join(CHUNK.to_string());
+    assert!(package.replica(&base,&mut part).is_err());
+    assert!(!target.exists());
+    assert!(matches!(package.replica(&base,&mut part)?, Transfer::Complete));
+    server.join().unwrap();
+    assert_eq!(fs::read(target)?, b"abcdef");
     Ok(())
 }

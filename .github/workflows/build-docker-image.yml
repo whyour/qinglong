@@ -313,3 +313,45 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/publish-upgrade-bundles.cjs upgrades "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" indexes/current
+      - name: Stage the verified native upgrade mirror
+        env:
+          UPGRADE_SIGNING_KEY: ${{ secrets.UPGRADE_SIGNING_KEY }}
+          UPGRADE_VERIFY_KEY: ${{ vars.UPGRADE_VERIFY_KEY }}
+        run: node scripts/stage-upgrade-mirror.cjs upgrades indexes/current "$GITHUB_REF_NAME" mirror
+      - name: Publish the matching static snapshot
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATIC_TOKEN: ${{ secrets.API_TOKEN }}
+        run: bash scripts/publish-upgrade-mirror.sh
+
+  mirror-upgrades:
+    needs: publish-upgrade-bundles
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        destination: [gitlab, gitee]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Replicate the upgrade snapshot to GitLab
+        if: matrix.destination == 'gitlab'
+        env:
+          MIRROR_SSH_KEY: ${{ secrets.GITLAB_SSH_PK }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          printf '%s\n' "$MIRROR_SSH_KEY" > "$work/key"
+          unset MIRROR_SSH_KEY
+          # https://docs.gitlab.com/user/gitlab_com/#ssh-known_hosts-entries
+          echo 'gitlab.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAfuCHKVTjquxvt6CM6tdG4SLp1Btn/nOeHHE5UOzRdf' > "$work/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $work/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$work/known_hosts"
+
+          bash scripts/sync-static.sh git@gitlab.com:whyour/qinglong-static.git "upgrade-rust-$GITHUB_REF_NAME" branch
+      - name: Verify the Gitee upgrade snapshot
+        if: matrix.destination == 'gitee'
+        run: bash scripts/wait-for-mirror.sh https://github.com/whyour/qinglong-static.git https://gitee.com/whyour/qinglong-static.git "upgrade-rust-$GITHUB_REF_NAME" branch
