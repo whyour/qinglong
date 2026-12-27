@@ -313,6 +313,30 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/publish-upgrade-bundles.cjs upgrades "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" indexes/current
+
+  stage-upgrade-mirror:
+    needs: publish-upgrade-bundles
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+        with:
+          version: '8.3.1'
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: '.nvmrc'
+      - run: pnpm install --prod --frozen-lockfile --ignore-scripts
+      - uses: actions/download-artifact@v7
+        with:
+          name: release-upgrades-${{ github.sha }}
+          path: upgrades
+      - uses: actions/download-artifact@v7
+        with:
+          name: indexes-${{ github.sha }}
+          path: indexes
       - name: Stage the verified native upgrade mirror
         env:
           UPGRADE_SIGNING_KEY: ${{ secrets.UPGRADE_SIGNING_KEY }}
@@ -325,7 +349,7 @@ jobs:
         run: bash scripts/publish-upgrade-mirror.sh
 
   mirror-upgrades:
-    needs: publish-upgrade-bundles
+    needs: stage-upgrade-mirror
     runs-on: ubuntu-latest
     timeout-minutes: 18
     strategy:
