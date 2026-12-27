@@ -122,7 +122,7 @@ fn receive(
 }
 
 fn interrupted(code: Option<i32>) -> bool {
-    matches!(code, Some(5 | 6 | 7 | 18 | 28 | 35 | 52 | 55 | 56 | 92))
+    matches!(code, Some(5 | 6 | 7 | 16 | 18 | 28 | 35 | 52 | 55 | 56 | 92))
 }
 
 fn transfer_error(code: Option<i32>, index: bool) -> Box<dyn std::error::Error + Send + Sync> {
@@ -587,4 +587,16 @@ fn official_metadata_must_match_release() {
     assert!(official_candidate(&index, "master", target, "2.26.0").is_err());
     index["buildId"] = json!("12-1");
     assert!(official_candidate(&index, "develop", target, "2.26.0").is_err());
+}
+
+#[test]
+fn http2_failures_can_switch_sources_but_tls_validation_cannot() {
+    for code in [16, 92] {
+        let err = transfer_error(Some(code), true);
+        assert!(mirrors::network(err.as_ref()));
+    }
+    for code in [51, 60, 63, 77] {
+        let err = transfer_error(Some(code), true);
+        assert!(!mirrors::unavailable(err.as_ref()));
+    }
 }
