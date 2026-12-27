@@ -333,11 +333,6 @@ impl Package<'_> {
                         stalled |= part.stalls > 0;
                         missing.push_front(part);
                     }
-                    Ok(Transfer::NoRanges) if !replicas.is_empty() => {
-                        retry = true;
-                        stalled = true;
-                        missing.push_front(part);
-                    }
                     Ok(Transfer::NoRanges) if probing && alternate.is_none() => return Ok(false),
                     Ok(Transfer::NoRanges) => {
                         failure.get_or_insert_with(|| INVALID.into());
