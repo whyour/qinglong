@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import sqlite3
 import subprocess
@@ -12,6 +13,42 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parent
+
+
+def precedence(value):
+    # Compare the upstream release, never the generated platform / SHA suffix.
+    if not isinstance(value, str) or len(value) > 256:
+        raise ValueError("invalid panel version")
+    match = re.fullmatch(
+        r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+        r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+        r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?", value)
+    if not match:
+        raise ValueError("invalid panel version")
+    major, minor, patch, pre = match.groups()
+    parts = []
+    for component in pre.split(".") if pre else ():
+        if component.isdigit():
+            if len(component) > 1 and component.startswith("0"):
+                raise ValueError("invalid numeric prerelease")
+            parts.append((0, int(component)))
+        else:
+            parts.append((1, component))
+    return int(major), int(minor), int(patch), pre is None, tuple(parts)
+
+
+def check_activation(src, dest):
+    installed = src.get("qinglong")
+    candidate = dest["qinglong"]
+    before = precedence(installed["version"] if installed else src["version"])
+    after = precedence(candidate["version"])
+    if after < before:
+        raise ValueError("use a matching rollback receipt for downgrades")
+    # No monotonic build number is present in this archive format. Keep the
+    # same-release Node migration, but don't guess ordering from Git hashes.
+    if installed and before == after:
+        if not installed.get("sha256") or installed["sha256"] != candidate["sha256"]:
+            raise ValueError("different native builds have no proven upgrade order")
 
 
 def switch_release(action, current):
@@ -51,11 +88,7 @@ def switch_release(action, current):
         if not src.get("qinglong") and not (old / "static/build/app.js").is_file():
             raise ValueError("not an installed Node panel")
         if action == "activate":
-            release = src.get("qinglong", {}).get("version", src["version"])
-            if tuple(map(int, release.split("-")[0].split("."))) > tuple(
-                map(int, dest["qinglong"]["version"].split("-")[0].split("."))
-            ):
-                raise ValueError("use a matching rollback receipt for downgrades")
+            check_activation(src, dest)
         if action == "rollback" and dest["version"] != record["version"]:
             raise ValueError("the previous installation changed")
         if dest.get("qinglong"):

@@ -1,5 +1,7 @@
 # Node.js 原生部署与 Python venv
 
+离线激活按上游版本的 SemVer 优先级比较，包含预发布标识，忽略构建元数据。允许同版本从 Node 切换至 Rust。两个 Rust 包上游版本相同且归档摘要不同时，无法从提交哈希证明新旧顺序，默认拒绝激活。升级请使用更高的上游版本，降级须使用原安装的匹配回退凭据。版本检查失败不会复制配置、写入回退凭据或切换 current。
+
 设置 `QL_DIR` 为安装目录，`QL_DATA_DIR` 为以 `/data` 结尾的绝对持久化数据路径。
 如需隔离 Python，请在启动进程的环境中显式设置 `PYTHON_VENV_DIR`（绝对路径或相对 `QL_DIR` 的路径），例如 `export PYTHON_VENV_DIR=/srv/qinglong/.venv`。未设置时保留现有 Python prefix 行为。
 
