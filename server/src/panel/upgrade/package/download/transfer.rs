@@ -74,6 +74,8 @@ fn receive(
     let mut child = std::process::Command::new("curl")
         .arg("--disable")
         .args(metadata.then_some("--compressed"))
+        .args(index.then_some("--write-out"))
+        .args(index.then_some("%{stderr}%{http_code}"))
         .args([
             "--globoff",
             "--fail",
@@ -103,14 +105,24 @@ fn receive(
             url,
         ])
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(if index { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .spawn()?;
     let result = snapshot(child.stdout.take().unwrap(), file, limit, job);
     if result.is_err() {
         let _ = child.kill();
     }
-    let status = child.wait()?;
+    // stdout was already streamed into the bounded snapshot. With --silent
+    // the only diagnostic expected on stderr is the final HTTP status.
+    let output = child.wait_with_output()?;
+    let status = output.status;
+    if index && status.code() == Some(22) && transient_http(&output.stderr) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            "升级索引暂时不可用，请稍后重试",
+        )
+        .into());
+    }
     if !status.success() && status.code().is_some() {
         return Err(transfer_error(status.code(), index));
     }
@@ -119,6 +131,20 @@ fn receive(
         return Err("upgrade transfer interrupted".into());
     }
     Ok(hash)
+}
+
+fn transient_http(status: &[u8]) -> bool {
+    status == b"429" || matches!(status, [b'5', b'0'..=b'9', b'0'..=b'9'])
+}
+
+#[test]
+fn rate_limits_and_server_errors_allow_index_failover() {
+    for status in ["429", "500", "503", "599"] {
+        assert!(transient_http(status.as_bytes()));
+    }
+    for status in ["200", "401", "403", "404", "410", "5xx", "503 extra"] {
+        assert!(!transient_http(status.as_bytes()));
+    }
 }
 
 fn interrupted(code: Option<i32>) -> bool {
