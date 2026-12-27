@@ -1,4 +1,3 @@
-use axum::extract::State;
 //! Manually run a temporary editor buffer with the existing task wrapper.
 //! Never pass client-supplied command text to a shell or signal a caller's PID.
 use super::{
@@ -7,6 +6,7 @@ use super::{
 };
 use crate::panel::realtime::Hub;
 use axum::{
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
