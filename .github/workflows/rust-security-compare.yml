@@ -1,0 +1,35 @@
+name: Full Rust comparison
+on:
+  push:
+    branches: [codex/verify-ql-hqEia456]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    strategy:
+      fail-fast: false
+      matrix:
+        ref:
+          [
+            dea4a60a6fbcba8685bcbbbf4f938825ec52b0bc,
+            2a0146c9f145a751ffab17fde635048c1105e537,
+          ]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: rust
+          build-mode: none
+      - uses: github/codeql-action/analyze@v4
+        with:
+          upload: never
+          output: results
+      - name: Compare full-tree results without uploading alerts
+        run: |
+          git rev-parse HEAD
+          jq -c '[.runs[].results[] | .ruleId] | group_by(.) | map({rule: .[0], count: length})' results/rust.sarif
