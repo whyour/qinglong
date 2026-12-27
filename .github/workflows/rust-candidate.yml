@@ -325,6 +325,42 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  npm-candidates:
+    # Keep registry publication and the production image pipeline independent.
+    if: github.event_name == 'pull_request'
+    needs: channels
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: '.nvmrc'
+      - run: npm --prefix cli ci --include=dev && npm --prefix cli run build
+      - uses: actions/download-artifact@v7
+        with:
+          name: release-upgrades-${{ github.sha }}
+          path: upgrades
+      - name: Pack the verified Linux targets for offline npm installation
+        run: |
+          set -euo pipefail
+          for name in $(jq -r '.include[].name' docker/targets.json); do
+            archive="upgrades/qinglong-$GITHUB_SHA-linux-$name.tar.gz"
+            digest=$(jq -er '.sha256' "$archive.json")
+            node scripts/npm-panel/pack.cjs "$archive" "$digest" npm-candidates
+          done
+          cd npm-candidates
+          sha256sum *.tgz > SHA256SUMS
+      - uses: actions/upload-artifact@v6
+        with:
+          name: npm-candidates-${{ github.sha }}
+          path: npm-candidates/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 2
+
   transition:
     needs: [static, baseline, channels]
     runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-22.04' }}

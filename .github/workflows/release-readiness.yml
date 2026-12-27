@@ -17,6 +17,7 @@ on:
       - 'docker/install-node-debian.sh'
       - 'shell/node-runtime-probe.cjs'
       - 'scripts/verify-panel-package.cjs'
+      - 'scripts/npm-panel/**'
       - 'scripts/verify-image-node-layers.py'
       - 'scripts/verify-runtime-dependencies.cjs'
       - 'test/back/node-runtime-probe.test.cjs'
