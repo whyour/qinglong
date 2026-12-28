@@ -792,7 +792,8 @@ fn mirror_rate_limit_is_distinct_from_missing_segments() -> Result<()> {
                     break;
                 }
             }
-            write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            let response = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            stream.write_all(response.as_bytes()).unwrap();
         }
     });
     let cache = tempfile::tempdir()?;
