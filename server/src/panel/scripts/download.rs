@@ -3,6 +3,7 @@ use super::{
     unknown,
 };
 use axum::{
+    extract::State,
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -61,7 +62,7 @@ fn disposition(name: &str) -> Result<HeaderValue, Response> {
 }
 
 pub(super) async fn serve(
-    Extension(scripts): Extension<Scripts>,
+    State(scripts): State<Scripts>,
     Extension(en): Extension<bool>,
     req: Request,
 ) -> Result<Response, Response> {
