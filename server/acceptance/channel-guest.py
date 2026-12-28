@@ -140,8 +140,19 @@ def check_versions():
         assert data.get("nativeAvailable") is available
         assert requests[before:] == ["/version.yaml"] + ([] if remote == "0.0.1" else [index_path])
         results.append(data)
+    # Missing notes can use the verified channel. Malformed notes cannot.
+    routes.pop("/version.yaml")
+    before = len(requests)
+    fallback = api("system/update-check", "PUT", {})
+    assert requests[before:] == ["/version.yaml", index_path]
+    assert fallback["hasNewVersion"] and fallback["nativeAvailable"]
+    assert fallback["lastVersion"] == proposal["version"]
+    assert fallback["upgradeTarget"] == results[-1]["upgradeTarget"]
+    routes["/version.yaml"] = version
+    before = len(requests)
     version.write_text("version: invalid\n")
     assert check_status(token) == (200, 400)
+    assert requests[before:] == ["/version.yaml"]
     assert api("system/update-status")["status"] == "idle"
     return results
 

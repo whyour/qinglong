@@ -106,11 +106,15 @@ async fn check(admin: &Admin) -> Option<Value> {
         .output()
         .await
         .ok();
-    let notes = output.as_ref()
-        .filter(|o| o.status.success())
-        .and_then(|o| std::str::from_utf8(&o.stdout).ok())
-        .and_then(|s| s.strip_suffix("\n200"))
-        .and_then(|s| compare(&current, s));
+    // An unavailable notes service can be skipped. A successful response
+    // with an invalid version must not silently authorize another target.
+    let notes = match output {
+        Some(response) if response.status.success() && response.stdout.ends_with(b"\n200") => {
+            let body = std::str::from_utf8(&response.stdout).ok()?.strip_suffix("\n200")?;
+            Some(compare(&current, body)?)
+        }
+        _ => None,
+    };
     if let Some(latest) = &notes
         && latest["hasNewVersion"] != true
         && field(&current, "version:")? != latest["lastVersion"].as_str()?
