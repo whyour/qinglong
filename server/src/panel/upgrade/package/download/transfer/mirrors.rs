@@ -12,7 +12,12 @@ pub(super) fn roots(branch: &str) -> [String; 2] {
 
 pub(super) fn network(e: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
     e.downcast_ref::<std::io::Error>()
-        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotConnected)
+        .is_some_and(|e| {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::NotConnected | std::io::ErrorKind::WouldBlock
+            )
+        })
 }
 
 fn verify(key: &[u8], body: &[u8], signature: &[u8]) -> Result<()> {

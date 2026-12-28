@@ -60,6 +60,7 @@ struct Segment {
 enum Transfer {
     Complete,
     Retry,
+    Throttled,
     NoRanges,
 }
 
@@ -257,6 +258,11 @@ impl Package<'_> {
                 Ok(Transfer::Complete)
             }
             Ok(_) => Err(INVALID.into()),
+            Err(e) if e.downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::WouldBlock) =>
+            {
+                Ok(Transfer::Throttled)
+            }
             Err(e) if super::mirrors::unavailable(e.as_ref()) => {
                 part.stalls += 1;
                 Ok(Transfer::Retry)
@@ -291,8 +297,10 @@ impl Package<'_> {
         job.progress(done, self.size)?;
         let mut window = Window::new();
         let mut probing = true;
+        let mut cooldowns = 0;
         while !missing.is_empty() {
-            let mut batch: Vec<_> = missing.drain(..window.width.min(missing.len())).collect();
+            let width = if cooldowns > 0 { 1 } else { window.width };
+            let mut batch: Vec<_> = missing.drain(..width.min(missing.len())).collect();
             let started = Instant::now();
             // Join every started worker, even if a sibling failed or a
             // later spawn was refused. No worker can commit after settlement.
@@ -326,9 +334,16 @@ impl Package<'_> {
             let mut received = 0;
             let mut retry = false;
             let mut stalls = 0;
+            let mut throttled = false;
             for (part, outcome) in batch.into_iter().zip(results) {
                 match outcome {
                     Ok(Transfer::Complete) => received += self.length(part.start),
+                    Ok(Transfer::Throttled) => {
+                        throttled = true;
+                        retry = true;
+                        stalls = stalls.max(1);
+                        missing.push_front(part);
+                    }
                     Ok(Transfer::Retry) => {
                         retry = true;
                         stalls = stalls.max(part.stalls);
@@ -350,6 +365,15 @@ impl Package<'_> {
             }
             if let Some(error) = failure {
                 return Err(error);
+            }
+            // Prefer a fresh mirror. If the last one is rate limited, wait
+            // once for the whole batch, then keep one stream. The budget is
+            // per package, never per segment, and never extends the deadline.
+            if throttled && replicas.is_empty() && cooldowns < 2 && self.seconds()? > 60 {
+                cooldowns += 1;
+                eprintln!("Upgrade mirror rate limited, retaining completed segments");
+                std::thread::sleep(Duration::from_secs(60));
+                continue;
             }
             // One isolated reset is common under parallel load. Shrink the
             // window and retry just the missing suffix before spending a
@@ -740,5 +764,37 @@ fn unavailable_api_does_not_discard_progress_or_restart_resolution() -> Result<(
     server.join().unwrap();
     assert_eq!(calls, 1);
     assert_eq!(fs::read(root.path().join("0"))?, b"abcdef");
+    Ok(())
+}
+
+#[test]
+fn mirror_rate_limit_is_distinct_from_missing_segments() -> Result<()> {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let server = std::thread::spawn(move || {
+        for status in [429, 404] {
+            let (mut stream, _) = listener.accept().unwrap();
+            for line in BufReader::new(&stream).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            write!(stream, "HTTP/1.1 {status} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        }
+    });
+    let cache = tempfile::tempdir()?;
+    let package = Package {
+        url: &base,
+        cache: cache.path(),
+        size: 6,
+        until: Instant::now() + Duration::from_secs(10),
+    };
+    let mut segment = Segment { start: 0, prefix: None, stalls: 0 };
+    assert!(matches!(package.replica(&base, &mut segment)?, Transfer::Throttled));
+    assert!(matches!(package.replica(&base, &mut segment)?, Transfer::Retry));
+    server.join().unwrap();
+    assert!(!cache.path().join("0").exists());
     Ok(())
 }

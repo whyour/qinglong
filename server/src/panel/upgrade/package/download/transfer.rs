@@ -123,8 +123,12 @@ fn receive(
         && output.stderr == b"403";
     if index && status.code() == Some(22) && (transient_http(&output.stderr) || quota) {
         return Err(std::io::Error::new(
-            std::io::ErrorKind::NotConnected,
-            "升级索引暂时不可用，请稍后重试",
+            if output.stderr == b"429" {
+                std::io::ErrorKind::WouldBlock
+            } else {
+                std::io::ErrorKind::NotConnected
+            },
+            "升级源暂时不可用，请稍后重试",
         )
         .into());
     }
