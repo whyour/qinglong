@@ -12,7 +12,7 @@ mod runner;
 use super::{Database, PanelJson, account::Input};
 use axum::{
     Extension, Router,
-    extract::Request,
+    extract::{Request, State},
     http::{Method, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -105,7 +105,9 @@ pub(super) fn routes(db: &Database) -> Router<Database> {
             .route(&format!("{base}/stop"), put(runner::stop))
             .route(&format!("{base}/{{file}}"), get(retired));
     }
-    router.layer(Extension(state)).merge(logs::routes(db))
+    // Only the router supplies filesystem roots and launch configuration.
+    // Per-request middleware can still set language and authorization extensions.
+    router.with_state(state).merge(logs::routes(db))
 }
 
 async fn retired(Extension(en): Extension<bool>) -> Response {
@@ -262,7 +264,7 @@ fn detail(root: &Path, parent: &str, file: &str) -> Reply {
 }
 
 async fn read(
-    Extension(scripts): Extension<Scripts>,
+    State(scripts): State<Scripts>,
     Extension(en): Extension<bool>,
     uri: Uri,
 ) -> Reply {
@@ -286,7 +288,7 @@ async fn read(
     .map_err(|_| failure())?
 }
 
-async fn check(Extension(scripts): Extension<Scripts>, mut request: Request) -> Reply {
+async fn check(State(scripts): State<Scripts>, mut request: Request) -> Reply {
     let input = request
         .extensions_mut()
         .remove::<Input>()

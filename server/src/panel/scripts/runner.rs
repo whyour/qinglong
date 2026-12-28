@@ -6,6 +6,7 @@ use super::{
 };
 use crate::panel::realtime::Hub;
 use axum::{
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -240,7 +241,7 @@ impl Drop for Group {
 }
 
 pub(super) async fn run(
-    Extension(scripts): Extension<Scripts>,
+    State(scripts): State<Scripts>,
     Extension(hub): Extension<Hub>,
     Extension(en): Extension<bool>,
     mut request: Request,
@@ -343,7 +344,7 @@ pub(super) async fn run(
 }
 
 pub(super) async fn stop(
-    Extension(scripts): Extension<Scripts>,
+    State(scripts): State<Scripts>,
     Extension(en): Extension<bool>,
     mut request: Request,
 ) -> Reply {

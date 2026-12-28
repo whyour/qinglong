@@ -3,7 +3,7 @@
 use std::{
     fs::{self, File, Permissions},
     io::{self, Write},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
@@ -189,7 +189,11 @@ impl Lock {
                 Err(err) => return Err(err),
             }
         }
-        let owner = identity(&fs::symlink_metadata(&path)?);
+        let marker = fs::symlink_metadata(&path)?;
+        if !marker.is_dir() {
+            return Err(io::Error::other("invalid application lock"));
+        }
+        let owner = identity(&marker);
         Self::maintain(path, owner, None)
     }
 
@@ -200,7 +204,11 @@ impl Lock {
             fence,
             pulse: None,
         };
-        let file = File::open(&guard.path)?;
+        // Never follow a swapped marker or block on a non-directory.
+        let file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(&guard.path)?;
         if identity(&file.metadata()?) != guard.owner {
             return Err(io::Error::other("lost application lock"));
         }
@@ -386,5 +394,16 @@ fn token_helper_uses_the_live_volume_lease() -> io::Result<()> {
     }
     drop(owner);
     assert_eq!(Lock::acquire(&dir)?.path, dir.join(".apps-state.lock"));
+    Ok(())
+}
+
+#[test]
+fn lease_rejects_link_even_when_it_points_at_the_expected_inode() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let marker = dir.path().join("marker");
+    let owner = identity(&fs::metadata(dir.path())?);
+    std::os::unix::fs::symlink(dir.path(), &marker)?;
+    assert!(Lock::maintain(marker.clone(), owner, None).is_err());
+    assert!(marker.is_symlink());
     Ok(())
 }

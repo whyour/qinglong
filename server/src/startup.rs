@@ -87,10 +87,11 @@ async fn run_panel() -> Result<(), Box<dyn Error>> {
     if let [mode] = args.as_slice()
         && mode == "--execution-uuid"
     {
-        println!(
-            "{}",
-            panel::execution_uuid().ok_or("randomness unavailable")?
-        );
+        // Public receipt ID, returned only to the invoking wrapper. No token
+        // or credential is accepted by this command. Propagate broken pipes.
+        use std::io::Write;
+        let id = panel::execution_uuid().ok_or("randomness unavailable")?;
+        writeln!(std::io::stdout().lock(), "{id}")?;
         return Ok(());
     }
     if let [mode] = args.as_slice()
