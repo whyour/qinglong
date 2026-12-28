@@ -68,7 +68,7 @@ pub(super) fn router(db: Database) -> Result<Router, Box<dyn Error>> {
     let sessions = Sessions {
         pending: Default::default(),
         db: store.clone(),
-        key: Arc::new(DecodingKey::from_secret(secret.as_bytes())),
+        key: Arc::new(DecodingKey::from_secret(secret.as_bytes())?),
         validation: Arc::new(validation),
     };
     let prefix = "/api";
@@ -82,7 +82,7 @@ pub(super) fn router(db: Database) -> Result<Router, Box<dyn Error>> {
         routes = routes
             .merge(scheduler::routes())
             .merge(operations::routes(store.clone()));
-        let login = account::LoginState::create(&secret);
+        let login = account::LoginState::create(&secret)?;
         let token = get(applications::issue).route_layer(middleware::from_fn_with_state(
             initialization::Gate::new(store.clone()),
             initialization::gate,
