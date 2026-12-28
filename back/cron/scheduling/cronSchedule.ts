@@ -24,39 +24,6 @@ export interface CronSchedule {
 const scheduleCache = new Map<string, CronSchedule>();
 const daysInMonth = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 
-// The legacy parser counted repeated Sundays before applying the
-// day-of-month OR rule. Parse each weekday term with the patched parser,
-// then pass a unique set to versions which reject duplicate weekdays.
-function legacyWeekdays(field: string) {
-  if (!/[,/]/.test(field) || field.includes('#')) return;
-  if (field.length > 4096) throw new Error('Invalid weekday list');
-  const days = new Set<number | string>();
-  let count = 0;
-  let corrected = false;
-  for (const term of field.split(',')) {
-    if (!term || count > 256) throw new Error('Invalid weekday list');
-    const values = CronExpressionParser.parse('0 0 0 * * ' + term).fields
-      .dayOfWeek.values;
-    count += values.length;
-    for (const day of values) days.add(day === 7 ? 0 : day);
-    // A stepped range with upper bound 7 included Sunday even if
-    // the step skipped it. A numeric/name start has the same upper bound.
-    if (
-      /^(?:[a-z]{3}|\d+)(?:-0*7)?\/\d+$/i.test(term) &&
-      !values.includes(0) &&
-      !values.includes(7)
-    ) {
-      days.add(0);
-      count++;
-      corrected = true;
-    }
-  }
-  if (count > 256) throw new Error('Invalid weekday list');
-  if (corrected || days.size !== count) {
-    return { field: [...days].join(','), count };
-  }
-}
-
 // Canonicalize legacy shorthand, aliases, names and numeric-start steps before
 // node-cron sees them. Extend legacy aliases explicitly; reject H and bare /N.
 export function parseCronSchedule(schedule: unknown): CronSchedule {
@@ -89,12 +56,15 @@ export function parseCronSchedule(schedule: unknown): CronSchedule {
   ) {
     throw new Error('Question mark is only valid in day fields');
   }
-  const weekdays = legacyWeekdays(parts[5]);
-  if (weekdays) parts[5] = weekdays.field;
   const expression = CronExpressionParser.parse(parts.join(' '));
   if (!expression.hasNext())
     throw new Error('Cron schedule has no next execution');
   let normalized = parts.map((part) => part.replace(/\?/g, '*'));
+  // cron-parser includes Sunday in stepped ranges ending in 7 even when the
+  // step does not land on 7. node-cron accepts those ranges with different days.
+  if (/(^|,)(?:\d+|[a-z]{3})-0*7\/\d+(?=,|$)/i.test(normalized[5])) {
+    normalized[5] = expression.fields.dayOfWeek.values.join(',');
+  }
   // Most rules are already supported; only inspect individual fields on failure.
   if (!validate(normalized.join(' '))) {
     const fields = [
@@ -132,8 +102,7 @@ export function parseCronSchedule(schedule: unknown): CronSchedule {
       typeof day !== 'number' ||
       day <= daysInMonth[months[0] - 1],
   ).length;
-  const weekCount =
-    weekdays?.count ?? expression.fields.dayOfWeek.values.length;
+  const weekCount = expression.fields.dayOfWeek.values.length;
   // Preserve the legacy count-based wildcard rules, including repeated Sunday
   // and L tokens: an ignored day field must not remain an AND constraint.
   const weekdayPattern = [
