@@ -202,7 +202,7 @@ impl Hub {
 
     async fn connect(&self, session: Option<String>, identity: Identity) -> Result<Arc<Peer>, ()> {
         let claims = decode::<Value>(
-            &identity.token,
+            identity.token.as_bytes(),
             &self.sessions.key,
             &self.sessions.validation,
         )

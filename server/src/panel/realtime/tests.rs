@@ -11,7 +11,7 @@ fn fixture(path: &std::path::Path) -> Hub {
                 path: path.into(),
                 slots: Arc::new(Semaphore::new(1)),
             },
-            key: Arc::new(DecodingKey::from_secret(b"fixture")),
+            key: Arc::new(DecodingKey::from_secret(b"fixture").unwrap()),
             validation: Arc::new(Validation::new(Algorithm::HS384)),
         },
         peers: Default::default(),
