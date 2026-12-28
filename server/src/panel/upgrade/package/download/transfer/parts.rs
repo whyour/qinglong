@@ -369,7 +369,12 @@ impl Package<'_> {
             // Prefer a fresh mirror. If the last one is rate limited, wait
             // once for the whole batch, then keep one stream. The budget is
             // per package, never per segment, and never extends the deadline.
-            if throttled && replicas.is_empty() && cooldowns < 2 && self.seconds()? > 60 {
+            if throttled
+                && replicas.is_empty()
+                && cooldowns < 2
+                && missing.iter().all(|part| part.stalls == 0)
+                && self.seconds()? > 60
+            {
                 cooldowns += 1;
                 eprintln!("Upgrade mirror rate limited, retaining completed segments");
                 std::thread::sleep(Duration::from_secs(60));
@@ -774,14 +779,20 @@ fn mirror_rate_limit_is_distinct_from_missing_segments() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let base = format!("http://{}", listener.local_addr()?);
     let server = std::thread::spawn(move || {
-        for status in [429, 404] {
+        for status in [
+            "429 Error",
+            "429 Error\r\nRetry-After: 60",
+            "429 Error\r\nRetry-After: 3600",
+            "429 Error\r\nRetry-After: Wed, 21 Oct 2037 07:28:00 GMT",
+            "404 Error",
+        ] {
             let (mut stream, _) = listener.accept().unwrap();
             for line in BufReader::new(&stream).lines() {
                 if line.unwrap().is_empty() {
                     break;
                 }
             }
-            write!(stream, "HTTP/1.1 {status} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
         }
     });
     let cache = tempfile::tempdir()?;
@@ -792,8 +803,12 @@ fn mirror_rate_limit_is_distinct_from_missing_segments() -> Result<()> {
         until: Instant::now() + Duration::from_secs(10),
     };
     let mut segment = Segment { start: 0, prefix: None, stalls: 0 };
-    assert!(matches!(package.replica(&base, &mut segment)?, Transfer::Throttled));
-    assert!(matches!(package.replica(&base, &mut segment)?, Transfer::Retry));
+    for _ in 0..2 {
+        assert!(matches!(package.replica(&base, &mut segment)?, Transfer::Throttled));
+    }
+    for _ in 0..3 {
+        assert!(matches!(package.replica(&base, &mut segment)?, Transfer::Retry));
+    }
     server.join().unwrap();
     assert!(!cache.path().join("0").exists());
     Ok(())

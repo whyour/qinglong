@@ -71,11 +71,27 @@ fn receive(
 ) -> Result<String> {
     let metadata = accept == "Accept: application/vnd.github+json";
     let index = (metadata || limit <= INDEX) && job.is_none();
+    // Only segment responses can trigger a cooldown. Keep the untrusted
+    // Retry-After header out of the stderr pipe while stdout is streamed.
+    let mut headers = if index && accept == "Accept: application/octet-stream" {
+        Some(tempfile::tempfile_in(file.parent().ok_or("missing download directory")?)?)
+    } else {
+        None
+    };
+    let diagnostics = match &headers {
+        Some(f) => Stdio::from(f.try_clone()?),
+        None if index => Stdio::piped(),
+        None => Stdio::null(),
+    };
     let mut child = std::process::Command::new("curl")
         .arg("--disable")
         .args(metadata.then_some("--compressed"))
         .args(index.then_some("--write-out"))
-        .args(index.then_some("%{stderr}%{http_code}"))
+        .args(index.then_some(if headers.is_some() {
+            "%{stderr}%{http_code}\n%header{retry-after}"
+        } else {
+            "%{stderr}%{http_code}"
+        }))
         .args([
             "--globoff",
             "--fail",
@@ -105,7 +121,7 @@ fn receive(
             url,
         ])
         .stdin(Stdio::null())
-        .stderr(if index { Stdio::piped() } else { Stdio::null() })
+        .stderr(diagnostics)
         .stdout(Stdio::piped())
         .spawn()?;
     let result = snapshot(child.stdout.take().unwrap(), file, limit, job);
@@ -116,14 +132,30 @@ fn receive(
     // the only diagnostic expected on stderr is the final HTTP status.
     let output = child.wait_with_output()?;
     let status = output.status;
+    let mut diagnostic = output.stderr;
+    let mut short_delay = true;
+    if status.code() == Some(22) && let Some(ref mut f) = headers {
+        std::io::Seek::rewind(f)?;
+        f.take(64).read_to_end(&mut diagnostic)?;
+        if let Some(value) = diagnostic.strip_prefix(b"429\n") {
+            // A date or malformed header is not permission to retry early.
+            short_delay = value.is_empty()
+                || (diagnostic.len() < 64
+                    && std::str::from_utf8(value)
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                        .is_some_and(|seconds| seconds <= 60));
+        }
+        diagnostic.truncate(3);
+    }
     // The public release API also uses 403 for anonymous quota exhaustion.
     // This can only select an independently verified source. A 403 from
     // another host or a missing release remains a hard index failure.
     let quota = url.starts_with("https://api.github.com/repos/whyour/qinglong/releases/")
-        && output.stderr == b"403";
-    if index && status.code() == Some(22) && (transient_http(&output.stderr) || quota) {
+        && diagnostic == b"403";
+    if index && status.code() == Some(22) && (transient_http(&diagnostic) || quota) {
         return Err(std::io::Error::new(
-            if output.stderr == b"429" {
+            if diagnostic == b"429" && short_delay {
                 std::io::ErrorKind::WouldBlock
             } else {
                 std::io::ErrorKind::NotConnected
