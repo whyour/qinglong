@@ -190,8 +190,9 @@ impl Package<'_> {
         if !out.status.success() {
             if super::interrupted(out.status.code())
                 || (out.status.code() == Some(22)
-                    && (status == b"429" || status[0] == b'5')
-                    && self.url.starts_with("https://github.com/whyour/qinglong/releases/download/upgrade-rust-"))
+                    && (super::transient_http(status) || status == b"403")
+                    && (self.url.starts_with("https://github.com/whyour/qinglong/releases/download/upgrade-rust-")
+                        || super::asset::delivery_url(self.url)))
             {
                 if received > 0 && (!exact || received >= n - prefix) {
                     return Err(INVALID.into());
@@ -300,7 +301,7 @@ impl Package<'_> {
                 ..*self
             };
             let source = &source;
-            let switching_from_replica = replica.is_some();
+            let primary = replica.is_none() && alternate.is_none();
             let current = replica.as_deref();
             let results = std::thread::scope(|scope| {
                 let workers: Vec<_> = batch
@@ -324,13 +325,13 @@ impl Package<'_> {
             let mut failure = None;
             let mut received = 0;
             let mut retry = false;
-            let mut stalled = false;
+            let mut stalls = 0;
             for (part, outcome) in batch.into_iter().zip(results) {
                 match outcome {
                     Ok(Transfer::Complete) => received += self.length(part.start),
                     Ok(Transfer::Retry) => {
                         retry = true;
-                        stalled |= part.stalls > 0;
+                        stalls = stalls.max(part.stalls);
                         missing.push_front(part);
                     }
                     Ok(Transfer::NoRanges) if probing && alternate.is_none() => return Ok(false),
@@ -350,23 +351,41 @@ impl Package<'_> {
             if let Some(error) = failure {
                 return Err(error);
             }
-            // Only change sources after all siblings have settled. Keep the
-            // same deadline, prefixes and stall counts across the handoff.
-            if stalled {
+            // One isolated reset is common under parallel load. Shrink the
+            // window and retry just the missing suffix before spending a
+            // mirror or an anonymous API request. Never retry a bad digest.
+            if stalls == 1 && ((primary && !replicas.is_empty()) || alternate.is_some()) {
+                window.observe(received, started.elapsed(), true);
+                continue;
+            }
+            if stalls > 0 {
+                // Only change sources after every sibling has settled.
+                // Each alternate is consumed once. The last leg uses the
+                // original bound URL, with no new lookup or deadline.
                 if let Some(base) = replicas.pop_front() {
                     replica = Some(base);
                     eprintln!("Resuming verified upgrade segments via a static mirror");
                 } else if let Some(resolve) = fallback.take() {
                     replica = None;
-                    alternate = Some(resolve()?);
-                    eprintln!("Resuming upgrade via the official release API");
-                }
-                // Each alternate is consumed once. The original deadline and
-                // completed cache entries apply to all of them.
-                if replica.is_some() || alternate.is_some() && switching_from_replica {
-                    for part in &mut missing {
-                        part.stalls = 0;
+                    match resolve() {
+                        Ok(url) => {
+                            alternate = Some(url);
+                            eprintln!("Resuming upgrade via the official release API");
+                        }
+                        Err(e) if super::mirrors::unavailable(e.as_ref()) => {
+                            eprintln!("Release API unavailable, resuming the original upgrade URL");
+                        }
+                        Err(e) => return Err(e),
                     }
+                } else if alternate.take().is_some() {
+                    eprintln!("Release delivery interrupted, resuming the original upgrade URL");
+                } else {
+                    // No more switches. Keep the per-segment stall bound.
+                    window.observe(received, started.elapsed(), true);
+                    continue;
+                }
+                for part in &mut missing {
+                    part.stalls = 0;
                 }
             }
             window.observe(received, started.elapsed(), retry);
@@ -683,5 +702,43 @@ fn static_replica_accepts_an_exact_segment_without_range_support() -> Result<()>
     assert!(matches!(package.replica(&base,&mut part)?, Transfer::Complete));
     server.join().unwrap();
     assert_eq!(fs::read(target)?, b"abcdef");
+    Ok(())
+}
+
+#[test]
+fn unavailable_api_does_not_discard_progress_or_restart_resolution() -> Result<()> {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}/asset", listener.local_addr()?);
+    let server = std::thread::spawn(move || {
+        for (offset, body) in [(0, "ab"), (2, "cdef")] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let headers: Vec<_> = BufReader::new(&stream)
+                .lines()
+                .map(|line| line.unwrap())
+                .take_while(|line| !line.is_empty())
+                .collect();
+            assert!(headers.iter().any(|s| s.eq_ignore_ascii_case(&format!("range: bytes={offset}-5"))));
+            write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {offset}-5/6\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",6-offset).unwrap();
+        }
+    });
+    let root = tempfile::tempdir()?;
+    fs::create_dir(root.path().join(".tmp"))?;
+    let mut job = Job { root: root.path().to_owned(), state: serde_json::json!({}) };
+    let package = Package {
+        url: &url,
+        cache: root.path(),
+        size: 6,
+        until: Instant::now() + Duration::from_secs(10),
+    };
+    let mut calls = 0;
+    assert!(package.collect(&mut job, Some(|| {
+        calls += 1;
+        Err(transfer_error(Some(22), true))
+    }))?);
+    server.join().unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(fs::read(root.path().join("0"))?, b"abcdef");
     Ok(())
 }

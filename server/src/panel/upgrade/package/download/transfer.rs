@@ -116,7 +116,12 @@ fn receive(
     // the only diagnostic expected on stderr is the final HTTP status.
     let output = child.wait_with_output()?;
     let status = output.status;
-    if index && status.code() == Some(22) && transient_http(&output.stderr) {
+    // The public release API also uses 403 for anonymous quota exhaustion.
+    // This can only select an independently verified source. A 403 from
+    // another host or a missing release remains a hard index failure.
+    let quota = url.starts_with("https://api.github.com/repos/whyour/qinglong/releases/")
+        && output.stderr == b"403";
+    if index && status.code() == Some(22) && (transient_http(&output.stderr) || quota) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotConnected,
             "升级索引暂时不可用，请稍后重试",
