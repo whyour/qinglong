@@ -88,7 +88,8 @@ pub(super) fn index(branch: &str, path: &Path) -> Result<String> {
             std::fs::rename(direct, path)?;
             return Ok(hash);
         }
-        Err(e) if super::mirrors::network(e.as_ref()) => (),
+        Err(e) if super::mirrors::network(e.as_ref())
+            || (branch != "rust" && super::mirrors::unavailable(e.as_ref())) => (),
         Err(e) => return Err(e),
     }
     let metadata = tmp.path().join("release.json");
@@ -101,7 +102,7 @@ pub(super) fn index(branch: &str, path: &Path) -> Result<String> {
         "Accept: application/vnd.github+json",
     ) {
         Ok(_) => (),
-        Err(e) if branch != "rust" && super::mirrors::network(e.as_ref()) => {
+        Err(e) if branch != "rust" && super::mirrors::unavailable(e.as_ref()) => {
             return super::mirrors::index(branch, path, None, deadline);
         }
         Err(e) => return Err(e),
@@ -135,7 +136,7 @@ pub(super) fn index(branch: &str, path: &Path) -> Result<String> {
                 std::fs::rename(body, path)?;
                 return Ok(digest);
             }
-            Err(e) if super::mirrors::network(e.as_ref()) && branch != "rust" => {
+            Err(e) if super::mirrors::unavailable(e.as_ref()) && branch != "rust" => {
                 return super::mirrors::index(branch, path, Some(expected), deadline);
             }
             Err(e) if attempt == 0 && super::mirrors::network(e.as_ref()) => (),

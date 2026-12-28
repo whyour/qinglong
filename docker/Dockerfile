@@ -149,15 +149,7 @@ COPY docker/runtime/ shell/
 COPY sample/ sample/
 COPY tsconfig.json version.yaml package.json pnpm-lock.yaml LICENSE ./
 COPY --from=rustbin --chmod=0755 /qinglong-server bin/qinglong-server
-ARG UPGRADE_VERIFY_KEY
 RUN --network=none set -eu; \
-    if [ -n "${UPGRADE_VERIFY_KEY:-}" ]; then \
-      test "${#UPGRADE_VERIFY_KEY}" = 64; \
-      printf '%s' "$UPGRADE_VERIFY_KEY" | grep -Eq '^[0-9a-f]{64}$'; \
-      mkdir -p /etc/qinglong; \
-      printf '%s\n' "$UPGRADE_VERIFY_KEY" > /etc/qinglong/upgrade-ed25519.pub; \
-      chmod 0444 /etc/qinglong/upgrade-ed25519.pub; \
-    fi; \
     chmod +x shell/*.sh; ln -s qinglong-server bin/qinglong-runtime-shadow; \
     ln -s /ql/shell/task.sh /usr/local/bin/task; \
     ln -s /ql/shell/update.sh /usr/local/bin/ql; \

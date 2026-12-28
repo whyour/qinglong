@@ -191,7 +191,7 @@ impl Package<'_> {
         if !out.status.success() {
             if super::interrupted(out.status.code())
                 || (out.status.code() == Some(22)
-                    && (super::transient_http(status) || status == b"403")
+                    && (super::transient_http(status) || status == b"403" || status == b"404")
                     && (self.url.starts_with("https://github.com/whyour/qinglong/releases/download/upgrade-rust-")
                         || super::asset::delivery_url(self.url)))
             {

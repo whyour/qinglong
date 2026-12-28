@@ -20,26 +20,18 @@ pub(super) fn network(e: &(dyn std::error::Error + Send + Sync + 'static)) -> bo
         })
 }
 
-fn verify(key: &[u8], body: &[u8], signature: &[u8]) -> Result<()> {
-    use ring::signature::{ED25519, UnparsedPublicKey};
-    UnparsedPublicKey::new(&ED25519, key)
-        .verify(body, signature)
-        .map_err(|_| "invalid upgrade mirror signature".into())
-}
-
 pub(super) fn index(
     branch: &str,
     path: &Path,
     digest: Option<&str>,
     deadline: Instant,
 ) -> Result<String> {
-    let key = if digest.is_none() {
-        let pin = fs::read_to_string("/etc/qinglong/upgrade-ed25519.pub")
-            .map_err(|_| "official index unavailable; no trusted mirror key")?;
-        Some(data_encoding::HEXLOWER.decode(pin.trim().as_bytes())?)
-    } else {
-        None
-    };
+    // Only the two official channels have independently trusted HTTPS replicas.
+    // A known release digest stays binding, including while a mirror is syncing.
+    if !matches!(branch, "develop" | "master") {
+        return Err("unknown mirror channel".into());
+    }
+    let mut stale = false;
     let fetch = |url: &str, file: &Path, size| {
         let left = deadline.saturating_duration_since(Instant::now()).as_secs();
         if left == 0 {
@@ -55,34 +47,25 @@ pub(super) fn index(
             Err(e) if unavailable(e.as_ref()) => continue,
             Err(e) => return Err(e),
         };
-        if let Some(expected) = digest {
-            if hash != expected {
-                return Err("mirror index checksum mismatch".into());
-            }
-        } else if let Some(key) = &key {
-            let sig = tmp.path().join("latest.sig");
-            match fetch(&format!("{root}/latest.sig"), &sig, 64) {
-                Ok(_) => verify(key, &fs::read(&body)?, &fs::read(sig)?)?,
-                Err(e) if unavailable(e.as_ref()) => continue,
-                Err(e) => return Err(e),
-            }
-        } else {
-            return Err("untrusted mirror".into());
+        if digest.is_some_and(|expected| hash != expected) {
+            stale = true;
+            continue;
         }
         fs::rename(body, path)?;
         return Ok(hash);
+    }
+    if stale {
+        return Err("mirror index checksum mismatch".into());
     }
     Err("upgrade index unavailable".into())
 }
 
 #[test]
-fn signature_covers_exact_bytes_and_pinned_key() {
-    use ring::signature::{Ed25519KeyPair, KeyPair};
-    let key = Ed25519KeyPair::from_seed_unchecked(&[1; 32]).unwrap();
-    let signed = key.sign(b"index");
-    assert!(verify(key.public_key().as_ref(), b"index", signed.as_ref()).is_ok());
-    assert!(verify(key.public_key().as_ref(), b"changed", signed.as_ref()).is_err());
-    assert!(verify(&[0; 32], b"index", signed.as_ref()).is_err());
+fn only_published_channels_can_use_replicas() {
+    for branch in ["rust", "preview", "develop/other", ""] {
+        let err = index(branch, Path::new("unused"), None, Instant::now()).unwrap_err();
+        assert_eq!(err.to_string(), "unknown mirror channel");
+    }
 }
 
 pub(super) fn unavailable(e: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {

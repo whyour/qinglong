@@ -45,19 +45,7 @@ test('a legacy installation does not get packed into the standalone image', () =
 
 test('only a successful official channel push can promote tested artifacts', () => {
   const promote = workflow.jobs['promote-images'];
-  const signer = workflow.jobs['sign-upgrade-index'];
-  assert.equal(signer.needs, 'build');
-  assert.equal(signer.environment, 'upgrade-signing');
-  assert.equal(signer.if, promote.if);
-  assert.deepEqual(promote.needs, ['build', 'sign-upgrade-index']);
-  assert.doesNotMatch(
-    JSON.stringify(workflow.jobs['stage-upgrade-mirror']),
-    /UPGRADE_SIGNING_KEY/,
-  );
-  assert.match(
-    JSON.stringify(workflow.jobs['stage-upgrade-mirror']),
-    /UPGRADE_SIGNATURE_FILE/,
-  );
+  assert.equal(promote.needs, 'build');
   assert.equal(promote.permissions.packages, 'write');
   assert.deepEqual(workflow.permissions, { contents: 'read', actions: 'read' });
   const vm = require('node:vm');

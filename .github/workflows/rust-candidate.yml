@@ -94,7 +94,6 @@ jobs:
       TARGET_NAME: ${{ matrix.name }}
       LIBC: ${{ matrix.libc }}
       SOURCE_BRANCH: ${{ github.ref_name }}
-      UPGRADE_VERIFY_KEY: ${{ vars.UPGRADE_VERIFY_KEY }}
       SOURCE_COMMIT: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v6
@@ -311,7 +310,7 @@ jobs:
           node server/acceptance/channel-index.cjs current indexes/current "$GITHUB_SHA" "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" installer.cjs
           for branch in develop master; do
             node docker/verify-release-index.cjs current/verified indexes/current "$branch"
-            QL_MIRROR_REHEARSAL=1 node scripts/stage-upgrade-mirror.cjs current/verified indexes/current "$branch" "$RUNNER_TEMP/upgrade-$branch"
+            node scripts/stage-upgrade-mirror.cjs current/verified indexes/current "$branch" "$RUNNER_TEMP/upgrade-$branch"
           done
       - uses: actions/upload-artifact@v6
         with:

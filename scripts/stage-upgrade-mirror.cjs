@@ -5,7 +5,6 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const assert = require('node:assert/strict');
 const { verifiedBuildId } = require('./publish-upgrade-bundles.cjs');
-const { sign, verify } = require('./upgrade-signing.cjs');
 const chunk = 512 * 1024;
 function stage(directory, indexes, branch, destination, env = process.env) {
   const buildId = verifiedBuildId(
@@ -23,20 +22,6 @@ function stage(directory, indexes, branch, destination, env = process.env) {
   const bytes = fs.readFileSync(path.join(indexes, branch + '.json'));
   const index = JSON.parse(bytes);
   assert.deepEqual(bytes, Buffer.from(JSON.stringify(index) + '\n'));
-  let signature;
-  if (env.UPGRADE_SIGNATURE_FILE !== undefined) {
-    signature = fs.readFileSync(env.UPGRADE_SIGNATURE_FILE);
-    verify(bytes, signature, env.UPGRADE_VERIFY_KEY);
-  } else if (env.UPGRADE_SIGNING_KEY || env.UPGRADE_VERIFY_KEY) {
-    signature = sign(bytes, env);
-  } else {
-    assert.ok(
-      env.GITHUB_EVENT_NAME !== 'push' ||
-        !['develop', 'master'].includes(env.GITHUB_REF_NAME) ||
-        env.QL_MIRROR_REHEARSAL === '1',
-      'Official upgrade mirrors require a signature',
-    );
-  }
   fs.mkdirSync(destination);
   for (const [target, item] of Object.entries(index.packages)) {
     const source = path.join(
@@ -60,10 +45,6 @@ function stage(directory, indexes, branch, destination, env = process.env) {
     }
     assert.equal(check.digest('hex'), item.sha256);
   }
-  if (signature)
-    fs.writeFileSync(path.join(destination, 'latest.sig'), signature, {
-      flag: 'wx',
-    });
   fs.writeFileSync(path.join(destination, 'latest.json'), bytes, {
     flag: 'wx',
   });

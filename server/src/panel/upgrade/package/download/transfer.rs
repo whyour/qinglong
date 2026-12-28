@@ -490,18 +490,18 @@ fn official_candidate(
     Ok(binding)
 }
 
-pub(super) fn official_available(branch: &str, target: &str, version: &str) -> Result<Value> {
+pub(super) fn official_available(branch: &str, target: &str) -> Result<(String, Value)> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("index.json");
     let sha = fetch(&channel(branch), &path, INDEX, None)?;
     let index = read_json(&path, INDEX)?;
-    Ok(
-        if official_candidate(&index, branch, target, version).is_ok() {
-            json!(confirmation(branch, target, &sha))
-        } else {
-            Value::Null
-        },
-    )
+    let version = index["version"].as_str().unwrap_or_default();
+    let binding = if official_candidate(&index, branch, target, version).is_ok() {
+        json!(confirmation(branch, target, &sha))
+    } else {
+        Value::Null
+    };
+    Ok((version.to_owned(), binding))
 }
 
 #[test]
