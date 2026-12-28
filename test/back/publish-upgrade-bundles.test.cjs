@@ -807,3 +807,79 @@ test('static replicas preserve all 11 bound archives and sign the exact index', 
     assert.equal(fs.existsSync(out + '-invalid'), false);
   }
 });
+
+test('release signatures bind both Python image sets and cannot be replaced after promotion', (t) => {
+  const { generateKeyPairSync } = require('node:crypto');
+  const { signRelease } = require('../../scripts/upgrade-signing.cjs');
+  const { stage } = require('../../scripts/stage-upgrade-mirror.cjs');
+  const {
+    buildChannelIndex,
+  } = require('../../scripts/publish-upgrade-bundles.cjs');
+  const { directory, options, write } = fixture(t);
+  const version = require('../../package.json').version;
+  write(options.commit, 'validated', version);
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const pin = Buffer.from(
+    publicKey.export({ format: 'jwk' }).x,
+    'base64url',
+  ).toString('hex');
+  for (const branch of ['develop', 'master']) {
+    const { index } = buildChannelIndex({
+      ...options,
+      version,
+      branch,
+      rustChannel: true,
+    });
+    const bytes = Buffer.from(JSON.stringify(index) + '\n');
+    fs.writeFileSync(path.join(directory, branch + '.json'), bytes);
+    const env = {
+      GITHUB_EVENT_NAME: 'push',
+      GITHUB_REF_NAME: branch,
+      GITHUB_SHA: options.commit,
+      GITHUB_RUN_ID: '100',
+      GITHUB_RUN_ATTEMPT: '2',
+    };
+    const signer = {
+      ...env,
+      UPGRADE_SIGNING_KEY: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+      UPGRADE_VERIFY_KEY: pin,
+    };
+    const inventory = Object.entries(index.packages).flatMap(([target, item]) =>
+      ['3.11', '3.12'].map((python) => ({
+        probe: { target },
+        python,
+        upgradeVerifyKey: pin,
+        binarySha256: item.rustUpgrade.backendSha256,
+        bundleSha256: item.sha256,
+        revision: options.commit,
+      })),
+    );
+    const sign = () => signRelease(bytes, inventory, signer);
+    const out = path.join(directory, branch + '-detached');
+    const file = out + '.sig';
+    const input = {
+      ...env,
+      UPGRADE_VERIFY_KEY: pin,
+      UPGRADE_SIGNATURE_FILE: file,
+    };
+    const signature = sign();
+    assert.throws(() => signRelease(bytes, inventory, env));
+    assert.throws(() => signRelease(bytes, inventory.slice(1), signer));
+    assert.throws(() =>
+      signRelease(bytes, inventory, { ...signer, GITHUB_RUN_ID: '101' }),
+    );
+    assert.throws(() =>
+      signRelease(bytes, inventory, { ...signer, GITHUB_REF_NAME: 'other' }),
+    );
+    inventory[0].upgradeVerifyKey = '0'.repeat(64);
+    assert.throws(sign);
+    assert.throws(() => stage(directory, directory, branch, out, env));
+    fs.writeFileSync(file, Buffer.alloc(64));
+    assert.throws(() => stage(directory, directory, branch, out, input));
+    assert.equal(fs.existsSync(out), false);
+    fs.writeFileSync(file, signature);
+    stage(directory, directory, branch, out, input);
+    assert.deepEqual(fs.readFileSync(path.join(out, 'latest.sig')), signature);
+    assert.deepEqual(fs.readFileSync(path.join(out, 'latest.json')), bytes);
+  }
+});

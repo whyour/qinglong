@@ -83,6 +83,10 @@ try:
     assert state["Running"] and state["Health"]["Status"] == "healthy", state["Status"]
     assert docker("inspect", "-f", "{{.Image}}", cid) == image
     assert docker("exec", cid, "sha256sum", binary).split()[0] == build["sha256"]
+    pin = os.environ.get("UPGRADE_VERIFY_KEY", "")
+    if pin:
+        assert len(pin) == 64 and all(c in "0123456789abcdef" for c in pin)
+        assert docker("exec", cid, "cat", "/etc/qinglong/upgrade-ed25519.pub") == pin
     # Under Linux binfmt_misc, /proc/1/exe may point at the QEMU interpreter.
     # Require the exact native invocation even in that case.
     exe = docker("exec", cid, "readlink", "/proc/1/exe")
@@ -167,5 +171,6 @@ finally:
 meta = dict(branch=branch, python=python, tag=tag, image=image, role="rust", revision=revision, ui=revision,
             platform=platform, bytes=spec["Size"], binarySha256=build["sha256"],
             probe=probe, healthcheck=config["Healthcheck"], bundleSha256=package["sha256"])
+meta["upgradeVerifyKey"] = pin
 (output / "image.json").write_text(json.dumps(meta, indent=2) + "\n")
 print(json.dumps(meta))

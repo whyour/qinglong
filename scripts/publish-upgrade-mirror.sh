@@ -5,6 +5,7 @@ case "$GITHUB_REF_NAME" in develop|master) ;; *) exit 1 ;; esac
 ref="upgrade-rust-$GITHUB_REF_NAME"
 test "$GITHUB_REPOSITORY" = whyour/qinglong
 test "$GITHUB_EVENT_NAME" = push
+test "$(wc -c <mirror/latest.sig)" -eq 64
 test "$GITHUB_SHA" = "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$GITHUB_REF_NAME" --jq .object.sha)"
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT

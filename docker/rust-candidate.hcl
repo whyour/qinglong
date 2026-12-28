@@ -4,6 +4,7 @@ variable "PLATFORM" {}
 variable "LIBC" {}
 variable "TARGET_NAME" {}
 variable "NATIVE_DIR" {}
+variable "UPGRADE_VERIFY_KEY" { default = "" }
 
 group "default" {
   targets = ["candidate", "python311", "upgrade"]
@@ -16,6 +17,7 @@ target "platform" {
   contexts = { rustbin = NATIVE_DIR }
   args = {
     SOURCE_COMMIT = SOURCE_COMMIT
+    UPGRADE_VERIFY_KEY = UPGRADE_VERIFY_KEY
     LIBC = LIBC
     QL_BRANCH = SOURCE_BRANCH == "rust" ? "rust" : (SOURCE_BRANCH == "master" ? "master" : "develop")
     PANEL_HOME = LIBC == "glibc" ? "/home/qinglong" : "/root"

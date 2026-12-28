@@ -172,8 +172,42 @@ jobs:
 
   # Candidate jobs never see publication credentials. Only this caller can
   # promote a fully verified run from the current head of an official branch.
-  promote-images:
+  sign-upgrade-index:
     needs: build
+    if: github.repository == 'whyour/qinglong' && github.event_name == 'push' && !github.event.deleted && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master')
+    environment: upgrade-signing
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: release-inventory-${{ github.sha }}
+          path: verified
+      - uses: actions/download-artifact@v7
+        with:
+          name: indexes-${{ github.sha }}
+          path: indexes
+      - name: Sign only the exact verified index and image set
+        env:
+          UPGRADE_SIGNING_KEY: ${{ secrets.UPGRADE_SIGNING_KEY }}
+          UPGRADE_VERIFY_KEY: ${{ vars.UPGRADE_VERIFY_KEY }}
+        run: node scripts/upgrade-signing.cjs "indexes/current/$GITHUB_REF_NAME.json" verified/release-inventory.json
+      - uses: actions/upload-artifact@v6
+        with:
+          name: upgrade-signature-${{ github.sha }}
+          path: latest.sig
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 2
+
+  promote-images:
+    needs: [build, sign-upgrade-index]
     if: github.repository == 'whyour/qinglong' && github.event_name == 'push' && !github.event.deleted && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master')
     permissions:
       contents: read
@@ -315,7 +349,7 @@ jobs:
         run: node scripts/publish-upgrade-bundles.cjs upgrades "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" indexes/current
 
   stage-upgrade-mirror:
-    needs: publish-upgrade-bundles
+    needs: [publish-upgrade-bundles, sign-upgrade-index]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -337,9 +371,13 @@ jobs:
         with:
           name: indexes-${{ github.sha }}
           path: indexes
+      - uses: actions/download-artifact@v7
+        with:
+          name: upgrade-signature-${{ github.sha }}
+          path: signature
       - name: Stage the verified native upgrade mirror
         env:
-          UPGRADE_SIGNING_KEY: ${{ secrets.UPGRADE_SIGNING_KEY }}
+          UPGRADE_SIGNATURE_FILE: signature/latest.sig
           UPGRADE_VERIFY_KEY: ${{ vars.UPGRADE_VERIFY_KEY }}
         run: node scripts/stage-upgrade-mirror.cjs upgrades indexes/current "$GITHUB_REF_NAME" mirror
       - name: Publish the matching static snapshot
