@@ -358,10 +358,14 @@ test('React Router keeps nested navigation and redirects with its declared route
     await router.navigate('/legacy');
     assert.equal(router.state.location.pathname, '/scripts/demo');
     assert.equal(router.state.loaderData.script, 'demo');
-    // History navigation returns before its loader completes.
+    // v7 also reports the current idle state when subscribing. Wait
+    // for the actual history entry and its loader to settle.
     await new Promise((resolve) => {
       const unsubscribe = router.subscribe((state) => {
-        if (state.navigation.state === 'idle') {
+        if (
+          state.navigation.state === 'idle' &&
+          state.location.pathname === '/scripts/example'
+        ) {
           unsubscribe();
           resolve();
         }
@@ -369,6 +373,7 @@ test('React Router keeps nested navigation and redirects with its declared route
       router.navigate(-1);
     });
     assert.equal(router.state.location.pathname, '/scripts/example');
+    assert.equal(router.state.loaderData.script, 'example');
   } finally {
     router.dispose();
   }
