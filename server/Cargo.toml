@@ -23,7 +23,7 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
-jsonwebtoken = { version = "9", default-features = false }
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto"] }
 tempfile = "3"
 tar = { version = "0.4.46", default-features = false }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "fs", "io-util", "time", "process"] }

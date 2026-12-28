@@ -100,7 +100,7 @@ async fn revoke(Json(input): Json<Revocation>) -> Json<Selection> {
 // Merged only into the private Unix socket. The HTTP listener has no signing route.
 pub(super) fn router() -> Result<Router, Box<dyn Error>> {
     let secret = env::var("JWT_SECRET")?;
-    let key = Arc::new(EncodingKey::from_secret(secret.as_bytes()));
+    let key = Arc::new(EncodingKey::from_secret(secret.as_bytes())?);
     Ok(Router::new()
         .route("/panel/v1/session/issue", post(issue))
         .route("/panel/v1/session/revoke", post(revoke))

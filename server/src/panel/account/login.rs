@@ -37,11 +37,11 @@ pub(crate) struct LoginState {
 }
 
 impl LoginState {
-    pub(crate) fn create(secret: &str) -> Self {
-        Self {
-            signer: Arc::new(EncodingKey::from_secret(secret.as_bytes())),
+    pub(crate) fn create(secret: &str) -> jsonwebtoken::errors::Result<Self> {
+        Ok(Self {
+            signer: Arc::new(EncodingKey::from_secret(secret.as_bytes())?),
             throttle: Default::default(),
-        }
+        })
     }
 }
 
