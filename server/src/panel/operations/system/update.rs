@@ -105,38 +105,83 @@ async fn check(admin: &Admin) -> Option<Value> {
         .kill_on_drop(true)
         .output()
         .await
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let mut latest = compare(
-        &current,
-        std::str::from_utf8(&output.stdout)
-            .ok()?
-            .strip_suffix("\n200")?,
-    )?;
-    // An unavailable index is different from a verified missing package.
-    // Neither condition should advertise an installable official release.
-    let remote = latest["lastVersion"].as_str()?;
-    if latest["hasNewVersion"] == true || field(&current, "version:")? == remote {
-        let version = latest["lastVersion"].as_str()?.to_owned();
-        let available =
-            tokio::task::spawn_blocking(move || release::download::official_available(&version))
-                .await
-                .ok()
-                .flatten();
-        latest["nativeAvailable"] = available
-            .as_ref()
-            .map_or(Value::Null, |v| json!(v.is_string()));
-        latest["upgradeTarget"] = available.unwrap_or_default();
-        if !latest["upgradeTarget"].is_string() {
-            latest["hasNewVersion"] = json!(false);
+        .ok();
+    // An unavailable notes service can be skipped. A successful response
+    // with an invalid version must not silently authorize another target.
+    let notes = match output {
+        Some(response) if response.status.success() && response.stdout.ends_with(b"\n200") => {
+            let body = std::str::from_utf8(&response.stdout).ok()?.strip_suffix("\n200")?;
+            Some(compare(&current, body)?)
         }
-    } else {
+        _ => None,
+    };
+    if let Some(latest) = &notes
+        && latest["hasNewVersion"] != true
+        && field(&current, "version:")? != latest["lastVersion"].as_str()?
+    {
+        return checked_release(&current, notes, None);
+    }
+    let available = tokio::task::spawn_blocking(release::download::official_available)
+        .await
+        .ok()
+        .flatten();
+    checked_release(&current, notes, available)
+}
+
+// Release notes are optional. When present, keep their version bound to
+// the selected package. Without them, only a validated native index can
+// supply a version, and the same downgrade rules still apply.
+fn checked_release(
+    current: &str,
+    notes: Option<Value>,
+    available: Option<(String, Value)>,
+) -> Option<Value> {
+    let mut latest = match notes {
+        Some(v) => v,
+        None => {
+            let (version, binding) = available.as_ref()?;
+            if !binding.is_string() {
+                return None;
+            }
+            compare(current, &format!("version: {version}"))?
+        }
+    };
+    let remote = latest["lastVersion"].as_str()?;
+    if latest["hasNewVersion"] != true && field(current, "version:")? != remote {
         latest["nativeAvailable"] = json!(false);
         latest["olderRelease"] = json!(true);
+        return Some(latest);
+    }
+    let target = available.map(|(version, binding)| {
+        if version == remote { binding } else { Value::Null }
+    });
+    latest["nativeAvailable"] = target.as_ref().map_or(Value::Null, |v| json!(v.is_string()));
+    latest["upgradeTarget"] = target.unwrap_or_default();
+    if !latest["upgradeTarget"].is_string() {
+        latest["hasNewVersion"] = json!(false);
     }
     Some(latest)
+}
+
+#[test]
+fn official_index_works_without_release_notes_but_cannot_change_their_version() {
+    let current = "version: 2.25.0";
+    let index = |version: &str| Some((version.to_owned(), json!("bound")));
+    let newer = checked_release(current, None, index("2.26.0")).unwrap();
+    assert_eq!(newer["hasNewVersion"], true);
+    assert_eq!(newer["upgradeTarget"], "bound");
+    let same = checked_release(current, None, index("2.25.0")).unwrap();
+    assert_eq!(same["hasNewVersion"], false);
+    assert_eq!(same["nativeAvailable"], true);
+    let older = checked_release(current, None, index("2.24.0")).unwrap();
+    assert_eq!(older["olderRelease"], true);
+    assert!(older["upgradeTarget"].is_null());
+    let notes = compare(current, "version: 2.26.0");
+    let mismatch = checked_release(current, notes, index("2.25.0")).unwrap();
+    assert_eq!(mismatch["nativeAvailable"], false);
+    assert!(mismatch["upgradeTarget"].is_null());
+    assert!(checked_release(current, None, None).is_none());
+    assert!(checked_release(current, None, Some(("2.26.0".into(), Value::Null))).is_none());
 }
 
 // Hold the guard until the actual child is reaped. Do not waitpid(-1) here:

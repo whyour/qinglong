@@ -9,7 +9,7 @@ use super::{
 };
 use axum::{
     Extension,
-    extract::{FromRequest, Multipart, Request},
+    extract::{FromRequest, Multipart, Request, State},
     http::{Method, StatusCode, Uri, header},
     response::IntoResponse,
 };
@@ -92,7 +92,7 @@ fn skip_history(body: &Value) -> Result<bool, Failure> {
 }
 
 pub(super) async fn history(
-    Extension(state): Extension<Scripts>,
+    State(state): State<Scripts>,
     Extension(en): Extension<bool>,
     uri: Uri,
 ) -> Reply {
@@ -165,7 +165,7 @@ async fn multipart(request: Request) -> Result<(Value, Option<File>), Failure> {
 }
 
 pub(super) async fn write(
-    Extension(state): Extension<Scripts>,
+    State(state): State<Scripts>,
     Extension(en): Extension<bool>,
     mut request: Request,
 ) -> Reply {

@@ -45,6 +45,15 @@ pub fn main() -> Result<(), Box<dyn Error>> {
         println!("{report}");
         return Ok(());
     }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--preflight-volume")) {
+        let args: Vec<_> = env::args_os().skip(2).collect();
+        let [data] = args.as_slice() else {
+            return Err("usage: qinglong-server --preflight-volume DATA_DIRECTORY".into());
+        };
+        bootstrap::preflight(Path::new(data))?;
+        println!("Offline database migration and account snapshot checks passed");
+        return Ok(());
+    }
     let standalone = env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--http"));
     // The main block_on thread owns the scheduler's non-Send SQLite state.
     // One worker keeps HTTP, timers and child notifications moving while a
@@ -78,10 +87,11 @@ async fn run_panel() -> Result<(), Box<dyn Error>> {
     if let [mode] = args.as_slice()
         && mode == "--execution-uuid"
     {
-        println!(
-            "{}",
-            panel::execution_uuid().ok_or("randomness unavailable")?
-        );
+        // Public receipt ID, returned only to the invoking wrapper. No token
+        // or credential is accepted by this command. Propagate broken pipes.
+        use std::io::Write;
+        let id = panel::execution_uuid().ok_or("randomness unavailable")?;
+        writeln!(std::io::stdout().lock(), "{id}")?;
         return Ok(());
     }
     if let [mode] = args.as_slice()
