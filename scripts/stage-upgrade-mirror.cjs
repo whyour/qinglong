@@ -6,6 +6,7 @@ const crypto = require('node:crypto');
 const assert = require('node:assert/strict');
 const { verifiedBuildId } = require('./publish-upgrade-bundles.cjs');
 const chunk = 512 * 1024;
+const pack = 8 * chunk;
 function stage(directory, indexes, branch, destination, env = process.env) {
   const buildId = verifiedBuildId(
     {
@@ -42,6 +43,14 @@ function stage(directory, indexes, branch, destination, env = process.env) {
         flag: 'wx',
       });
       check.update(fs.readFileSync(out));
+    }
+    // GitLab can serve a complete run in one request. Keep the original
+    // segments for partial caches, older clients and Gitee.
+    for (let offset = 0; offset + chunk < data.length; offset += pack) {
+      const out = path.join(dir, 'pack-' + offset);
+      const bytes = data.subarray(offset, offset + pack);
+      fs.writeFileSync(out, bytes, { flag: 'wx' });
+      assert.deepEqual(fs.readFileSync(out), bytes);
     }
     assert.equal(check.digest('hex'), item.sha256);
   }

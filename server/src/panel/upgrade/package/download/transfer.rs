@@ -70,7 +70,9 @@ fn receive(
     accept: &str,
 ) -> Result<String> {
     let metadata = accept == "Accept: application/vnd.github+json";
-    let index = (metadata || limit <= INDEX) && job.is_none();
+    let index = job.is_none()
+        && (metadata || limit <= INDEX || accept == "Accept: application/octet-stream");
+    let started = Instant::now();
     // Use a private header file for static segments. This works with curl
     // versions that cannot reliably expand %header on an HTTP failure.
     let headers = if index && accept == "Accept: application/octet-stream" {
@@ -125,6 +127,25 @@ fn receive(
     // the only diagnostic expected on stderr is the final HTTP status.
     let output = child.wait_with_output()?;
     let status = output.status;
+    if index && !status.success() {
+        // Never log URLs, response bodies, headers or custom hosts.
+        let source = match url.split('/').nth(2) {
+            Some("github.com") => "github",
+            Some("api.github.com") => "github-api",
+            Some("gitlab.com") => "gitlab",
+            Some("gitee.com") => "gitee",
+            _ => "other",
+        };
+        let http = std::str::from_utf8(&output.stderr).ok()
+            .and_then(|s| s.parse::<u16>().ok()).unwrap_or_default();
+        eprintln!("Upgrade source={source} http={http} curl={} elapsed_ms={} budget_s={timeout}",
+            status.code().unwrap_or(-1), started.elapsed().as_millis());
+        if (http == 404 || status.code() == Some(28)) && url.starts_with("https://gitlab.com/whyour/qinglong-static/")
+            && url.contains("/pack-")
+        {
+            return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "unavailable static pack").into());
+        }
+    }
     // The public release API also uses 403 for anonymous quota exhaustion.
     // This can only select an independently verified source. A 403 from
     // another host or a missing release remains a hard index failure.

@@ -13,6 +13,24 @@ use std::{
 // A 1 MiB range cannot complete on an 8 KiB/s link in a 120s slice.
 const CHUNK: u64 = 512 << 10;
 const WIDTH: usize = 3;
+const PACK: u64 = 8 * CHUNK;
+
+// A pack may only cover holes. Never fetch a completed segment twice.
+fn pack_count(size: u64, missing: &std::collections::VecDeque<Segment>) -> usize {
+    let Some(first) = missing.front() else { return 0 };
+    if first.start % PACK != 0 || size - first.start <= CHUNK {
+        return 0;
+    }
+    let count = (size - first.start).min(PACK).div_ceil(CHUNK) as usize;
+    if missing.len() >= count && missing.iter().take(count).enumerate()
+        .all(|(i, part)| part.start == first.start + i as u64 * CHUNK && part.prefix.is_none())
+    {
+        count
+    } else {
+        0
+    }
+}
+
 const INVALID: &str = "升级包分段响应不匹配，已停止下载";
 const TIMEOUT: &str = "下载超时，已保留完整分段，请重试";
 const INTERRUPTED: &str = "下载连接中断，已保留完整分段，请重试";
@@ -271,6 +289,37 @@ impl Package<'_> {
         }
     }
 
+    fn pack(&self, base: &str, start: u64) -> Result<Option<Transfer>> {
+        let dir = tempfile::tempdir_in(self.cache)?;
+        let file = dir.path().join("pack");
+        let bytes = (self.size - start).min(PACK);
+        if let Err(e) = receive(
+            &format!("{base}/pack-{start}"), &file, bytes, None,
+            self.seconds()?.min(120), "Accept: application/octet-stream",
+        ) {
+            let kind = e.downcast_ref::<io::Error>().map(io::Error::kind);
+            return match kind {
+                Some(io::ErrorKind::Unsupported) => Ok(None),
+                Some(io::ErrorKind::WouldBlock) => Ok(Some(Transfer::Throttled)),
+                _ if super::mirrors::unavailable(e.as_ref()) => Ok(Some(Transfer::Retry)),
+                _ => Err(e),
+            };
+        }
+        let mut input = fs::File::open(file)?;
+        if input.metadata()?.len() != bytes {
+            return Err(INVALID.into());
+        }
+        for offset in (start..start + bytes).step_by(CHUNK as usize) {
+            let mut part = tempfile::NamedTempFile::new_in(self.cache)?;
+            let n = self.length(offset);
+            if io::copy(&mut (&mut input).take(n), part.as_file_mut())? != n {
+                return Err(INVALID.into());
+            }
+            part.persist(self.cache.join(offset.to_string()))?;
+        }
+        Ok(Some(Transfer::Complete))
+    }
+
     fn collect(
         &self,
         job: &mut Job,
@@ -298,8 +347,32 @@ impl Package<'_> {
         let mut window = Window::new();
         let mut probing = true;
         let mut cooldowns = 0;
+        let mut packs = true;
         while !missing.is_empty() {
-            let width = if cooldowns > 0 { 1 } else { window.width };
+            let gitlab = replica.as_deref().filter(|url| url.starts_with("https://gitlab.com/"));
+            let mut interrupted_pack = None;
+            if let Some(base) = gitlab.filter(|_| packs) {
+                let count = pack_count(self.size, &missing);
+                if count > 0 {
+                    match self.pack(base, missing[0].start)? {
+                        Some(Transfer::Complete) => {
+                            for part in missing.drain(..count) {
+                                done += self.length(part.start);
+                            }
+                            job.progress(done, self.size)?;
+                            probing = false;
+                            continue;
+                        }
+                        None => packs = false,
+                        Some(outcome) => {
+                            missing[0].stalls = u8::from(matches!(outcome, Transfer::Retry));
+                            interrupted_pack = Some(outcome);
+                        }
+                    }
+                }
+            }
+            // One stream on the quota-limited mirror also keeps gaps ordered.
+            let width = if cooldowns > 0 || gitlab.is_some() { 1 } else { window.width };
             let mut batch: Vec<_> = missing.drain(..width.min(missing.len())).collect();
             let started = Instant::now();
             // Join every started worker, even if a sibling failed or a
@@ -311,7 +384,9 @@ impl Package<'_> {
             let source = &source;
             let primary = replica.is_none() && alternate.is_none();
             let current = replica.as_deref();
-            let results = std::thread::scope(|scope| {
+            let results = if let Some(outcome) = interrupted_pack {
+                vec![Ok(outcome)]
+            } else { std::thread::scope(|scope| {
                 let workers: Vec<_> = batch
                     .iter_mut()
                     .map(|part| {
@@ -329,7 +404,7 @@ impl Package<'_> {
                         worker?.join().map_err(|_| "download worker interrupted")?
                     })
                     .collect::<Vec<_>>()
-            });
+            }) };
             let mut failure = None;
             let mut received = 0;
             let mut retry = false;
@@ -392,6 +467,7 @@ impl Package<'_> {
                 // Each alternate is consumed once. The last leg uses the
                 // original bound URL, with no new lookup or deadline.
                 if let Some(base) = replicas.pop_front() {
+                    missing.make_contiguous().sort_unstable_by_key(|part| part.start);
                     replica = Some(base);
                     eprintln!("Resuming verified upgrade segments via a static mirror");
                 } else if let Some(resolve) = fallback.take() {
@@ -812,5 +888,52 @@ fn mirror_rate_limit_is_distinct_from_missing_segments() -> Result<()> {
     }
     server.join().unwrap();
     assert!(!cache.path().join("0").exists());
+    Ok(())
+}
+
+#[test]
+fn gitlab_packs_preserve_cache_gaps_and_partial_tails() {
+    let mut missing: std::collections::VecDeque<_> = (0..10)
+        .map(|i| Segment { start: i * CHUNK, prefix: None, stalls: 0 })
+        .collect();
+    let size = 9 * CHUNK + 7;
+    assert_eq!(pack_count(size, &missing), 8);
+    missing.remove(3);
+    assert_eq!(pack_count(size, &missing), 0);
+    missing.drain(..7);
+    assert_eq!(pack_count(size, &missing), 2);
+    assert_eq!(pack_count(9 * CHUNK, &missing), 0);
+    missing[1].prefix = Some(tempfile::NamedTempFile::new().unwrap());
+    assert_eq!(pack_count(size, &missing), 0);
+}
+
+#[test]
+fn packed_replica_validates_before_splitting_into_resume_files() -> Result<()> {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let size = CHUNK * 2 + 5;
+    let server = std::thread::spawn(move || {
+        for n in [size - 1, size] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = BufReader::new(&stream).lines();
+            assert!(request.next().unwrap().unwrap().starts_with("GET /pack-0 "));
+            for line in request {
+                if line.unwrap().is_empty() { break; }
+            }
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n").unwrap();
+            stream.write_all(&vec![42; n as usize]).unwrap();
+        }
+    });
+    let cache = tempfile::tempdir()?;
+    let package = Package { url: &base, cache: cache.path(), size, until: Instant::now() + Duration::from_secs(15) };
+    assert!(package.pack(&base, 0).is_err());
+    assert_eq!(fs::read_dir(cache.path())?.count(), 0);
+    assert!(matches!(package.pack(&base, 0)?, Some(Transfer::Complete)));
+    server.join().unwrap();
+    for start in [0, CHUNK, 2 * CHUNK] {
+        assert_eq!(fs::read(cache.path().join(start.to_string()))?, vec![42; package.length(start) as usize]);
+    }
     Ok(())
 }

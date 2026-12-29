@@ -32,17 +32,17 @@ pub(super) fn index(
         return Err("unknown mirror channel".into());
     }
     let mut stale = false;
-    let fetch = |url: &str, file: &Path, size| {
+    for (i, root) in roots(branch).into_iter().enumerate() {
         let left = deadline.saturating_duration_since(Instant::now()).as_secs();
         if left == 0 {
             return Err("upgrade index timeout".into());
         }
-        receive(url, file, size, None, left.min(4), "Accept: */*")
-    };
-    for root in roots(branch) {
+        // Share the remaining channel deadline. Reserve time for GitLab
+        // when Gitee stalls, and allow slow TLS handshakes on either site.
+        let budget = if i == 0 { left.div_ceil(2).min(7) } else { left };
         let tmp = tempfile::tempdir_in(path.parent().ok_or("invalid index destination")?)?;
         let body = tmp.path().join("latest.json");
-        let hash = match fetch(&format!("{root}/latest.json"), &body, INDEX) {
+        let hash = match receive(&format!("{root}/latest.json"), &body, INDEX, None, budget, "Accept: */*") {
             Ok(hash) => hash,
             Err(e) if unavailable(e.as_ref()) => continue,
             Err(e) => return Err(e),

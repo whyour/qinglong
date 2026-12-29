@@ -785,6 +785,7 @@ test('static replicas preserve all 11 bound archives and the exact official inde
       const data = Buffer.concat(
         ['0', '524288'].map((n) => fs.readFileSync(path.join(parts, n))),
       );
+      assert.deepEqual(fs.readFileSync(path.join(parts, 'pack-0')), data);
       assert.deepEqual(
         data,
         fs.readFileSync(
