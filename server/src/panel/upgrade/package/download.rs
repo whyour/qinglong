@@ -69,7 +69,7 @@ pub(crate) fn preview_check() -> Option<Value> {
     transfer::preview_check(&package_key().ok()?).ok()
 }
 
-pub(crate) fn official_available(version: &str) -> Option<Value> {
+pub(crate) fn official_available() -> Option<(String, Value)> {
     if ["QL_UPGRADE_INDEX_URL", "QL_UPGRADE_FILE"]
         .iter()
         .any(|name| env::var_os(name).is_some_and(|v| !v.is_empty()))
@@ -77,7 +77,7 @@ pub(crate) fn official_available(version: &str) -> Option<Value> {
         return None;
     }
     let branch = super::release_branch();
-    transfer::official_available(branch, &package_key().ok()?, version).ok()
+    transfer::official_available(branch, &package_key().ok()?).ok()
 }
 
 fn probe_command(action: &str) -> Process {

@@ -100,17 +100,52 @@ impl Inbox {
     }
 }
 
-fn probe(db: &Connection, ready: bool) -> Reply {
-    if ready
-        && db
-            .prepare_cached("SELECT COUNT(*) FROM Crontabs WHERE id=0")
-            .and_then(|mut stmt| stmt.query_row([], |r| r.get::<_, u64>(0)))
-            .is_ok()
+// Preserve the public health response. Record a bounded diagnostic only
+// when the scheduler really rejected a probe, without SQL or credentials.
+fn probe_failure(reason: &'static str) -> Reply {
+    use std::{sync::Mutex, time::Instant};
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    if let Ok(mut last) = LAST.try_lock()
+        && last.is_none_or(|at| at.elapsed() >= Duration::from_secs(15))
     {
-        Reply::new(json!({"code":200}))
-    } else {
-        Reply::unavailable()
+        *last = Some(Instant::now());
+        eprintln!("scheduler health unavailable: {reason}");
     }
+    Reply::unavailable()
+}
+
+fn probe(db: &Connection, ready: bool) -> Reply {
+    if !ready {
+        return probe_failure("schedule not ready");
+    }
+    match db
+        .prepare_cached("SELECT COUNT(*) FROM Crontabs WHERE id=0")
+        .and_then(|mut stmt| stmt.query_row([], |r| r.get::<_, u64>(0)))
+    {
+        Ok(_) => Reply::new(json!({"code":200})),
+        Err(e) if matches!(
+            e.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        ) => probe_failure("database busy"),
+        Err(_) => probe_failure("database read failed"),
+    }
+}
+
+#[test]
+fn probe_checks_the_live_schedule_and_recovers_when_the_lock_is_released() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("health.sqlite");
+    let writer = Connection::open(&path)?;
+    writer.execute_batch("PRAGMA journal_mode=DELETE; CREATE TABLE Crontabs(id INTEGER PRIMARY KEY)")?;
+    let reader = Connection::open(&path)?;
+    reader.busy_timeout(Duration::ZERO)?;
+    assert_eq!(probe(&reader, true).body["code"], 200);
+    writer.execute_batch("BEGIN EXCLUSIVE")?;
+    assert_eq!(probe(&reader, true).body["code"], 503);
+    writer.execute_batch("ROLLBACK")?;
+    assert_eq!(probe(&reader, false).body["code"], 503);
+    assert_eq!(probe(&reader, true).body["code"], 200);
+    Ok(())
 }
 
 #[tokio::test]
@@ -222,15 +257,22 @@ pub(crate) fn channel() -> (Control, Inbox) {
 
 impl Control {
     async fn call(&self, action: Action) -> Reply {
+        let is_probe = matches!(&action, Action::Probe);
+        let unavailable = |reason| {
+            if is_probe { probe_failure(reason) } else { Reply::unavailable() }
+        };
         let (reply, rx) = oneshot::channel();
-        if self.0.try_send(Request { action, reply }).is_err() {
-            return Reply::unavailable();
+        if let Err(err) = self.0.try_send(Request { action, reply }) {
+            return unavailable(match err {
+                mpsc::error::TrySendError::Closed(_) => "channel closed",
+                mpsc::error::TrySendError::Full(_) => "queue full",
+            });
         }
-        tokio::time::timeout(Duration::from_secs(5), rx)
-            .await
-            .ok()
-            .and_then(|s| s.ok())
-            .unwrap_or_else(Reply::unavailable)
+        match tokio::time::timeout(Duration::from_secs(5), rx).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(_)) => unavailable("reply dropped"),
+            Err(_) => unavailable("reply timeout"),
+        }
     }
     pub(crate) async fn healthy(&self) -> bool {
         self.call(Action::Probe).await.body["code"] == 200

@@ -127,7 +127,7 @@ pub(super) fn resolve(url: &str, size: u64, hash: &str, until: Instant) -> Resul
         .stderr(Stdio::null())
         .output()?;
     if !out.status.success() {
-        return Err(transfer_error(out.status.code(), false));
+        return Err(transfer_error(out.status.code(), true));
     }
     let reply = std::str::from_utf8(&out.stdout)?;
     let target = reply

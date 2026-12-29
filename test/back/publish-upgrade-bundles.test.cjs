@@ -745,3 +745,59 @@ test('partial publish reruns keep the tested build, reject other attempts and ch
     }
   }
 });
+
+test('static replicas preserve all 11 bound archives and the exact official index', (t) => {
+  const {
+    buildChannelIndex,
+  } = require('../../scripts/publish-upgrade-bundles.cjs');
+  const { stage } = require('../../scripts/stage-upgrade-mirror.cjs');
+  const { directory, options, write } = fixture(t);
+  const version = require('../../package.json').version;
+  write(options.commit, 'z'.repeat(524288), version);
+  const env = {
+    GITHUB_SHA: options.commit,
+    GITHUB_RUN_ID: '100',
+    GITHUB_RUN_ATTEMPT: '2',
+    GITHUB_EVENT_NAME: 'push',
+  };
+  for (const branch of ['develop', 'master']) {
+    const { index } = buildChannelIndex({
+      ...options,
+      version,
+      branch,
+      rustChannel: true,
+    });
+    const bytes = Buffer.from(JSON.stringify(index) + '\n');
+    const source = path.join(directory, branch + '.json');
+    fs.writeFileSync(source, bytes);
+    const out = path.join(directory, branch);
+    stage(directory, directory, branch, out, env);
+    assert.deepEqual(fs.readFileSync(path.join(out, 'latest.json')), bytes);
+    assert.deepEqual(
+      fs.readdirSync(out).sort(),
+      [
+        'latest.json',
+        ...Object.values(index.packages).map((item) => item.sha256),
+      ].sort(),
+    );
+    for (const [target, item] of Object.entries(index.packages)) {
+      const parts = path.join(out, item.sha256);
+      const data = Buffer.concat(
+        ['0', '524288'].map((n) => fs.readFileSync(path.join(parts, n))),
+      );
+      assert.deepEqual(fs.readFileSync(path.join(parts, 'pack-0')), data);
+      assert.deepEqual(
+        data,
+        fs.readFileSync(
+          path.join(directory, `qinglong-${options.commit}-${target}.tar.gz`),
+        ),
+      );
+    }
+    index.sourceCommit = 'd'.repeat(40);
+    fs.writeFileSync(source, JSON.stringify(index) + '\n');
+    assert.throws(() =>
+      stage(directory, directory, branch, out + '-invalid', env),
+    );
+    assert.equal(fs.existsSync(out + '-invalid'), false);
+  }
+});

@@ -1,4 +1,4 @@
-//! Two official paths for the rolling preview index. A bad response from the
+//! Resolve the rolling channel through GitHub or a verified static replica. A bad response from the
 //! release URL must never turn into permission to install another build.
 use super::{INDEX, Result, channel, hex, receive};
 use serde_json::Value;
@@ -39,8 +39,13 @@ fn latest<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Value, 
 }
 const API: &str = "https://api.github.com/repos/whyour/qinglong/releases";
 
+#[cfg(test)]
 fn asset(release: &Value) -> Result<(u64, u64, &str)> {
-    if release["tag_name"] != "upgrade-rust-preview"
+    channel_asset(release, "rust")
+}
+
+fn channel_asset<'a>(release: &'a Value, branch: &str) -> Result<(u64, u64, &'a str)> {
+    if release["tag_name"] != tag(branch)
         || release["draft"] != false
         || release["prerelease"] != true
     {
@@ -62,7 +67,7 @@ fn asset(release: &Value) -> Result<(u64, u64, &str)> {
         || !(1..=INDEX).contains(&size)
         || !hex(&Value::from(hash), 64)
         || item["state"] != "uploaded"
-        || item["browser_download_url"] != channel("rust")
+        || item["browser_download_url"] != channel(branch)
         || assets.next().is_some()
     {
         return Err("unexpected preview index asset".into());
@@ -70,32 +75,38 @@ fn asset(release: &Value) -> Result<(u64, u64, &str)> {
     Ok((id, size, hash))
 }
 
-pub(super) fn index(path: &Path) -> Result<String> {
-    // Total curl budget is 26s, within the original 30s. Never switch sources
-    // on a certificate error, HTTP rejection, invalid JSON or invalid binding.
-    let started = std::time::Instant::now();
-    let url = channel("rust");
-    match receive(&url, path, INDEX, None, 9, "Accept: */*") {
-        Err(e)
-            if e.downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotConnected) =>
-        {
-            eprintln!("Preview index transport unavailable, checking the release API");
-        }
-        other => return other,
-    }
-    // Use a separate temporary file so a partial direct transfer cannot be
-    // parsed as the API response. All URLs are constructed here.
+fn tag(branch: &str) -> String {
+    format!("upgrade-rust-{}", if branch == "rust" { "preview" } else { branch })
+}
+
+pub(super) fn index(branch: &str, path: &Path) -> Result<String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(29);
     let tmp = tempfile::tempdir_in(path.parent().ok_or("missing index directory")?)?;
+    let direct = tmp.path().join("direct");
+    match receive(&channel(branch), &direct, INDEX, None, 7, "Accept: */*") {
+        Ok(hash) => {
+            std::fs::rename(direct, path)?;
+            return Ok(hash);
+        }
+        Err(e) if super::mirrors::network(e.as_ref())
+            || (branch != "rust" && super::mirrors::unavailable(e.as_ref())) => (),
+        Err(e) => return Err(e),
+    }
     let metadata = tmp.path().join("release.json");
-    receive(
-        &format!("{API}/tags/upgrade-rust-preview"),
+    match receive(
+        &format!("{API}/tags/{}", tag(branch)),
         &metadata,
         CATALOG,
         None,
-        7,
+        6,
         "Accept: application/vnd.github+json",
-    )?;
+    ) {
+        Ok(_) => (),
+        Err(e) if branch != "rust" && super::mirrors::unavailable(e.as_ref()) => {
+            return super::mirrors::index(branch, path, None, deadline);
+        }
+        Err(e) => return Err(e),
+    }
     let Catalog {
         tag_name,
         draft,
@@ -103,41 +114,36 @@ pub(super) fn index(path: &Path) -> Result<String> {
         assets,
     } = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(metadata)?))?;
     let release = serde_json::json!({"tag_name":tag_name,"draft":draft,"prerelease":prerelease,"assets":[assets]});
-    let (id, size, expected) = asset(&release)?;
-    // Retry only an interrupted read of this immutable asset id. Reuse
-    // spare time from the same 26s budget, never another release or partial file.
-    let fetch_asset = |file: &Path, seconds| {
-        receive(
+    let (id, size, expected) = channel_asset(&release, branch)?;
+    for attempt in 0..2 {
+        let body = tmp.path().join(format!("index-{attempt}"));
+        let left = deadline.saturating_duration_since(std::time::Instant::now()).as_secs();
+        if left == 0 {
+            return Err("upgrade index timeout".into());
+        }
+        match receive(
             &format!("{API}/assets/{id}"),
-            file,
+            &body,
             size,
             None,
-            seconds,
+            left.min(if branch == "rust" { 10 } else { 6 }),
             "Accept: application/octet-stream",
-        )
-    };
-    let mut body = tmp.path().join("latest.json");
-    let digest = match fetch_asset(&body, 10) {
-        Err(e)
-            if e.downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotConnected) =>
-        {
-            let left = std::time::Duration::from_secs(26)
-                .saturating_sub(started.elapsed())
-                .as_secs();
-            if left == 0 {
-                return Err(e);
+        ) {
+            Ok(digest) => {
+                if digest != expected || body.metadata()?.len() != size {
+                    return Err("upgrade index checksum mismatch".into());
+                }
+                std::fs::rename(body, path)?;
+                return Ok(digest);
             }
-            body = tmp.path().join("reconnect.json");
-            fetch_asset(&body, left.min(10))?
+            Err(e) if super::mirrors::unavailable(e.as_ref()) && branch != "rust" => {
+                return super::mirrors::index(branch, path, Some(expected), deadline);
+            }
+            Err(e) if attempt == 0 && super::mirrors::network(e.as_ref()) => (),
+            Err(e) => return Err(e),
         }
-        other => other?,
-    };
-    if digest != expected || body.metadata()?.len() != size {
-        return Err("preview index checksum mismatch".into());
     }
-    std::fs::rename(body, path)?;
-    Ok(digest)
+    Err("upgrade index unavailable".into())
 }
 
 #[test]

@@ -41,8 +41,12 @@ fn protocol(url: &str) -> Result<&'static str> {
 }
 
 pub(super) fn fetch(url: &str, file: &Path, limit: u64, job: Option<&mut Job>) -> Result<String> {
-    if url == channel("rust") && limit == INDEX && job.is_none() {
-        return preview::index(file);
+    if limit == INDEX && job.is_none() {
+        for branch in ["rust", "develop", "master"] {
+            if url == channel(branch) {
+                return preview::index(branch, file);
+            }
+        }
     }
     let timeout = if limit <= INDEX && job.is_none() {
         30
@@ -54,6 +58,7 @@ pub(super) fn fetch(url: &str, file: &Path, limit: u64, job: Option<&mut Job>) -
 
 mod asset;
 mod parts;
+mod mirrors;
 mod preview;
 
 fn receive(
@@ -65,10 +70,23 @@ fn receive(
     accept: &str,
 ) -> Result<String> {
     let metadata = accept == "Accept: application/vnd.github+json";
-    let index = (metadata || limit <= INDEX) && job.is_none();
+    let index = job.is_none()
+        && (metadata || limit <= INDEX || accept == "Accept: application/octet-stream");
+    let started = Instant::now();
+    // Use a private header file for static segments. This works with curl
+    // versions that cannot reliably expand %header on an HTTP failure.
+    let headers = if index && accept == "Accept: application/octet-stream" {
+        Some(tempfile::NamedTempFile::new_in(file.parent().ok_or("missing download directory")?)?)
+    } else {
+        None
+    };
     let mut child = std::process::Command::new("curl")
         .arg("--disable")
         .args(metadata.then_some("--compressed"))
+        .args(index.then_some("--write-out"))
+        .args(index.then_some("%{stderr}%{http_code}"))
+        .args(headers.as_ref().map(|_| "--dump-header"))
+        .args(headers.as_ref().map(|file| file.path()))
         .args([
             "--globoff",
             "--fail",
@@ -98,14 +116,69 @@ fn receive(
             url,
         ])
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(if index { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .spawn()?;
     let result = snapshot(child.stdout.take().unwrap(), file, limit, job);
     if result.is_err() {
         let _ = child.kill();
     }
-    let status = child.wait()?;
+    // stdout was already streamed into the bounded snapshot. With --silent
+    // the only diagnostic expected on stderr is the final HTTP status.
+    let output = child.wait_with_output()?;
+    let status = output.status;
+    if index && !status.success() {
+        // Never log URLs, response bodies, headers or custom hosts.
+        let source = match url.split('/').nth(2) {
+            Some("github.com") => "github",
+            Some("api.github.com") => "github-api",
+            Some("gitlab.com") => "gitlab",
+            Some("gitee.com") => "gitee",
+            _ => "other",
+        };
+        let http = std::str::from_utf8(&output.stderr).ok()
+            .and_then(|s| s.parse::<u16>().ok()).unwrap_or_default();
+        eprintln!("Upgrade source={source} http={http} curl={} elapsed_ms={} budget_s={timeout}",
+            status.code().unwrap_or(-1), started.elapsed().as_millis());
+        if (http == 404 || status.code() == Some(28)) && url.starts_with("https://gitlab.com/whyour/qinglong-static/")
+            && url.contains("/pack-")
+        {
+            return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "unavailable static pack").into());
+        }
+    }
+    // The public release API also uses 403 for anonymous quota exhaustion.
+    // This can only select an independently verified source. A 403 from
+    // another host or a missing release remains a hard index failure.
+    let quota = url.starts_with("https://api.github.com/repos/whyour/qinglong/releases/")
+        && output.stderr == b"403";
+    if index && status.code() == Some(22) && (transient_http(&output.stderr) || quota) {
+        let mut short_delay = true;
+        if output.stderr == b"429" && let Some(headers) = headers {
+            // Never retry early on a date, malformed delay, or oversized
+            // response. A longer delay switches sources in the same job.
+            let mut bytes = Vec::new();
+            headers.reopen()?.take(128 * 1024).read_to_end(&mut bytes)?;
+            short_delay = bytes.len() < 128 * 1024 && bytes.split(|b| *b == b'\n').all(|line| {
+                let Some(pos) = line.iter().position(|b| *b == b':') else {
+                    return true;
+                };
+                !line[..pos].eq_ignore_ascii_case(b"retry-after")
+                    || std::str::from_utf8(&line[pos + 1..])
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                        .is_some_and(|seconds| seconds <= 60)
+            });
+        }
+        return Err(std::io::Error::new(
+            if output.stderr == b"429" && short_delay {
+                std::io::ErrorKind::WouldBlock
+            } else {
+                std::io::ErrorKind::NotConnected
+            },
+            "升级源暂时不可用，请稍后重试",
+        )
+        .into());
+    }
     if !status.success() && status.code().is_some() {
         return Err(transfer_error(status.code(), index));
     }
@@ -116,8 +189,22 @@ fn receive(
     Ok(hash)
 }
 
+fn transient_http(status: &[u8]) -> bool {
+    status == b"429" || matches!(status, [b'5', b'0'..=b'9', b'0'..=b'9'])
+}
+
+#[test]
+fn rate_limits_and_server_errors_allow_index_failover() {
+    for status in ["429", "500", "503", "599"] {
+        assert!(transient_http(status.as_bytes()));
+    }
+    for status in ["200", "401", "403", "404", "410", "5xx", "503 extra"] {
+        assert!(!transient_http(status.as_bytes()));
+    }
+}
+
 fn interrupted(code: Option<i32>) -> bool {
-    matches!(code, Some(5 | 6 | 7 | 18 | 28 | 52 | 55 | 56 | 92))
+    matches!(code, Some(5 | 6 | 7 | 16 | 18 | 28 | 35 | 52 | 55 | 56 | 92))
 }
 
 fn transfer_error(code: Option<i32>, index: bool) -> Box<dyn std::error::Error + Send + Sync> {
@@ -129,7 +216,10 @@ fn transfer_error(code: Option<i32>, index: bool) -> Box<dyn std::error::Error +
         .into();
     }
     match code {
-        Some(22) => "升级服务器拒绝请求或文件不存在".into(),
+        Some(22) => std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "升级服务器拒绝请求或文件不存在",
+        ).into(),
         Some(51 | 60 | 77) => "升级服务器证书验证失败".into(),
         Some(28) => "upgrade transfer timed out (curl 28)".into(),
         Some(63) => "upgrade exceeds expected size".into(),
@@ -421,18 +511,18 @@ fn official_candidate(
     Ok(binding)
 }
 
-pub(super) fn official_available(branch: &str, target: &str, version: &str) -> Result<Value> {
+pub(super) fn official_available(branch: &str, target: &str) -> Result<(String, Value)> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("index.json");
     let sha = fetch(&channel(branch), &path, INDEX, None)?;
-    let index = read_json(&path, INDEX)?;
-    Ok(
-        if official_candidate(&index, branch, target, version).is_ok() {
-            json!(confirmation(branch, target, &sha))
-        } else {
-            Value::Null
-        },
-    )
+    let index: Value = read_json(&path, INDEX)?;
+    let version = index["version"].as_str().unwrap_or_default();
+    let binding = if official_candidate(&index, branch, target, version).is_ok() {
+        json!(confirmation(branch, target, &sha))
+    } else {
+        Value::Null
+    };
+    Ok((version.to_owned(), binding))
 }
 
 #[test]
@@ -579,4 +669,16 @@ fn official_metadata_must_match_release() {
     assert!(official_candidate(&index, "master", target, "2.26.0").is_err());
     index["buildId"] = json!("12-1");
     assert!(official_candidate(&index, "develop", target, "2.26.0").is_err());
+}
+
+#[test]
+fn http2_failures_can_switch_sources_but_tls_validation_cannot() {
+    for code in [16, 92] {
+        let err = transfer_error(Some(code), true);
+        assert!(mirrors::network(err.as_ref()));
+    }
+    for code in [51, 60, 63, 77] {
+        let err = transfer_error(Some(code), true);
+        assert!(!mirrors::unavailable(err.as_ref()));
+    }
 }
