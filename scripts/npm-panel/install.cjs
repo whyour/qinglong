@@ -10,19 +10,61 @@ const {
   sha256,
 } = require('./platformBundle.cjs');
 const { restoreEnvironment } = require('./install-package.cjs');
-const { qinglong: pin } = require('./package.json');
+const metadata = require('./package.json');
 
 async function installNative() {
-  const archive = path.join(__dirname, 'panel.tar.gz');
   const target = await runtimeTarget();
-  assert.equal(targetKey(target), pin.target, 'Wrong npm platform');
-  assert.equal(
-    sha256(await fs.readFile(archive)),
-    pin.sha256,
-    'Corrupt upgrade archive',
-  );
+  const key = targetKey(target);
+  const { platforms, ...pin } = metadata.qinglong;
+  if (platforms) {
+    assert.ok(
+      Object.hasOwn(platforms, key),
+      'Unsupported Linux platform: ' + key,
+    );
+    Object.assign(pin, platforms[key], { target: key });
+  }
+  assert.equal(key, pin.target, 'Wrong npm platform');
   const stage = await fs.mkdtemp(path.join(__dirname, '.install-'));
   try {
+    let archive = path.join(__dirname, 'panel.tar.gz');
+    if (platforms) {
+      archive = process.env.QL_NPM_ARCHIVE || path.join(stage, 'download');
+      assert.ok(path.isAbsolute(archive), 'QL_NPM_ARCHIVE must be absolute');
+      if (!process.env.QL_NPM_ARCHIVE) {
+        execFileSync('curl', [
+          '--disable',
+          '--fail',
+          '--silent',
+          '--show-error',
+          '--location',
+          '--proto',
+          '=https',
+          '--proto-redir',
+          '=https',
+          '--connect-timeout',
+          '15',
+          '--max-time',
+          '600',
+          '--retry',
+          '2',
+          '--max-filesize',
+          String(pin.size),
+          '--output',
+          archive,
+          pin.url,
+        ]);
+      }
+      const stat = await fs.stat(archive);
+      assert.ok(
+        stat.isFile() && stat.size === pin.size,
+        'Wrong npm archive size',
+      );
+    }
+    assert.equal(
+      sha256(await fs.readFile(archive)),
+      pin.sha256,
+      'Corrupt upgrade archive',
+    );
     await extractArchive(archive, stage);
     const incoming = path.join(stage, 'qinglong');
     const source = path.join(incoming, 'source');
@@ -71,6 +113,20 @@ async function installNative() {
         sha256(await fs.readFile(path.join(destination, 'static', binary))),
         pin.backendSha256,
       );
+    }
+    if (platforms) {
+      // Preserve the platform map for rebuilds and expose the selected pin to
+      // the offline switch tool only after the executable passed its probe.
+      const file = path.join(stage, 'package.json');
+      await fs.writeFile(
+        file,
+        JSON.stringify(
+          { ...metadata, qinglong: { ...pin, platforms } },
+          null,
+          2,
+        ) + '\n',
+      );
+      await fs.rename(file, path.join(__dirname, 'package.json'));
     }
     restoreEnvironment(__dirname);
   } finally {

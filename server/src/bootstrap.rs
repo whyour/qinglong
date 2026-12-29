@@ -38,6 +38,17 @@ pub(crate) fn prepare(path: &Path, target: Target) -> Result<(), Box<dyn Error>>
 }
 
 fn prepare_database(path: &Path, data: &Path, target: Target, preflight: bool) -> Result<(), Box<dyn Error>> {
+    // A demo may bootstrap from a separately mounted account file. Never
+    // reinterpret a populated or partially lost database as a new demo.
+    let demo_seed = !preflight
+        && matches!(target, Target::Live)
+        && env::var("DeployEnv").as_deref() == Ok("demo")
+        && [path.to_owned(), path.with_file_name("keyv.sqlite")].iter().all(|p| {
+            match fs::symlink_metadata(p) {
+                Ok(meta) => meta.is_file() && meta.len() == 0,
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            }
+        });
     let mut db = Connection::open(path)?;
     db.busy_timeout(Duration::from_secs(5))?;
     db.execute(
@@ -60,18 +71,26 @@ fn prepare_database(path: &Path, data: &Path, target: Target, preflight: bool) -
         [],
         |r| r.get::<_, i64>(0),
     )? == 0;
+    let mut seed = None;
     if fresh {
         if preflight {
             return Err("existing volume has no panel schema".into());
         }
-        if data.join("config/auth.json").exists()
-            || tx.query_row(
-                "SELECT count(*) FROM cache.sqlite_master WHERE type='table'",
-                [],
-                |r| r.get::<_, i64>(0),
-            )? > 0
+        if tx.query_row(
+            "SELECT count(*) FROM cache.sqlite_master WHERE type='table'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )? > 0
         {
             return Err("incomplete data volume, refusing account reset".into());
+        }
+        let file = data.join("config/auth.json");
+        match fs::symlink_metadata(&file) {
+            Ok(meta) if demo_seed && meta.is_file() && meta.len() <= 16384 => {
+                seed = Some(demo_credentials(&fs::read(file)?)?);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err("incomplete data volume, refusing account reset".into()),
         }
         tx.execute_batch(include_str!("db/sql/panel_schema.sql"))?;
     } else {
@@ -98,7 +117,7 @@ fn prepare_database(path: &Path, data: &Path, target: Target, preflight: bool) -
         .optional()?;
     let auth: Value = match auth {
         Some(raw) => serde_json::from_str(&raw)?,
-        None if fresh => json!({"username":"admin","password":"admin"}),
+        None if fresh => seed.unwrap_or_else(|| json!({"username":"admin","password":"admin"})),
         _ => return Err("missing account on existing volume".into()),
     };
     if !auth["username"].is_string() || !auth["password"].is_string() {
@@ -194,4 +213,36 @@ pub(crate) fn preflight(data: &Path) -> Result<(), Box<dyn Error>> {
         }
     }
     prepare_database(&db.join("database.sqlite"), scratch.path(), Target::Staged, true)
+}
+
+fn demo_credentials(bytes: &[u8]) -> Result<Value, Box<dyn Error>> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Credentials {
+        username: String,
+        password: String,
+    }
+    let Credentials { username, password } =
+        serde_json::from_slice(bytes).map_err(|_| "invalid demo account file")?;
+    if username.trim().is_empty()
+        || password.trim().is_empty()
+        || (username == "admin" && password == "admin")
+    {
+        return Err("unsafe demo account".into());
+    }
+    Ok(json!({ "username": username, "password": password }))
+}
+
+#[test]
+fn demo_credentials_are_not_sessions() {
+    assert!(demo_credentials(br#"{"username":"visitor","password":"example"}"#).is_ok());
+    for raw in [
+        "",
+        r#"{"username":"admin","password":"admin"}"#,
+        r#"{"username":"visitor","password":" "}"#,
+        r#"{"username":"visitor","password":"pw","token":"old"}"#,
+        r#"{"username":"visitor","password":"a","password":"b"}"#,
+    ] {
+        assert!(demo_credentials(raw.as_bytes()).is_err());
+    }
 }

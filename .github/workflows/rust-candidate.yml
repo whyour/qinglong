@@ -327,8 +327,6 @@ jobs:
           retention-days: 7
 
   npm-candidates:
-    # Keep registry publication and the production image pipeline independent.
-    if: github.event_name == 'pull_request'
     needs: channels
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -344,6 +342,10 @@ jobs:
         with:
           name: release-upgrades-${{ github.sha }}
           path: upgrades
+      - uses: actions/download-artifact@v7
+        with:
+          name: indexes-${{ github.sha }}
+          path: indexes
       - run: python3 -I scripts/npm-panel/test_switch.py
       - name: Pack the verified Linux targets for offline npm installation
         run: |
@@ -353,8 +355,22 @@ jobs:
             digest=$(jq -er '.sha256' "$archive.json")
             node scripts/npm-panel/pack.cjs "$archive" "$digest" npm-candidates
           done
+          archive="upgrades/qinglong-$GITHUB_SHA-linux-x64-glibc.tar.gz"
+          node scripts/npm-panel/pack.cjs "$archive" "$(jq -er '.sha256' "$archive.json")" npm-panel indexes/current/master.json
+          (cd npm-panel && sha256sum *.tgz > SHA256SUMS)
+          QL_NPM_ARCHIVE="$PWD/$archive" npm install --prefix "$RUNNER_TEMP/smoke" --offline --no-audit --no-fund --foreground-scripts "$PWD"/npm-panel/*.tgz
+          test -x "$RUNNER_TEMP/smoke/node_modules/@whyour/qinglong/runtime/static/build/qinglong-runtime-shadow"
+          if QL_NPM_ARCHIVE=/dev/null npm install --prefix "$RUNNER_TEMP/bad" --offline --no-audit --no-fund --foreground-scripts "$PWD"/npm-panel/*.tgz; then
+            exit 1
+          fi
           cd npm-candidates
           sha256sum *.tgz > SHA256SUMS
+      - uses: actions/upload-artifact@v6
+        with:
+          name: qinglong-npm-${{ github.sha }}
+          path: npm-panel/
+          if-no-files-found: error
+          retention-days: 7
       - uses: actions/upload-artifact@v6
         with:
           name: npm-candidates-${{ github.sha }}

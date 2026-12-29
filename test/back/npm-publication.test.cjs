@@ -60,6 +60,15 @@ test('only a successful official channel push can promote tested artifacts', () 
       for (const repository of ['whyour/qinglong', 'fork/qinglong']) {
         for (const deleted of [false, true]) {
           const github = { event_name, repository, ref, event: { deleted } };
+          assert.equal(
+            vm.runInNewContext(workflow.jobs['publish-panel-npm'].if, {
+              github,
+            }),
+            !deleted &&
+              repository === 'whyour/qinglong' &&
+              event_name === 'push' &&
+              ref === 'refs/heads/master',
+          );
           const allowed =
             !deleted &&
             repository === 'whyour/qinglong' &&
@@ -74,12 +83,23 @@ test('only a successful official channel push can promote tested artifacts', () 
       }
     }
   }
+  const panel = workflow.jobs['publish-panel-npm'];
+  assert.deepEqual(panel.needs, [
+    'build',
+    'publish-upgrade-bundles',
+    'mirror-upgrades',
+  ]);
+  assert.equal(panel.permissions['id-token'], 'write');
+  assert.match(panel.steps.at(-1).run, /npm publish.*--ignore-scripts/);
   const release = workflow.jobs['publish-upgrade-bundles'];
   assert.deepEqual(release.needs, ['promote-images', 'rust-static']);
   assert.match(release.steps.at(-2).run, /verify-release-index/);
   assert.match(release.steps.at(-1).run, /publish-upgrade-bundles/);
   assert.doesNotMatch(
-    JSON.stringify(workflow),
+    JSON.stringify({
+      ...workflow,
+      jobs: { ...workflow.jobs, 'publish-panel-npm': undefined },
+    }),
     /npm publish|docker\/build-push-action/,
   );
   const { jobs } = yaml.load(

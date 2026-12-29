@@ -6,7 +6,7 @@ const { execFileSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const root = path.resolve(__dirname, '../..');
 
-function packNative(archive, expected, output) {
+function packNative(archive, expected, output, index) {
   if (!archive || !/^[a-f0-9]{64}$/.test(expected) || !output) {
     throw Error(
       'Usage: node scripts/npm-panel/pack.cjs ARCHIVE PINNED_SHA256 OUTPUT',
@@ -34,8 +34,9 @@ function packNative(archive, expected, output) {
   const stage = fs.mkdtempSync(path.join(dir, '.npm-panel-'));
   try {
     const copy = (from, to) => fs.copyFileSync(from, path.join(stage, to));
-    copy(archive, 'panel.tar.gz');
+    if (!index) copy(archive, 'panel.tar.gz');
     if (
+      !index &&
       createHash('sha256')
         .update(fs.readFileSync(path.join(stage, 'panel.tar.gz')))
         .digest('hex') !== expected
@@ -73,6 +74,23 @@ function packNative(archive, expected, output) {
         backendSha256: rustUpgrade.backendSha256,
       },
     };
+    if (index) {
+      delete metadata.private;
+      metadata.version = version;
+      metadata.repository = require('../../package.json').repository;
+      metadata.description = require('../../package.json').description;
+      metadata.qinglong = {
+        version,
+        sourceCommit,
+        platforms: require('./registry.cjs')(
+          index,
+          path.dirname(archive),
+          sourceCommit,
+          version,
+        ),
+      };
+      copy(path.join(root, 'README-NODE.md'), 'README.md');
+    }
     fs.writeFileSync(
       path.join(stage, 'package.json'),
       JSON.stringify(metadata, null, 2) + '\n',

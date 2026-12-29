@@ -64,10 +64,12 @@ docker run -d \
 
 ### npm
 
-npm 版本支持 `debian/ubuntu/alpine` 系统，需要自行安装 `node/npm/python3/pip3/pnpm`
+Linux 非 Docker 部署请参阅 [安装、升级和回切](README-NODE.md)。2.26 起请使用独立安装目录和外部数据目录，保留旧版前缀。正式版发布后可执行
 
 ```bash
-npm i @whyour/qinglong
+export QL_DATA_DIR="$HOME/ql/data"
+npm install --prefix "$HOME/ql/r1" @whyour/qinglong@2.26.0
+"$HOME/ql/r1/node_modules/.bin/qinglong"
 ```
 
 ## 部署

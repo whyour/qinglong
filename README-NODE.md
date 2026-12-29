@@ -1,4 +1,8 @@
-# Node.js 原生部署与 Python venv
+# 非 Docker 安装与升级
+
+2.26.0 起，面板服务由 Rust 运行。Node.js 继续运行 JS、TS 脚本及工具。新用户请直接阅读 [Rust 安装](#rust-安装)。
+
+## 旧版 Node 服务（至 2.25.x）
 
 离线激活按上游版本的 SemVer 优先级比较，包含预发布标识，忽略构建元数据。允许同版本从 Node 切换至 Rust。两个 Rust 包上游版本相同且归档摘要不同时，无法从提交哈希证明新旧顺序，默认拒绝激活。升级请使用更高的上游版本，降级须使用原安装的匹配回退凭据。版本检查失败不会复制配置、写入回退凭据或切换 current。
 
@@ -11,22 +15,24 @@
 
 该模式需具备现有启动流程所要求的 nginx 配置和 pm2 服务权限。生产环境设置变量应通过 systemd 的 `Environment` 或相应进程配置完成。已有系统 Python 依赖不自动迁移至 venv，需在 venv 中重新安装。
 
-## Rust 非 Docker 候选包
+## Rust 安装
 
-这是独立的 Linux npm 安装路径。公开的 `@whyour/qinglong` 与原 Node 安装流程保持不变。PR 的 `npm-candidates-<commit>` 构件含按平台区分的私有测试包和 `SHA256SUMS`，没有 npm 发布步骤。同一版本在不同 CPU、libc 上不能混用。核实构件所在的仓库、提交和流水线，下载后在构件目录执行 `sha256sum -c SHA256SUMS`。
+正式版发布后，在全新前缀安装指定版本。Linux 的 CPU 和 libc 由安装脚本识别。npm 包固定对应的 GitHub Release 归档和校验值，安装时只下载本平台文件。网络受限时可以设置 `QL_NPM_ARCHIVE` 为同一构建的本地归档绝对路径，仍会核对长度和摘要。不要配置 `--ignore-scripts`。
+
+未发布的版本请使用本次 CI 的 `qinglong-npm-<commit>` 安装包和匹配的 `release-upgrades-<commit>` 归档，或直接使用 `npm-candidates-<commit>` 中对应平台的离线包。核对仓库、提交和工作流，执行 `sha256sum -c SHA256SUMS`。安装候选包时将下面的 npm 安装命令换为 `npm install --prefix "$CANDIDATE" --offline --omit=dev --no-audit --no-fund "$ARCHIVE"`，其中 ARCHIVE 指向已校验的 .tgz。
 
 使用专用普通用户和短的、可写的独立 npm 前缀。需要 Linux、Bash、Node（遵循归档的 Node 和 libc 最低版本）、npm、Python 3（含 sqlite3）、jq、curl 和常用系统命令。脚本按需准备 pnpm、ts-node、Python 依赖及 Git 等。保留现有的绝对路径 `PNPM_HOME`、`NODE_PATH`、`PYTHON_VENV_DIR`、时区和代理配置。旧安装里的相对 venv 先改成外部绝对路径。候选包不安装系统软件，不修改主机服务。
 
 ### 新装
 
-下面使用单独的 npm 本地前缀。把 `ARCHIVE` 指向已经校验的单个绝对路径。请勿覆盖已有 Node 安装，也不要在正在运行的前缀执行安装、卸载或重建。数据必须独立于所有安装目录。
+下面使用单独的 npm 本地前缀。请勿覆盖已有 Node 安装，也不要在正在运行的前缀执行安装、卸载或重建。数据必须独立于所有安装目录。
 
 ```sh
 export HOME_QL="$HOME/ql"
 export QL_DATA_DIR="$HOME_QL/data"
 CANDIDATE="$HOME_QL/r1"
 mkdir -p "$HOME_QL"
-npm install --prefix "$CANDIDATE" --offline --omit=dev --no-audit --no-fund "$ARCHIVE"
+npm install --prefix "$CANDIDATE" --omit=dev --no-audit --no-fund @whyour/qinglong@2.26.0
 NEW="$CANDIDATE/node_modules/@whyour/qinglong"
 test -x "$NEW/runtime/static/build/qinglong-runtime-shadow"
 export PATH="$CANDIDATE/node_modules/.bin:$PATH"

@@ -273,10 +273,13 @@ marker = Path("/ql/data/transition.log")
 cron = api("crons", "POST", dict(name="sentinel", command="echo live >> " + str(marker),
                                  schedule="0 0 29 2 *"))
 cron_id = (cron[0] if isinstance(cron, list) else cron)["id"]
-history = [check_runtime(indexes["current"], 1)]
+forward = os.getenv("QL_FORWARD") == "1"
+initial = indexes["prior" if forward else "current"]
+assert api("system")["version"] == initial["version"]
+history = [check_runtime(initial, 1)]
 bootstrap = os.environ.get("QL_CHANNEL_BOOTSTRAP") == "1"
 assert not bootstrap or branch == "rust"
-sequence = ("current",) if bootstrap else ("prior", "current", "prior")
+sequence = ("current",) if bootstrap or forward else ("prior", "current", "prior")
 for count, label in enumerate(sequence, start=2):
     index = indexes[label]
     entry = index["packages"][target]
@@ -331,10 +334,25 @@ for count, label in enumerate(sequence, start=2):
     after = check_runtime(index, count)
     assert after["instanceId"] != history[-1]["instanceId"]
     history.append(after)
+if forward:
+    assert api("system")["version"] == indexes["current"]["version"]
+    routes[index_path] = root / "prior.json"
+    (root / "version.yaml").write_text("version: " + indexes["prior"]["version"] + "\n")
+    older = api("system/update-check", "PUT", {})
+    assert older["olderRelease"] and not older["hasNewVersion"]
+    assert not older["nativeAvailable"] and not older.get("upgradeTarget")
+    # Even an exactly bound older index must be refused before transfer.
+    identity = "\n".join((history[-1]["sourceCommit"], branch, target, digest(root / "prior.json")))
+    binding = {"upgradeTarget": hashlib.sha256(identity.encode()).hexdigest()}
+    start = len(requests)
+    refused = wait_job(api("system/update", "PUT", binding), "failed")
+    assert "低于当前版本" in refused["error"] and requests[start:] == [index_path], refused
+    assert json.loads((active / "active.json").read_text()) == pointer
+    assert api("health")["build"]["instanceId"] == history[-1]["instanceId"]
 with receipts() as db:
     assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
     assert db.execute("PRAGMA foreign_key_check").fetchall() == []
     assert db.execute("SELECT count(*) FROM CronTriggers WHERE cron_id=?", (cron_id,)).fetchone() == (len(sequence) + 1,)
 server.shutdown()
 print(json.dumps(dict(target=target, branch=branch, isolated=True, history=history,
-                      requests=requests, ranges=ranges, driftRejected=True, updateChecks=checks, executions=len(sequence) + 1, bootstrap=bootstrap, integrity="ok")))
+                      requests=requests, ranges=ranges, driftRejected=True, downgradeRejected=forward, updateChecks=checks, executions=len(sequence) + 1, bootstrap=bootstrap, integrity="ok")))
