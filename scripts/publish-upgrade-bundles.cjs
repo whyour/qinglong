@@ -1,3 +1,4 @@
+const { retentionPlan, pruneRolling } = require('./upgrade-retention.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
@@ -166,6 +167,7 @@ function publishBundles({
   gh = (...args) =>
     execFileSync('gh', args, {
       encoding: 'utf8',
+      maxBuffer: 8 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'pipe'],
     }),
 }) {
@@ -304,19 +306,43 @@ function publishBundles({
         repository,
         '--clobber',
       );
-      gh('release', 'edit', ref, '--repo', repository, '--notes', notes);
+      const verified = lookup(ref);
       if (
         !matches(
-          lookup(ref)?.assets.find((a) => a.name === 'latest.json'),
+          verified?.assets.find((a) => a.name === 'latest.json'),
           path.join(directory, 'latest.json'),
         )
       )
         throw new Error('Published channel index verification failed');
+      const plan =
+        rustChannel && development
+          ? retentionPlan(verified, index, platforms, published)
+          : null;
+      gh(
+        'release',
+        'edit',
+        ref,
+        '--repo',
+        repository,
+        '--notes',
+        plan ? notes + '\n\n' + plan.note : notes,
+      );
+      if (plan)
+        pruneRolling(
+          plan,
+          () => lookup(ref),
+          currentSource,
+          (id) =>
+            gh(
+              'api',
+              '-X',
+              'DELETE',
+              `repos/${repository}/releases/assets/${id}`,
+            ),
+        );
     }
-    // Only prune development releases after the complete new batch and its
-    // channel pointer are verified. Production versions and aliases are retained.
-    // Keep older preview bundles available while deployed panels finish downloading.
-    if (branch === 'develop' && currentSource()) {
+    // Legacy Node publication is independent of both native channels.
+    if (!rustChannel && branch === 'develop' && currentSource()) {
       const currentAssets = new Set(assets.map((file) => path.basename(file)));
       for (const asset of lookup(tag).assets) {
         if (
@@ -335,8 +361,6 @@ function publishBundles({
           );
         }
       }
-      // Historical Node releases and their live download pointers are separate.
-      if (rustChannel) return true;
       const pages = JSON.parse(
         gh(
           'api',
