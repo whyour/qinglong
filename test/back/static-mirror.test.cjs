@@ -90,11 +90,7 @@ test('version static snapshots retain a matching branch and Git tag on all three
   git('-C', source, 'add', '.');
   git('-C', source, 'commit', '-m', 'source');
   const staticRoot = path.join(source, 'static');
-  for (const filename of [
-    'build/app.js',
-    'dist/index.html',
-    'dist/.well-known/config',
-  ]) {
+  for (const filename of ['dist/index.html', 'dist/.well-known/config']) {
     fs.mkdirSync(path.dirname(path.join(staticRoot, filename)), {
       recursive: true,
     });
@@ -112,6 +108,14 @@ test('version static snapshots retain a matching branch and Git tag on all three
   const publish = path.resolve('scripts/publish-static.sh'),
     sync = path.resolve('scripts/sync-static.sh');
   const options = { cwd: source, stdio: 'pipe', env: process.env };
+  fs.mkdirSync(path.join(staticRoot, 'build'));
+  fs.writeFileSync(path.join(staticRoot, 'build/app.js'), 'legacy');
+  assert.notEqual(
+    spawnSync('bash', [publish, remotes[0], 'master', 'branch'], options)
+      .status,
+    0,
+  );
+  fs.rmSync(path.join(staticRoot, 'build'), { recursive: true });
   execFileSync('bash', [publish, remotes[0], 'master', 'branch'], options);
   execFileSync('bash', [publish, remotes[0], 'v2.22.0', 'tag'], options);
   for (const remote of remotes.slice(1))
@@ -165,4 +169,23 @@ test('static backfill uses existing snapshots and skips all source, build and im
   assert.doesNotMatch(sync.run, /publish-static|docker|pub.sh/);
   assert.equal(workflow.jobs.code_gitlab, undefined);
   assert.match(workflow.jobs.build.if, /!inputs.static_sync_only/);
+});
+
+test('static publication and manual backfills refuse native upgrade refs before accessing Git', () => {
+  for (const name of ['publish-static', 'sync-static']) {
+    for (const channel of ['master', 'develop']) {
+      const result = spawnSync(
+        'bash',
+        [
+          'scripts/' + name + '.sh',
+          '/no-such-repository',
+          'upgrade-rust-' + channel,
+          'branch',
+        ],
+        { encoding: 'utf8' },
+      );
+      assert.equal(result.status, 2);
+      assert.match(result.stderr, /not UI snapshots/);
+    }
+  }
 });

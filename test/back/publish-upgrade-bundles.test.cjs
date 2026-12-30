@@ -746,7 +746,7 @@ test('partial publish reruns keep the tested build, reject other attempts and ch
   }
 });
 
-test('static replicas preserve all 11 bound archives and the exact official index', (t) => {
+test('GitLab stages exactly one copy of each of the 11 bound archives and the exact official index', (t) => {
   const {
     buildChannelIndex,
   } = require('../../scripts/publish-upgrade-bundles.cjs');
@@ -777,15 +777,11 @@ test('static replicas preserve all 11 bound archives and the exact official inde
       fs.readdirSync(out).sort(),
       [
         'latest.json',
-        ...Object.values(index.packages).map((item) => item.sha256),
+        ...Object.values(index.packages).map((item) => item.sha256 + '.tar.gz'),
       ].sort(),
     );
     for (const [target, item] of Object.entries(index.packages)) {
-      const parts = path.join(out, item.sha256);
-      const data = Buffer.concat(
-        ['0', '524288'].map((n) => fs.readFileSync(path.join(parts, n))),
-      );
-      assert.deepEqual(fs.readFileSync(path.join(parts, 'pack-0')), data);
+      const data = fs.readFileSync(path.join(out, item.sha256 + '.tar.gz'));
       assert.deepEqual(
         data,
         fs.readFileSync(

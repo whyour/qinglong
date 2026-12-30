@@ -73,7 +73,7 @@ fn receive(
     let index = job.is_none()
         && (metadata || limit <= INDEX || accept == "Accept: application/octet-stream");
     let started = Instant::now();
-    // Use a private header file for static segments. This works with curl
+    // Use a private header file for API responses. This works with curl
     // versions that cannot reliably expand %header on an HTTP failure.
     let headers = if index && accept == "Accept: application/octet-stream" {
         Some(tempfile::NamedTempFile::new_in(file.parent().ok_or("missing download directory")?)?)
@@ -140,11 +140,6 @@ fn receive(
             .and_then(|s| s.parse::<u16>().ok()).unwrap_or_default();
         eprintln!("Upgrade source={source} http={http} curl={} elapsed_ms={} budget_s={timeout}",
             status.code().unwrap_or(-1), started.elapsed().as_millis());
-        if (http == 404 || status.code() == Some(28)) && url.starts_with("https://gitlab.com/whyour/qinglong-static/")
-            && url.contains("/pack-")
-        {
-            return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "unavailable static pack").into());
-        }
     }
     // The public release API also uses 403 for anonymous quota exhaustion.
     // This can only select an independently verified source. A 403 from

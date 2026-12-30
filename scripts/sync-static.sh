@@ -6,6 +6,9 @@ destination=$1
 branch=$2
 ref_type=${3:-branch}
 git check-ref-format "refs/heads/$branch"
+case "$branch" in
+  upgrade-rust-*) echo 'Native upgrade feeds are not UI snapshots' >&2; exit 2 ;;
+esac
 workspace=$(mktemp -d)
 trap 'rm -rf "$workspace"' EXIT
 git init --bare "$workspace"
