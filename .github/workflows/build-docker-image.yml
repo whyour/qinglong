@@ -305,7 +305,7 @@ jobs:
   mirror-upgrades:
     needs: publish-upgrade-bundles
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v6
         with:
@@ -330,7 +330,6 @@ jobs:
       - name: Publish verified archives and the channel index to GitLab
         env:
           GH_TOKEN: ${{ github.token }}
-          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
           MIRROR_SSH_KEY: ${{ secrets.GITLAB_SSH_PK }}
         run: |
           set -euo pipefail

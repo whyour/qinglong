@@ -1,0 +1,8 @@
+upload:
+  image: curlimages/curl:8.14.1
+  timeout: 10m
+  resource_group: qinglong-native-upgrades
+  rules:
+    - if: '$CI_PROJECT_ID == "39895802" && $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH =~ /^ql-bundles-[0-9]+-[0-9]+$/'
+  script:
+    - sh upload.sh

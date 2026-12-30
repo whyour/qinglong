@@ -394,7 +394,11 @@ async fn authenticate(
         && !matches!(request.uri().path(), "/api/user" | "/api/user/logout")
         && !matches!(
             (request.method().as_str(), request.uri().path()),
-            ("PUT", "/api/system/config/panel-title") | ("POST", "/api/envs")
+            ("PUT", "/api/system/config/panel-title")
+                | ("POST", "/api/envs")
+                // The browser sends the directory version list in a POST body.
+                // These checks still require a valid session and input validation.
+                | ("POST", "/api/scripts/entries/check" | "/api/logs/entries/check")
         )
         && request.uri().path().split('/').nth(2) != Some("crons")
     {

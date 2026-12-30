@@ -746,7 +746,7 @@ test('partial publish reruns keep the tested build, reject other attempts and ch
   }
 });
 
-test('GitLab stages exactly one copy of each of the 11 bound archives and the exact official index', (t) => {
+test('GitLab stages the bound index without copying archives into the Git tree', (t) => {
   const {
     buildChannelIndex,
   } = require('../../scripts/publish-upgrade-bundles.cjs');
@@ -773,22 +773,8 @@ test('GitLab stages exactly one copy of each of the 11 bound archives and the ex
     const out = path.join(directory, branch);
     stage(directory, directory, branch, out, env);
     assert.deepEqual(fs.readFileSync(path.join(out, 'latest.json')), bytes);
-    assert.deepEqual(
-      fs.readdirSync(out).sort(),
-      [
-        'latest.json',
-        ...Object.values(index.packages).map((item) => item.sha256 + '.tar.gz'),
-      ].sort(),
-    );
-    for (const [target, item] of Object.entries(index.packages)) {
-      const data = fs.readFileSync(path.join(out, item.sha256 + '.tar.gz'));
-      assert.deepEqual(
-        data,
-        fs.readFileSync(
-          path.join(directory, `qinglong-${options.commit}-${target}.tar.gz`),
-        ),
-      );
-    }
+    assert.deepEqual(fs.readdirSync(out), ['latest.json']);
+    assert.equal(Object.keys(index.packages).length, 11);
     index.sourceCommit = 'd'.repeat(40);
     fs.writeFileSync(source, JSON.stringify(index) + '\n');
     assert.throws(() =>

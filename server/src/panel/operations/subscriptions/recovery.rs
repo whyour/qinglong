@@ -47,6 +47,11 @@ pub(super) fn adopt(db: &Connection, at: i64) -> Result<()> {
 }
 
 pub(in crate::panel::operations) fn annotate(db: &Connection, docs: &mut [Value]) -> Result<()> {
+    // Demo never starts the subscription worker. It has no queue to review
+    // and must not expose recovery tokens from a previously active volume.
+    if crate::panel::demo() {
+        return Ok(());
+    }
     let mut query = db.prepare(
         "SELECT id,review,CASE WHEN cancelled=0 THEN pending_due END
          FROM RustSubscriptionQueue WHERE started=2 AND review IS NOT NULL",

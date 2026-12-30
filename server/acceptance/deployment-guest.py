@@ -57,12 +57,34 @@ if scenario == "recover":
     headers["Authorization"] = "Bearer " + previous
     assert request("/api/user")[0] == 401
     del headers["Authorization"]
+if scenario in ("demo", "projected"):
+    for folder in ("scripts", "logs"):
+        assert request(f"/api/{folder}/entries/check", "POST", [["", None]])[0] == 401
 token = api("user/login", "POST", account)["token"]
 headers["Authorization"] = "Bearer " + token
 if scenario == "normal":
     print(token)
 if scenario in ("demo", "projected"):
     assert b'__ENV__DeployEnv="demo"' in request("/api/env.js")[1]
+    assert isinstance(api("subscriptions?searchValue="), list)
+    assert api("dependencies/refresh/active") is None
+    api("dependencies/refresh/00000000-0000-0000-0000-000000000001", expected=404)
+    for folder in ("scripts", "logs"):
+        path = f"/api/{folder}/entries"
+        status, raw, _ = request(path)
+        stamps = json.loads(raw)["versions"]
+        assert status == 200 and stamps
+        for body, expected in ((stamps, True), ([["", "stale"]], False)):
+            status, raw, _ = request(path + "/check", "POST", body)
+            result = json.loads(raw)
+            assert status == result["code"] == 200 and result["current"] is expected
+        status, raw, _ = request(path + "/check", "POST", [])
+        invalid = json.loads(raw)
+        assert status == invalid["statusCode"] == 400 and "body" in invalid["validation"]
+    api("scripts", "POST", {}, expected=403)
+    api("logs", "DELETE", {}, expected=403)
+    api("subscriptions/run", "PUT", [1], expected=403)
+    api("dependencies/refresh", "POST", {"type": "nodejs"}, expected=403)
     api("envs", "POST", [{"name": "DEMO_EXAMPLE", "value": "safe"}])
     api("system/config/panel-title", "PUT", {"panelTitle": "fixture"})
     api("system/update", "PUT", {}, expected=403)

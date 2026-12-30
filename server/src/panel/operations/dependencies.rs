@@ -120,7 +120,13 @@ fn refresh(db: &Connection, c: &Call, tail: &str) -> Result<Value> {
     };
     if c.method == "GET" {
         if tail == "/refresh/active" {
-            return Ok(success(active()?.unwrap_or(Value::Null)));
+            // Only the dependency worker owns the refresh table. In demo
+            // there is no active job, even on a volume with a stale row.
+            return Ok(success(if crate::panel::demo() {
+                Value::Null
+            } else {
+                active()?.unwrap_or(Value::Null)
+            }));
         }
         let id = tail.trim_start_matches("/refresh/");
         if id.len() != 36
@@ -134,19 +140,20 @@ fn refresh(db: &Connection, c: &Call, tail: &str) -> Result<Value> {
         {
             return Ok(invalid());
         }
-        return Ok(
-            match db
-                .query_row(
-                    "SELECT id,type,state FROM RustDependencyRefresh WHERE id=?1",
-                    [id],
-                    crate::record,
-                )
-                .optional()?
-            {
-                Some(job) => success(job),
-                None => json!({"code":404,"message":"Dependency refresh job not found"}),
-            },
-        );
+        let job = if crate::panel::demo() {
+            None
+        } else {
+            db.query_row(
+                "SELECT id,type,state FROM RustDependencyRefresh WHERE id=?1",
+                [id],
+                crate::record,
+            )
+            .optional()?
+        };
+        return Ok(match job {
+            Some(job) => success(job),
+            None => json!({"code":404,"message":"Dependency refresh job not found"}),
+        });
     }
     let kind = c.body["type"].as_str().unwrap_or_default();
     if !matches!(kind, "nodejs" | "python3") || c.body.as_object().is_none_or(|o| o.len() != 1) {
