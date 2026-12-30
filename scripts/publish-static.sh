@@ -4,9 +4,12 @@ destination=$1
 ref=$2
 ref_type=$3
 git check-ref-format "refs/heads/$ref"
+case "$ref" in
+  upgrade-rust-*) echo 'Native upgrade feeds are not UI snapshots' >&2; exit 2 ;;
+esac
 script_dir=$(cd "$(dirname "$0")" && pwd)
 # Publish only a complete artifact from the checked-out source commit.
-node "$script_dir/../docker/verify-build.cjs"
+SOURCE_COMMIT=$(git rev-parse HEAD) node "$script_dir/../docker/verify-ui.cjs"
 if [[ "$ref_type" == 'tag' ]]; then
   version=$(awk '$1 == "version:" { print $2; exit }' version.yaml)
   if [[ "$ref" != "v$version" ]]; then
@@ -19,7 +22,7 @@ elif [[ "$ref_type" != 'branch' ]]; then
 fi
 workspace=$(mktemp -d)
 trap 'rm -rf "$workspace"' EXIT
-cp -a static/. "$workspace/"
+cp -a static/dist static/build-info.json "$workspace/"
 git init -b "$ref" "$workspace"
 git -C "$workspace" config user.name 'github-actions[bot]'
 git -C "$workspace" config user.email 'github-actions[bot]@users.noreply.github.com'

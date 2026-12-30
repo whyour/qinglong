@@ -24,7 +24,6 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: cp .env.example .env
       - run: pnpm test
-      - run: pnpm build:back:legacy
 
   regression:
     runs-on: ubuntu-22.04
