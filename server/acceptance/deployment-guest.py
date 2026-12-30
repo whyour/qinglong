@@ -58,6 +58,8 @@ if scenario == "recover":
     assert request("/api/user")[0] == 401
     del headers["Authorization"]
 if scenario in ("demo", "projected"):
+    assert request("/api/system/storage-retention/preview", "POST", {})[0] == 401
+    assert request("/api/system/update-check", "PUT")[0] == 401
     for folder in ("scripts", "logs"):
         assert request(f"/api/{folder}/entries/check", "POST", [["", None]])[0] == 401
 token = api("user/login", "POST", account)["token"]
@@ -87,7 +89,16 @@ if scenario in ("demo", "projected"):
     api("dependencies/refresh", "POST", {"type": "nodejs"}, expected=403)
     api("envs", "POST", [{"name": "DEMO_EXAMPLE", "value": "safe"}])
     api("system/config/panel-title", "PUT", {"panelTitle": "fixture"})
+    policy = {"runningInstanceRetentionDays": 7, "cronStatRetentionDays": 14}
+    preview = api("system/storage-retention/preview", "POST", policy)
+    assert preview["policy"] == policy and "deleted" not in preview
+    api("system/storage-retention/cleanup", "POST", policy, expected=403)
+    api("system/storage-retention/config", "PUT", policy, expected=403)
+    api("system/config/lang", "PUT", {"lang": "en"}, expected=403)
+    # Reject a non-object at the handler, without contacting the public channel.
+    assert request("/api/system/update-check", "PUT", [1])[0] == 400
     api("system/update", "PUT", {}, expected=403)
+    api("system/reload", "PUT", {}, expected=403)
 if scenario == "demo":
     assert not Path("/tmp/unexpected").exists()
     for origin in ("https://one.example", "https://two.example"):

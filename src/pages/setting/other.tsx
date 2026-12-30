@@ -85,6 +85,11 @@ const Other = ({
 
   const handleLangChange = (v: string) => {
     localStorage.setItem('lang', v);
+    // A shared demo must keep each visitor's language in their own browser.
+    if (window.__ENV__DeployEnv === 'demo') {
+      window.location.reload();
+      return;
+    }
     const backendLang = v || navigator.language?.slice(0, 2) || 'zh';
     request
       .put(`${config.apiPrefix}system/config/lang`, { lang: backendLang })

@@ -211,7 +211,7 @@ function PanelLayout() {
           setSiteTitle(intl.get('青龙'));
           localStorage.removeItem('qinglong_panel_title');
         }
-        if (!data?.info?.lang) {
+        if (window.__ENV__DeployEnv !== 'demo' && !data?.info?.lang) {
           const browserLang =
             localStorage.getItem('lang') ||
             navigator.language?.slice(0, 2) ||

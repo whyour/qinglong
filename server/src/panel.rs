@@ -396,8 +396,10 @@ async fn authenticate(
             (request.method().as_str(), request.uri().path()),
             ("PUT", "/api/system/config/panel-title")
                 | ("POST", "/api/envs")
-                // The browser sends the directory version list in a POST body.
-                // These checks still require a valid session and input validation.
+                // These read-only checks still require authentication. Keep the
+                // corresponding cleanup, download and reload routes blocked.
+                | ("POST", "/api/system/storage-retention/preview")
+                | ("PUT", "/api/system/update-check")
                 | ("POST", "/api/scripts/entries/check" | "/api/logs/entries/check")
         )
         && request.uri().path().split('/').nth(2) != Some("crons")
