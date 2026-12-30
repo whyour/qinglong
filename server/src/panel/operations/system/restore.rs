@@ -257,6 +257,7 @@ pub(crate) fn restart() -> io::Result<()> {
     release::switch().map_err(|e| io::Error::other(e.to_string()))?;
     let error = std::process::Command::new(std::env::current_exe()?)
         .env_remove("QL_RUST_TRIAL")
+        .env_remove(crate::startup::log::TZ_ELAPSED)
         .args(std::env::args_os().skip(1))
         .exec();
     Err(error)

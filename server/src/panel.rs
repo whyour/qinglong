@@ -1,5 +1,5 @@
 mod account;
-pub(crate) use account::{matching_snapshot, uuid as execution_uuid};
+pub(crate) use account::{matching_snapshot, reset_sessions, uuid as execution_uuid};
 pub(crate) mod data;
 mod files;
 pub(crate) mod operations;
@@ -392,6 +392,10 @@ async fn authenticate(
         )
         && !initialization::is_credential_request(&request)
         && !matches!(request.uri().path(), "/api/user" | "/api/user/logout")
+        && !matches!(
+            (request.method().as_str(), request.uri().path()),
+            ("PUT", "/api/system/config/panel-title") | ("POST", "/api/envs")
+        )
         && request.uri().path().split('/').nth(2) != Some("crons")
     {
         return (

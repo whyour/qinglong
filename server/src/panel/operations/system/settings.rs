@@ -156,7 +156,7 @@ fn ssh(data: &Path, value: &str) -> Result<()> {
 // Restore process-local settings only for the live owner, before starting
 // the listener, task execution or the subscription workers. Database restore
 // may have replaced the config since the container entrypoint ran.
-pub(crate) async fn restore_host(database: &Path) -> Result<()> {
+pub(crate) async fn restore_host(database: &Path, started: std::time::Instant) -> Result<()> {
     use std::os::unix::process::CommandExt;
     let data = database
         .parent()
@@ -173,6 +173,7 @@ pub(crate) async fn restore_host(database: &Path) -> Result<()> {
             let err = std::process::Command::new(std::env::current_exe()?)
                 .args(std::env::args_os().skip(1))
                 .env("TZ", &zone)
+                .env(crate::startup::log::TZ_ELAPSED, started.elapsed().as_millis().to_string())
                 .exec();
             return Err(err.into());
         }

@@ -122,7 +122,18 @@ def check_volume(root):
     missing = files[1].rename(files[1].with_suffix('.absent'))
     try:
         result = subprocess.run(command, cwd=root, capture_output=True)
-        assert result.returncode and b'keyv.sqlite' in result.stderr and not files[1].exists()
+        assert result.returncode == 0 and b'revoking sessions' in result.stderr
+        assert not files[1].exists()
+        journal = files[1].with_name('keyv.sqlite-journal')
+        journal.write_bytes(b'unsettled')
+        try:
+            result = subprocess.run(command, cwd=root, capture_output=True)
+            assert result.returncode and b'unsettled' in result.stderr and not files[1].exists()
+        finally:
+            journal.unlink()
+        files[1].touch()
+        result = subprocess.run(command, cwd=root, capture_output=True)
+        assert result.returncode and b'invalid db/keyv.sqlite' in result.stderr
     finally:
         missing.rename(files[1])
     assert snapshots == [hashlib.sha256(p.read_bytes()).digest() for p in files]

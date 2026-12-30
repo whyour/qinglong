@@ -200,6 +200,69 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+  # Match the amd64 builder and transition jobs so Docker resolves the same image ID.
+  deployment:
+    needs: images
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [x64-musl, x64-glibc]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: rust-${{ matrix.name }}-${{ github.sha }}
+          path: candidate
+      - name: Check deployed image, account recovery and proxy
+        run: |
+          (cd candidate && sha256sum -c SHA256SUMS)
+          docker load -i candidate/image.tar.gz
+          python3 server/acceptance/verify-deployment.py "$(jq -er .image candidate/image.json)" "${{ matrix.name }}"
+      - name: Check Kubernetes workload and volume contract
+        if: matrix.name == 'x64-glibc'
+        run: |
+          kubectl kustomize deploy/kubernetes/base > "$RUNNER_TEMP/workload.yaml"
+          ruby -ryaml - "$RUNNER_TEMP/workload.yaml" <<'RUBY'
+          docs = YAML.load_stream(File.read(ARGV.first))
+          spec = docs.find { |x| x['kind'] == 'StatefulSet' }.fetch('spec')
+          pod = spec.dig('template','spec')
+          c = pod.fetch('containers').first
+          abort unless spec['replicas'] == 1 && pod.dig('securityContext','fsGroup') == 5432
+          abort unless spec.dig('volumeClaimTemplates',0,'metadata','name') == 'data'
+          abort unless c['volumeMounts'].include?({'name'=>'data','mountPath'=>'/ql/data'})
+          abort unless c.dig('ports',0,'containerPort') == 5700 && c.dig('ports',0,'name') == 'http'
+          %w[startupProbe readinessProbe livenessProbe].each do |probe|
+            abort unless c.dig(probe,'httpGet','path') == '/api/health' && c.dig(probe,'httpGet','port') == 'http'
+          end
+          RUBY
+
+  npm-activation:
+    needs: npm-candidates
+    runs-on: ubuntu-22.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: rust-x64-musl-${{ github.sha }}
+          path: candidate
+      - uses: actions/download-artifact@v7
+        with:
+          name: qinglong-npm-${{ github.sha }}
+          path: npm-panel
+      - name: Verify installed panel can apply its native bundle
+        run: |
+          (cd candidate && sha256sum -c SHA256SUMS)
+          (cd npm-panel && sha256sum -c SHA256SUMS)
+          docker load -i candidate/image.tar.gz
+          bash test/npm-panel/verify-apply.sh "$(jq -er .image candidate/image.json)" "$PWD"/candidate/upgrade/*.tar.gz "$PWD"/npm-panel/*.tgz
+
   verify-release:
     needs: images
     runs-on: ubuntu-22.04
@@ -325,6 +388,59 @@ jobs:
           path: indexes/
           if-no-files-found: error
           retention-days: 7
+
+  npm-candidates:
+    needs: channels
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: '.nvmrc'
+      - run: npm --prefix cli ci --include=dev && npm --prefix cli run build
+      - uses: actions/download-artifact@v7
+        with:
+          name: release-upgrades-${{ github.sha }}
+          path: upgrades
+      - uses: actions/download-artifact@v7
+        with:
+          name: indexes-${{ github.sha }}
+          path: indexes
+      - run: python3 -I test/npm-panel/test_switch.py
+      - name: Pack the verified Linux targets for offline npm installation
+        run: |
+          set -euo pipefail
+          for name in $(jq -r '.include[].name' docker/targets.json); do
+            archive="upgrades/qinglong-$GITHUB_SHA-linux-$name.tar.gz"
+            digest=$(jq -er '.sha256' "$archive.json")
+            node scripts/npm-panel/pack.cjs "$archive" "$digest" npm-candidates
+          done
+          archive="upgrades/qinglong-$GITHUB_SHA-linux-x64-glibc.tar.gz"
+          node scripts/npm-panel/pack.cjs "$archive" "$(jq -er '.sha256' "$archive.json")" npm-panel indexes/current/master.json
+          (cd npm-panel && sha256sum *.tgz > SHA256SUMS)
+          QL_NPM_ARCHIVE="$PWD/$archive" npm install --prefix "$RUNNER_TEMP/smoke" --offline --no-audit --no-fund --foreground-scripts "$PWD"/npm-panel/*.tgz
+          test -x "$RUNNER_TEMP/smoke/node_modules/@whyour/qinglong/runtime/static/build/qinglong-runtime-shadow"
+          if QL_NPM_ARCHIVE=/dev/null npm install --prefix "$RUNNER_TEMP/bad" --offline --no-audit --no-fund --foreground-scripts "$PWD"/npm-panel/*.tgz; then
+            exit 1
+          fi
+          cd npm-candidates
+          sha256sum *.tgz > SHA256SUMS
+      - uses: actions/upload-artifact@v6
+        with:
+          name: qinglong-npm-${{ github.sha }}
+          path: npm-panel/
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v6
+        with:
+          name: npm-candidates-${{ github.sha }}
+          path: npm-candidates/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 2
 
   transition:
     needs: [static, baseline, channels]
