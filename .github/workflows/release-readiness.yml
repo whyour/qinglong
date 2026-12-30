@@ -14,6 +14,8 @@ on:
       - '.github/workflows/rust-candidate.yml'
       - '.github/workflows/build-docker-image.yml'
       - 'scripts/publish-upgrade-bundles.cjs'
+      - 'scripts/upgrade-retention.cjs'
+      - 'test/back/upgrade-retention.test.cjs'
       - 'docker/install-node-debian.sh'
       - 'shell/node-runtime-probe.cjs'
       - 'scripts/verify-panel-package.cjs'
