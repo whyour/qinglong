@@ -69,7 +69,7 @@ fn hex(v: &Value, n: usize) -> bool {
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
     })
 }
-fn version(source: &Path) -> Result<String> {
+pub(crate) fn version(source: &Path) -> Result<String> {
     let raw = String::from_utf8(bytes(&source.join("version.yaml"), 1 << 20)?)?;
     let v = raw
         .trim_start_matches('\u{feff}')

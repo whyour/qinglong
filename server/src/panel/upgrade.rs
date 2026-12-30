@@ -134,7 +134,7 @@ fn verify(root: &Path, job: &Value) -> Result<()> {
 }
 mod lock;
 mod package;
-pub(crate) use package::download;
+pub(crate) use package::{download, version};
 
 async fn prepare(admin: &Admin, job: &Value) -> Result<()> {
     let (root, data, ticket) = (admin.root.clone(), admin.data.clone(), job.clone());
@@ -203,7 +203,8 @@ fn launch(home: &Path, release: Option<&Value>, trial: bool) -> Result<()> {
         .env("QL_DIR", &root)
         .env("dir_static", root.join("static"))
         .env("dir_tmp", root.join(".tmp"))
-        .env_remove("QL_RUST_TRIAL");
+        .env_remove("QL_RUST_TRIAL")
+        .env_remove(crate::startup::log::TZ_ELAPSED);
     // Executables from the previous Rust package format require these process
     // settings. They only apply to that verified Rust executable, never PID 1's
     // initial configuration or a user-selectable dispatcher.
@@ -226,6 +227,7 @@ pub(crate) fn switch() -> Result<()> {
         if let Err(e) = launch(&home, Some(job), true) {
             let root = PathBuf::from(env::var("QL_DIR")?);
             finish(&root, job, Some(&e.to_string()))?;
+            crate::startup::log::warn("无法启动升级版本，正在回退", "Cannot start the upgrade, rolling back");
             launch(&home, active(&home)?.as_ref(), false)?;
         }
     }
@@ -253,12 +255,14 @@ fn interrupted(root: &Path, committed: Option<&Value>) -> Result<()> {
                 .all(|k| job[*k].is_string() && job[*k] == done[*k])
         {
             write(&root.join(JOB), done)?;
+            crate::startup::log::info("已恢复已激活版本的升级记录", "Recovered the active release record");
         } else {
             finish(
                 root,
                 &job,
                 Some("Native upgrade interrupted before activation"),
             )?;
+            crate::startup::log::warn("上次升级在激活前中断，继续使用原版本", "Upgrade interrupted before activation, keeping the previous release");
         }
     }
     Ok(())
@@ -341,6 +345,7 @@ pub(crate) fn rollback(reason: &str) -> Result<()> {
         {
             let _ = finish(&old, &job, Some(reason));
         }
+        crate::startup::log::warn("升级验证失败，正在回退到原版本", "Upgrade validation failed, rolling back to the previous release");
         launch(&home, active(&home)?.as_ref(), false)?;
     }
     Ok(())

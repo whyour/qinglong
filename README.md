@@ -64,11 +64,16 @@ docker run -d \
 
 ### npm
 
-npm 版本支持 `debian/ubuntu/alpine` 系统，需要自行安装 `node/npm/python3/pip3/pnpm`
+在 Linux 的空目录中安装当前稳定版。先准备 Node.js、npm、Python 3 和脚本依赖。
 
 ```bash
 npm i @whyour/qinglong
 ```
+
+- **2.25.x 及更早版本**使用 Node 面板。先配置 `QL_DIR`、`QL_DATA_DIR` 和系统服务，详见[旧版启动](README-NODE.md#legacy)。
+- **2.26 起**使用 Rust 面板。新装后在同一目录执行 `./node_modules/.bin/qinglong`，默认数据目录为 `$HOME/ql/data`。
+
+已有安装请保留原目录，按[升级和回切说明](README-NODE.md)操作。
 
 ## 部署
 

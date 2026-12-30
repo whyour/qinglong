@@ -376,3 +376,50 @@ jobs:
       - name: Verify the Gitee upgrade snapshot
         if: matrix.destination == 'gitee'
         run: bash scripts/wait-for-mirror.sh https://github.com/whyour/qinglong-static.git https://gitee.com/whyour/qinglong-static.git "upgrade-rust-$GITHUB_REF_NAME" branch
+
+  publish-panel-npm:
+    needs: [build, publish-upgrade-bundles, mirror-upgrades]
+    if: github.repository == 'whyour/qinglong' && github.event_name == 'push' && !github.event.deleted && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: '.nvmrc'
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: qinglong-npm-${{ github.sha }}
+          path: npm-panel
+      - name: Publish the exact verified stable package with npm trusted publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd npm-panel
+          sha256sum -c SHA256SUMS
+          version=$(jq -er '.version' ../package.json)
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          archive="./whyour-qinglong-$version.tgz"
+          test "$(sha256sum "${archive#./}")" = "$(cat SHA256SUMS)"
+          tar -xOf "$archive" package/package.json | jq -e --arg version "$version" --arg commit "$GITHUB_SHA" '
+            .name=="@whyour/qinglong" and .version==$version and .qinglong.version==$version and
+            .qinglong.sourceCommit==$commit and (.qinglong.platforms|length)==11 and (.private|not)' >/dev/null
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/master" --jq .sha)" = "$GITHUB_SHA"
+          if npm view "@whyour/qinglong@$version" version --json --registry=https://registry.npmjs.org >version.json 2>err; then
+            jq -e --arg version "$version" '.==$version' version.json
+            echo "::notice::Preserving immutable npm version $version on rebuild."
+          elif jq -e '.error.code=="E404"' version.json >/dev/null; then
+            npm publish "$archive" --ignore-scripts --access public --tag latest --registry=https://registry.npmjs.org
+          else
+            cat err >&2
+            exit 1
+          fi

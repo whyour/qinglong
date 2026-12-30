@@ -9,7 +9,7 @@ docker run --rm --network none --mount "type=bind,src=$DATA,dst=/input,readonly"
   --entrypoint /ql/bin/qinglong-server "$IMAGE" --preflight-volume /input
 ```
 
-缺少账户缓存时先在隔离副本上用原版面板从可信主库恢复，再停服复检。遇到凭据冲突或日志未结清时，先用原版本核实并恢复一致备份。不要删除日志、重置密码或拼接不同时间的库。仅有 auth.json 的旧卷需要先用旧版完成迁移。
+仅当整个 `keyv.sqlite` 文件缺失、没有残留缓存日志且主库有唯一已初始化账号时，预检在副本上模拟重建。正式启动会从主库恢复账号并撤销旧登录会话，需重新登录。已有缓存为空、快照缺失或不一致时仍拒绝接管。遇到凭据冲突或日志未结清时，先用原版本核实并恢复一致备份。不要删除日志、重置密码或拼接不同时间的库。如旧卷丢失主库，请从备份恢复，不要当作新卷启动。
 
 排空及未获调度权的实例不会启动 Bot 和 extra.sh。正常容器启动在取得调度权后消费一次启动标记。依赖清理只接受当前版本的卷内标准目录。自定义 Python 前缀和虚拟环境需要单独管理。内置 system 应用支持读取 /open/system/config 和设置 /open/system/config/cron-concurrency，普通应用仍不能调用这两项。
 
@@ -374,6 +374,12 @@ QL_OFFLINE_SYSTEM_TEST=1 node -r ts-node/register/transpile-only server/tests/co
 ### 启动和演示模式
 
 在独立面板中，启动时按同一个 `QL_RUST_BOOT_ID` 登记一次 `@boot` 和已启用的旧式 `ql repo`、`ql raw` 命令。命中多个条件只提交一次，和手动任务共用全局并发及单实例保护。`@once` 保留自身的截止时间，不提前执行。显式 `@boot` 等待本次启动的软件源恢复和已有依赖队列处理完毕，期间不占执行名额。安装失败仍会结束等待，请核对依赖状态。后续新增安装、手动任务和普通定时任务不受这个等待条件限制。重启会执行匹配旧式规则的命令，迁移前请先核对任务清单。
+
+Docker 和 npm 的面板启动日志使用 `QL_LANG=zh` 或 `QL_LANG=en`。显式启动配置优先，其次使用已加载的语言设置，未指定时沿用面板的系统语言判断。挂载文件尚未读取时只能使用进程环境。日志写入标准错误，标准输出保留供工具读取的监听地址。设置 `LOG_LEVEL=warn` 或 `error` 可以关闭启动信息。HTTP 监听后还需等待调度器初始化和升级确认，演示模式仅启用控制通道。启动耗时从 Rust HTTP 进程开始初始化计时，不含容器拉取和外层脚本。编排仍请使用 `/api/health`。
+
+Docker 可将普通文件只读挂载至 `/ql/.env`。支持 DeployEnv、CORS_ORIGIN、BIND_HOST、QlBaseUrl、JWT_SECRET、JWT_EXPIRES_IN、QL_TRUST_PROXY、QL_LANG、LOG_LEVEL、TZ 和七牛配置。容器显式变量优先。端口通过容器变量 QlPort 指定。历史 config.sh 仍是可执行的受信任配置。
+
+空卷首次启动可在 `/ql/data/config/auth.json` 预置仅含 username、password 的 JSON（最多 16 KiB，禁止空值及 admin/admin）。可只读挂载文件或使用 config 内部的投影链接。保持 config 目录可写。已有账号只认数据库，替换文件不会修改密码。Demo 允许登录后新增环境变量和修改面板标题。
 
 `DeployEnv=demo` 只用于隔离数据卷。它保留数据库独占锁、健康检查、登录和任务编辑，不重置账号，不接管或启动调度，也不接受任务执行、依赖安装或系统命令。编辑会保存，切回普通模式后计划可能生效。演示模式不是安全沙箱，不能用于不受信任的共享环境。
 

@@ -10,9 +10,9 @@ import sqlite3
 import sys
 
 
-def require_drained():
+def require_drained(*, npm=False):
     root = Path(os.environ.get("QL_DATA_DIR") or "/ql/data")
-    if not root.is_absolute() or os.environ.get("QL_DIR", "/ql") != "/ql":
+    if not root.is_absolute() or (not npm and os.environ.get("QL_DIR", "/ql") != "/ql"):
         raise ValueError("expected an absolute data directory and the original /ql image")
     database = root / "db/database.sqlite"
     if database.is_symlink() or not database.is_file():
@@ -28,7 +28,8 @@ def require_drained():
         witness = Path("/run/ql-cold-handback")
         stat = os.fstat(fd)
         identity = f"{stat.st_dev}:{stat.st_ino}"
-        same_volume = witness.is_file() and not witness.is_symlink() and witness.read_text() == identity
+        # A standalone npm switch must always prove a fresh parked handback.
+        same_volume = not npm and witness.is_file() and not witness.is_symlink() and witness.read_text() == identity
         db = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0)
         try:
             ready, = db.execute("""
@@ -48,7 +49,7 @@ def require_drained():
             """, (int(same_volume),)).fetchone()
             if not ready:
                 raise ValueError("ownership is not parked or work remains")
-            if not same_volume:
+            if not npm and not same_volume:
                 with witness.open("x") as file:
                     file.write(identity)
         finally:

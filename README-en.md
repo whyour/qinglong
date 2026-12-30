@@ -62,11 +62,16 @@ docker run -d \
 
 ### npm
 
-The npm version supports `debian/ubuntu/alpine` systems and requires `node/npm/python3/pip3/pnpm` to be installed.
+Install the current stable version in an empty directory on Linux. Prepare Node.js, npm, Python 3 and your script dependencies first.
 
 ```bash
 npm i @whyour/qinglong
 ```
+
+- **Through 2.25.x**, configure `QL_DIR`, `QL_DATA_DIR` and the required system services before starting the Node panel. See [legacy setup](README-NODE.md#legacy).
+- **From 2.26**, start a fresh Rust installation with `./node_modules/.bin/qinglong` in the same directory. Data defaults to `$HOME/ql/data`.
+
+Keep existing installations intact. Follow the [upgrade and rollback guide](README-NODE.md) to switch versions.
 
 ## Deployment
 

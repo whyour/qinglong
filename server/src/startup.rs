@@ -1,4 +1,5 @@
 //! Dispatch the selected process role before starting HTTP or the scheduler.
+pub(crate) mod log;
 use crate::http::probe as http_probe;
 use crate::{Database, TASK_COLUMNS, VIEW_COLUMNS, bootstrap, http, open, panel};
 use std::{
@@ -78,6 +79,9 @@ pub fn main() -> Result<(), Box<dyn Error>> {
     if let Err(error) = &result
         && !panel::native::draining()
     {
+        if standalone {
+            log::failure(&error.to_string());
+        }
         panel::upgrade::rollback(&error.to_string()).map_err(|e| e.to_string())?;
     }
     result
@@ -147,6 +151,7 @@ async fn run_panel() -> Result<(), Box<dyn Error>> {
     let path = PathBuf::from(path);
     let drain = panel::native::draining();
     if drain {
+        log::info("离线排空模式，正在核对交接状态", "Offline drain, checking handoff state");
         panel::native::check_drain(&path, true).map_err(|e| e.to_string())?;
     }
     let mut maintenance = tokio::task::JoinSet::new();
@@ -155,8 +160,9 @@ async fn run_panel() -> Result<(), Box<dyn Error>> {
             panel::operations::system::restore::acquire(&path).map_err(|e| e.to_string())?;
         if !drain {
             panel::upgrade::boot().map_err(|e| e.to_string())?;
+            log::start();
             bootstrap::prepare(&path, bootstrap::Target::Live)?;
-            panel::operations::system::restore_host(&path)
+            panel::operations::system::restore_host(&path, started)
                 .await
                 .map_err(|e| e.to_string())?;
         }
@@ -193,13 +199,16 @@ async fn run_panel() -> Result<(), Box<dyn Error>> {
     };
     let listener = tokio::net::TcpListener::bind(bind.as_slice()).await?;
     let shutdown = shutdown_signal()?;
-    println!("{}", listener.local_addr()?);
+    let address = listener.local_addr()?;
+    println!("{address}");
+    log::listening(address);
     let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown);
-    let scheduler = panel::native::run(&path, "all", Some(inbox));
+    let (initialized, ready) = tokio::sync::oneshot::channel();
+    let scheduler = panel::native::run(&path, "all", Some(inbox), initialized);
     if drain {
         // Only the outgoing jobs' loopback callbacks need HTTP.
         return tokio::select! {
@@ -228,9 +237,17 @@ async fn run_panel() -> Result<(), Box<dyn Error>> {
         },
         async { scheduler.await.map_err(|e| e.to_string()) },
         async {
-            panel::upgrade::confirm(control)
-                .await
-                .map_err(|e| e.to_string())
+            let trial = env::var_os("QL_RUST_TRIAL").is_some();
+            panel::upgrade::confirm(control).await.map_err(|e| e.to_string())?;
+            if trial {
+                log::info("升级版本已激活", "Upgrade activated");
+            }
+            // Binding HTTP alone is not readiness. Never claim success for a
+            // failed first tick, interrupted startup or unconfirmed upgrade.
+            if let Ok(mode) = ready.await {
+                log::ready(mode, started.elapsed());
+            }
+            Ok::<(), String>(())
         }
     )?;
     panel::operations::system_logs::info(data, "HTTP panel stopped");

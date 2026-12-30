@@ -469,7 +469,7 @@ fn matches_seed(code: &str, seed: &str, counter: u64) -> bool {
     crate::credentials::valid_code(code, &bytes, counter)
 }
 
-pub(super) fn reset_sessions(auth: &mut Value) {
+pub(crate) fn reset_sessions(auth: &mut Value) {
     auth["token"] = json!("");
     auth["tokens"] = json!({});
     auth["isTwoFactorChecking"] = json!(false);

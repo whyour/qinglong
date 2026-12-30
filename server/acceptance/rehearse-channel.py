@@ -1,4 +1,6 @@
 """Exercise the actual image and both release payloads without network access."""
+import hashlib
+import tarfile
 import json
 from pathlib import Path
 import secrets
@@ -60,7 +62,13 @@ for branch in branches:
         # Pre-preview binaries map an unknown branch to master. Avoid activating
         # one under QL_BRANCH=rust. The other lanes still exercise full rollback.
         bootstrap = branch == "rust" and baseline.get("branch") != "rust"
-        cid = docker("run", "-d", *flags, "-e", "QL_BRANCH=" + branch,
+        # On a version bump start from the verified previous native payload.
+        # An online downgrade is forbidden. Never modify the image or the
+        # channel, and never inject a fabricated version into the running panel.
+        versions = [json.loads((folder / (label + ".json")).read_bytes())["version"]
+                    for label in ("prior", "current")]
+        forward = versions[0] != versions[1] and branch != "rust"
+        cid = docker("create", *flags, "-e", "QL_FORWARD=" + str(int(forward)), "-e", "QL_BRANCH=" + branch,
                      "-e", "QL_CHANNEL_BOOTSTRAP=" + str(int(bootstrap)),
                      "-e", "JWT_SECRET=" + secrets.token_hex(32), meta["image"])
         try:
@@ -69,6 +77,21 @@ for branch in branches:
             assert container["Image"] == meta["image"]
             volume, = container["Mounts"]
             assert volume["Type"] == "volume" and volume["Destination"] == "/ql/data"
+            if forward:
+                old, = (prior / "upgrade").glob("*.tar.gz")
+                assert hashlib.sha256(old.read_bytes()).hexdigest() == baseline["bundleSha256"]
+                with tarfile.open(old, "r:gz") as bundle, tempfile.TemporaryDirectory() as staging:
+                    for src, dest in (("static/build/qinglong-runtime-shadow", "bin/qinglong-server"),
+                                      ("source/version.yaml", "version.yaml")):
+                        member, = [m for m in bundle if m.name.removeprefix("./") == "qinglong/" + src]
+                        assert member.isfile()
+                        item = Path(staging) / Path(dest).name
+                        item.write_bytes(bundle.extractfile(member).read())
+                        if dest.startswith("bin/"):
+                            assert hashlib.sha256(item.read_bytes()).hexdigest() == baseline["binarySha256"]
+                            item.chmod(0o755)
+                        docker("cp", str(item), cid + ":/ql/" + dest)
+            docker("start", cid)
             docker("cp", str(folder), cid + ":/tmp/channel")
             docker("cp", str(Path(__file__).with_name("channel-guest.py")), cid + ":/tmp/test.py")
             for label, path in (("current", current), ("prior", prior)):

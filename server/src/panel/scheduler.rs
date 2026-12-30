@@ -441,7 +441,13 @@ fn live_slot_checks_ignore_history_and_preserve_recovery_scope() -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> Result<()> {
+pub(crate) async fn run(
+    path: &Path,
+    spec: &str,
+    mut control: Option<Inbox>,
+    initialized: tokio::sync::oneshot::Sender<crate::startup::log::Ready>,
+) -> Result<()> {
+    use crate::startup::log::Ready;
     if production::enabled() && (control.is_none() || spec != "all") {
         return Err("invalid production scheduler role".into());
     }
@@ -489,6 +495,7 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
         let inbox = control.as_mut().ok_or("missing demo control channel")?;
         let mut scope = Selection::default();
         let mut timers = Timers::default();
+        let _ = initialized.send(Ready::Demo);
         loop {
             tokio::select! {
                 _=term.recv()=>return Ok(()),
@@ -506,6 +513,12 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
     let mut daemon: Option<production::Daemon> = None;
     let mut scope = selection(&db, spec, all)?;
     let mut inherited = execution::settle(path, &mut db, &scope, &owner).await?;
+    if standalone && !inherited.is_empty() {
+        crate::startup::log::warn(
+            &format!("正在核对 {} 个继承的任务进程", inherited.len()),
+            &format!("Reconciling {} inherited task processes", inherited.len()),
+        );
+    }
     if draining() {
         let guard = handoff.as_ref().ok_or("missing offline scheduler lease")?;
         let inbox = control.as_mut().ok_or("missing local report channel")?;
@@ -541,6 +554,7 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
     let mut stopping = false;
     let mut pumping = true;
     let mut settle = false;
+    let mut initialized = Some(initialized);
     loop {
         if let Some(guard) = &handoff {
             guard.check()?;
@@ -712,6 +726,11 @@ pub(crate) async fn run(path: &Path, spec: &str, mut control: Option<Inbox>) -> 
             eprintln!("scheduler retry: {err}");
             pumping = true;
             tokio::time::sleep(Duration::from_millis(150)).await;
+        } else if valid && !stopping && let Some(tx) = initialized.take() {
+            let _ = tx.send(Ready::Timers {
+                tasks: timers.tasks.len(),
+                rules: timers.next.len(),
+            });
         }
         if stopping && children.is_empty() && !settle && !cancelling {
             queue::shutdown(&mut db, &owner)?;
