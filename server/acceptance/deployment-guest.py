@@ -78,7 +78,9 @@ if scenario in ("demo", "projected"):
             status, raw, _ = request(path + "/check", "POST", body)
             result = json.loads(raw)
             assert status == result["code"] == 200 and result["current"] is expected
-        api(f"{folder}/entries/check", "POST", [], expected=400)
+        status, raw, _ = request(path + "/check", "POST", [])
+        invalid = json.loads(raw)
+        assert status == invalid["statusCode"] == 400 and "body" in invalid["validation"]
     api("scripts", "POST", {}, expected=403)
     api("logs", "DELETE", {}, expected=403)
     api("subscriptions/run", "PUT", [1], expected=403)
