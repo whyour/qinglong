@@ -623,6 +623,8 @@ pub(crate) async fn run(
     let mut repoll = None;
     let mut stopping = false;
     let mut pumping = true;
+    let mut manual_backlog = false;
+    let mut next_submission = None;
     let mut settle = false;
     let mut initialized = Some(initialized);
     loop {
@@ -738,6 +740,7 @@ pub(crate) async fn run(
                 settle |= cancelling;
             }
             if settle {
+                next_submission = None;
                 if !stopping && let Some(inbox) = control.as_mut() {
                     inbox.probes(&db, valid, handoff.as_ref())?;
                 }
@@ -771,7 +774,7 @@ pub(crate) async fn run(
                     if !stopping && let Some(inbox) = control.as_mut() {
                         inbox.probes(&db, valid, handoff.as_ref())?;
                     }
-                    pumping = queue::pump(
+                    let turn = queue::pump(
                         &mut db,
                         &timers,
                         &owner,
@@ -784,6 +787,11 @@ pub(crate) async fn run(
                             .is_some_and(|worker| worker.restoring()),
                     )
                     .await?;
+                    pumping = turn != queue::Pump::Idle;
+                    manual_backlog = standalone && all && turn == queue::Pump::ManualBacklog;
+                    if !manual_backlog {
+                        next_submission = None;
+                    }
                     repoll =
                         pumping.then(|| tokio::time::Instant::now() + Duration::from_millis(100));
                 }
@@ -846,13 +854,13 @@ pub(crate) async fn run(
             _=timings.receive_group(standalone && children.len() > 1)=>{},
             _=async { daemon.as_mut().unwrap().exited().await },if daemon.is_some() && !stopping=>refresh=true,
             _=watcher.tick(),if control.is_some() && !stopping=>refresh=true,
-            Some(request)=async {control.as_mut().unwrap().recv().await},if control.is_some() && !stopping=>{
+            Some(request)=async {control.as_mut().unwrap().receive_turn(next_submission).await},if control.is_some() && !stopping=>{
                 // Amortize the queue scan and supervisor launch, never the
                 // authorization check, transaction or reply. Do not wait to fill a batch.
                 let first = request.single_submission().filter(|_| all && standalone);
                 // Give waiters an earlier dispatch turn without scanning
                 // the whole queue separately for every new request.
-                let limit = if pumping { 4 } else { 6 };
+                let limit = if manual_backlog { 1 } else if pumping { 4 } else { 6 };
                 let mut seen = Selection::from_iter(first);
                 let started = std::time::Instant::now();
                 let mut current = request;
@@ -865,6 +873,11 @@ pub(crate) async fn run(
                     cancelling|=stopped;
                     settle|=stopped;
                     if all && submitted {refresh=true;}
+                    // Give a completion the next turn when several waves
+                    // are already waiting. Keep the response immediate.
+                    if manual_backlog && submitted && first.is_some() && !children.is_empty() {
+                        next_submission = Some(tokio::time::Instant::now()+Duration::from_millis(40));
+                    }
                     if !submitted || seen.is_empty() || seen.len() >= limit || started.elapsed() >= Duration::from_millis(10) {
                         break;
                     }

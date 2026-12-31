@@ -94,3 +94,67 @@ fn manual_submission_still_rejects_a_superseded_token() -> Result<()> {
     assert!(manual::task(&tx, 1, first)?.is_none());
     Ok(())
 }
+
+#[test]
+fn manual_tail_checks_every_snapshot_before_skipping_command_builds() -> Result<()> {
+    let mut db = database()?;
+    db.execute("UPDATE Crontabs SET allow_multiple_instances=1 WHERE id=1", [])?;
+    let tx = db.transaction()?;
+    manual::submit(&tx, &Selection::from([1, 2]), "test")?;
+    manual::submit(&tx, &Selection::from([1]), "test")?;
+    assert!(manual::current_tail(&tx, "test")?);
+    assert!(!manual::current_tail(&tx, "foreign")?);
+    for change in [
+        "UPDATE Crontabs SET queued_token='new' WHERE id=2",
+        "UPDATE Crontabs SET command='different' WHERE id=2",
+        "UPDATE Crontabs SET isDisabled=1 WHERE id=1",
+        "UPDATE Crontabs SET recovery_from=NULL WHERE id=2",
+        "UPDATE Crontabs SET status=1 WHERE id=2",
+        "UPDATE CronConcurrencyWaiters SET owner='foreign' WHERE trigger_id LIKE '%-1'",
+        "UPDATE CronTriggers SET source='boot' WHERE cron_id=1",
+        "UPDATE CronTriggers SET stop_requested=1 WHERE cron_id=2",
+        "UPDATE CronManualSubmissions SET snapshot='{}' WHERE trigger_id LIKE '%-2'",
+        "DELETE FROM CronManualSubmissions WHERE trigger_id LIKE '%-1'",
+    ] {
+        tx.execute_batch("SAVEPOINT changes")?;
+        assert!(tx.execute(change, [])? > 0);
+        assert!(!manual::current_tail(&tx, "test")?, "{change}");
+        tx.execute_batch("ROLLBACK TO changes; RELEASE changes")?;
+    }
+    assert!(manual::current_tail(&tx, "test")?);
+    manual::submit(&tx, &Selection::from([2]), "test")?;
+    assert!(!manual::current_tail(&tx, "test")?);
+    Ok(())
+}
+
+#[test]
+fn manual_restore_only_locks_for_missing_waiters() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("restore.sqlite");
+    let mut db = Connection::open(&file)?;
+    db.execute_batch(include_str!("../../db/sql/panel_schema.sql"))?;
+    db.busy_timeout(Duration::ZERO)?;
+    db.execute_batch(
+        "INSERT INTO Crontabs(id,command,createdAt,updatedAt)
+         VALUES(1,'echo ok',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+    )?;
+    let scope = Selection::from([1]);
+    let tx = db.transaction()?;
+    manual::submit(&tx, &scope, "test")?;
+    tx.commit()?;
+    let mut other = Connection::open(&file)?;
+    let lock = other.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    manual::restore(&mut db, &scope, "test")?;
+    lock.rollback()?;
+    db.execute("DELETE FROM CronConcurrencyWaiters", [])?;
+    manual::restore(&mut db, &scope, "test")?;
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM CronConcurrencyWaiters WHERE owner='test'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )?,
+        1
+    );
+    Ok(())
+}

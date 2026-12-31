@@ -62,6 +62,21 @@ impl Inbox {
         None
     }
 
+    // probes() has already parked the FIFO head if there was contention.
+    // Never dequeue a request before the await: another select branch may
+    // win, including an exit which cancels the remaining admission pause.
+    pub(super) async fn receive_turn(&mut self, until: Option<tokio::time::Instant>) -> Option<Request> {
+        if let Some(deadline) = until
+            && self.pending.as_ref().is_some_and(|r| {
+                !r.reply.is_closed() && r.single_submission().is_some()
+            })
+            && deadline > tokio::time::Instant::now()
+        {
+            tokio::time::sleep_until(deadline).await;
+        }
+        self.recv().await
+    }
+
     pub(super) async fn recv(&mut self) -> Option<Request> {
         match self.pending.take() {
             Some(r) => Some(r),
@@ -556,4 +571,31 @@ fn manual_trigger_ids_are_bound_to_one_task() {
     assert!(valid_trigger(id, 17));
     assert!(!valid_trigger(id, 7));
     assert!(!valid_trigger("../bad-17", 17));
+}
+
+#[tokio::test]
+async fn manual_backpressure_preserves_fifo() {
+    let (control, mut inbox) = channel();
+    let future = Some(tokio::time::Instant::now() + Duration::from_secs(30));
+    let (reply, _response) = oneshot::channel();
+    let (next, _probe) = oneshot::channel();
+    inbox.pending = Some(Request {
+        action: Action::Submit(
+            Writer::App {
+                token: String::new(),
+                scope: "crons",
+            },
+            Selection::from([42]),
+        ),
+        reply,
+    });
+    assert!(control.0.try_send(Request { action: Action::Probe, reply: next }).is_ok());
+    assert!(tokio::time::timeout(Duration::ZERO, inbox.receive_turn(future)).await.is_err());
+    assert_eq!(inbox.receive_turn(None).await.unwrap().single_submission(), Some(42));
+    inbox.pending = inbox.rx.try_recv().ok();
+    let r = tokio::time::timeout(Duration::ZERO, inbox.receive_turn(future))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(r.action, Action::Probe));
 }
