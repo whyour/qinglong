@@ -1524,7 +1524,12 @@ def send(title: str, content: str, ignore_default_config: bool = False, **kwargs
             return
 
     hitokoto = push_config.get("HITOKOTO")
-    content += "\n\n" + one() if hitokoto not in [False, "false"] else ""
+    if hitokoto not in [False, "false"]:
+        try:
+            content += "\n\n" + one()
+        except Exception as e:
+            # 一言只是附加内容，获取失败时仍需推送正文
+            print(f"获取一言失败，本次推送不附带一言：{type(e).__name__}")
 
     notify_function = add_notify_function()
     results = []
