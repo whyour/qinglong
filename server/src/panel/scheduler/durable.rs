@@ -106,10 +106,18 @@ pub(super) fn supported(rule: &str) -> bool {
 }
 
 pub(super) fn deadlines(db: &Connection) -> Result<BTreeMap<i64, i64>> {
+    deadlines_for(db, None)
+}
+
+pub(super) fn deadlines_for(db: &Connection, single: Option<i64>) -> Result<BTreeMap<i64, i64>> {
     let mut times = BTreeMap::new();
     if enabled() && env::var("QL_RUST_ONCE_AT").as_deref() == Ok("1") {
-        let mut statement=db.prepare("SELECT id,schedule FROM Crontabs WHERE id>0 AND isDisabled IS NOT 1 AND schedule GLOB '@once *'")?;
-        let mut rows = statement.query([])?;
+        let mut statement = db.prepare_cached(if single.is_some() {
+            "SELECT id,schedule FROM Crontabs WHERE id=?1 AND isDisabled IS NOT 1 AND schedule GLOB '@once *'"
+        } else {
+            "SELECT id,schedule FROM Crontabs WHERE id>0 AND isDisabled IS NOT 1 AND schedule GLOB '@once *'"
+        })?;
+        let mut rows = statement.query(rusqlite::params_from_iter(single))?;
         let mut used = db.prepare(
             "SELECT EXISTS(SELECT 1 FROM RustCronSpecial WHERE kind='once' AND epoch=?1)",
         )?;

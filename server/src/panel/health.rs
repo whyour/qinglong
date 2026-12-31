@@ -3,7 +3,7 @@
 use super::{Database, PanelJson};
 use axum::{
     Extension, Router,
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -61,6 +61,7 @@ pub(super) fn routes() -> Router<Database> {
 }
 
 async fn check(
+    headers: HeaderMap,
     Extension(probe): Extension<Arc<Probe>>,
     Extension(control): Extension<super::native::Control>,
 ) -> Response {
@@ -71,6 +72,24 @@ async fn check(
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
+    // The bundled probe only reads readiness. It must make the same
+    // live scheduler/lease/SQLite check as a normal health request.
+    if headers
+        .get("x-ql-healthcheck")
+        .is_some_and(|v| v == "compact")
+    {
+        let body = if grpc {
+            r#"{"code":200,"data":{"status":"ok","services":{"http":true,"grpc":true}}}"#
+        } else {
+            r#"{"code":503,"data":{"status":"error","services":{"http":true,"grpc":false}}}"#
+        };
+        return (
+            status,
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            body,
+        )
+            .into_response();
+    }
     let metrics = fs::read_to_string("/proc/self/status").unwrap_or_default();
     let kib = |key: &str| {
         metrics

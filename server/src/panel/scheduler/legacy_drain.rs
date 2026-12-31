@@ -85,14 +85,7 @@ pub(super) async fn drain(
             polling = false;
         }
         let pending = queue::pump(
-            db,
-            &timers.tasks,
-            owner,
-            paths,
-            &mut jobs,
-            &stamps,
-            polling,
-            false,
+            db, &timers, owner, paths, &mut jobs, &stamps, polling, false,
         )
         .await?;
         polling = pending;

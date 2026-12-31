@@ -476,6 +476,20 @@ pub(super) fn publish(db: &Connection, spool: &Spool, pulses: &str) -> Result<()
         text.push('\n')
     }
     text.push_str(pulses);
+    // Ordinary seconds-based edits need no crond reload. Skip the two
+    // metadata commits and fsync only for a verified, fully published plan.
+    // A pending rename still needs verification and re-notification.
+    if current.as_ref() == Some(&text)
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM RustCronProduction WHERE id=1
+             AND pending IS NULL AND installed=?1 AND external=?2)",
+            params![text, external],
+            |r| r.get::<_, bool>(0),
+        )?
+        && spool.read()? == current
+    {
+        return Ok(());
+    }
     // Both sides of the atomic rename are valid recovery images. A second
     // interruption must not erase the only record of the on-disk version.
     db.execute(
@@ -501,7 +515,25 @@ pub(super) fn publish(db: &Connection, spool: &Spool, pulses: &str) -> Result<()
     Ok(())
 }
 
-pub(super) struct Daemon(Child);
+pub(super) struct Daemon {
+    child: Child,
+    exit: Option<tokio::io::unix::AsyncFd<File>>,
+}
+
+#[cfg(target_os = "linux")]
+fn watch_exit(child: &Child) -> Option<tokio::io::unix::AsyncFd<File>> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: the unreaped child still owns this PID. pidfd_open returns
+    // a new descriptor, never borrowed from Child.
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0u32) };
+    if raw < 0 {
+        return None;
+    }
+    // SAFETY: sole ownership moves from the syscall to File, then to AsyncFd.
+    let fd = unsafe { File::from_raw_fd(raw as i32) };
+    unsafe { tokio::io::unix::AsyncFd::register(fd).ok() }
+}
+
 impl Daemon {
     pub(super) fn launch(spool: &Spool) -> Result<Self> {
         use std::os::unix::process::CommandExt;
@@ -512,16 +544,35 @@ impl Daemon {
         unsafe {
             cmd.pre_exec(move || bind_parent(pid));
         }
-        Ok(Self(cmd.spawn()?))
+        let child = cmd.spawn()?;
+        #[cfg(target_os = "linux")]
+        let exit = watch_exit(&child);
+        #[cfg(not(target_os = "linux"))]
+        let exit = None;
+        Ok(Self { child, exit })
     }
     pub(super) fn alive(&mut self) -> Result<bool> {
-        Ok(self.0.try_wait()?.is_none())
+        Ok(self.child.try_wait()?.is_none())
+    }
+    pub(super) fn polling(&self) -> bool {
+        self.exit.is_none()
+    }
+    pub(super) async fn exited(&mut self) {
+        let Some(fd) = &self.exit else {
+            return std::future::pending().await;
+        };
+        // The main loop still calls try_wait and owns reaping/relaunch.
+        // Fall back to the original 250 ms tick if readiness fails.
+        let failed = fd.readable().await.is_err();
+        if failed {
+            self.exit = None;
+        }
     }
 }
 impl Drop for Daemon {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 

@@ -371,14 +371,30 @@ pub(super) fn handle(
                 let response = change.apply(&tx, paths)?;
                 if !crate::panel::demo() && response.body["code"] == 200 && change.affects_timers()
                 {
-                    let replacement = if all {
+                    // Only the sole writer can vouch for a single changed row.
+                    // An intervening external commit, import, stale snapshot
+                    // or partial scheduler always takes the complete path.
+                    let single = if all
+                        && ready
+                        && timers.initialized
+                        && timers.snapshot.as_ref()
+                            == Some(&(super::data_version(&tx)?, super::zone()))
+                    {
+                        change.saved_id(&response.body)
+                    } else {
+                        None
+                    };
+                    let replacement = if let Some(id) = single {
+                        Selection::from([id])
+                    } else if all {
                         super::selection(&tx, "all", true)?
                     } else {
                         scope.clone()
                     };
-                    let next = super::Timers::stage(&tx, &replacement, owner, timers)?;
-                    super::audit(&tx, &replacement, &next, all)?;
-                    pending = Some((replacement, next));
+                    let next =
+                        super::Timers::stage_scope(&tx, &replacement, owner, timers, single)?;
+                    super::audit_scope(&tx, &replacement, &next, all, single)?;
+                    pending = Some((single, replacement, next));
                 }
                 response
             }
@@ -396,9 +412,14 @@ pub(super) fn handle(
             }
             tx.commit()?;
             // No await or fallible work between publishing SQLite and the heap.
-            if let Some((selection, next)) = pending {
-                *scope = selection;
-                *timers = next;
+            if let Some((single, selection, next)) = pending {
+                if let Some(id) = single {
+                    scope.insert(id);
+                    timers.install_one(id, next);
+                } else {
+                    *scope = selection;
+                    *timers = next;
+                }
             }
             changed = true;
         }
