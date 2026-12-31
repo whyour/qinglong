@@ -147,7 +147,7 @@
   "dependencies": {
     "@ant-design/plots": "^2.6.8",
     "@bufbuild/protobuf": "^2.10.0",
-    "@grpc/grpc-js": "1.14.5",
+    "@grpc/grpc-js": "1.14.6",
     "@grpc/proto-loader": "^0.8.0",
     "@keyv/sqlite": "^4.0.1",
     "@otplib/preset-default": "^12.0.1",
@@ -185,11 +185,11 @@
     "sequelize": "6.37.8",
     "sockjs": "^0.3.24",
     "sqlite3": "npm:@whyour/sqlite3@2.0.0",
-    "tar": "8.1.3",
+    "tar": "8.2.2",
     "toad-scheduler": "^3.0.1",
     "typedi": "^0.10.0",
     "undici": "^7.30.1",
-    "uuid": "^11.1.1",
+    "uuid": "^14.0.0",
     "winston": "^3.17.0",
     "winston-daily-rotate-file": "^5.0.0"
   },
