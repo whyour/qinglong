@@ -40,7 +40,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
 fn request(mut stream: TcpStream, end: Instant) -> Result<(), Box<dyn Error>> {
     stream.set_write_timeout(Some(end.saturating_duration_since(Instant::now())))?;
     stream
-        .write_all(b"GET /api/health HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+        .write_all(b"GET /api/health HTTP/1.0\r\nHost: localhost\r\nX-QL-Healthcheck: compact\r\nConnection: close\r\n\r\n")?;
     let mut response = Vec::new();
     let mut buf = [0; 2048];
     loop {

@@ -316,6 +316,13 @@ impl Change {
         Ok(())
     }
 
+    pub(super) fn saved_id(&self, response: &Value) -> Option<i64> {
+        match self.op {
+            Op::Create | Op::Update => id(&response["data"]["id"]),
+            _ => None,
+        }
+    }
+
     pub(super) fn affects_timers(&self) -> bool {
         !matches!(self.op, Op::Pin(_) | Op::Labels(_))
     }

@@ -2,6 +2,8 @@
 //! Uses develop's existing SQLite schema and supervisor authorization pipe.
 mod calendar;
 pub(in crate::panel) mod diagnostics;
+#[cfg(test)]
+mod incremental_tests;
 pub(in crate::panel) use control::execution_id;
 mod control;
 mod legacy_drain;
@@ -30,8 +32,7 @@ use ring::digest::{SHA256, digest};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde_json::{Value, json};
 use std::{
-    cmp::Reverse,
-    collections::{BTreeMap, BTreeSet, BinaryHeap},
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, BufRead},
     os::unix::fs::OpenOptionsExt,
@@ -157,12 +158,17 @@ fn selected(scope: &str) -> Result<Selection> {
 #[derive(Default)]
 struct Timers {
     initialized: bool,
+    snapshot: Option<(i64, String)>,
     published: bool,
     once: BTreeMap<i64, i64>,
     replay_until: i64,
     tasks: Tasks,
-    parsed: BTreeMap<String, Calendar>,
-    next: BinaryHeap<Reverse<(i64, i64, usize)>>,
+    // A slot has two lookup orders: dispatch by deadline, edits by task/rule.
+    next: BTreeSet<(i64, i64, usize)>,
+    cursors: BTreeMap<(i64, usize), i64>,
+    parsed: BTreeMap<String, (Calendar, usize)>,
+    pulses: BTreeMap<i64, String>,
+    pulses_changed: bool,
 }
 impl Timers {
     // Build a complete replacement before publishing. No timer is armed for a
@@ -187,13 +193,35 @@ impl Timers {
         owner: &str,
         previous: &Self,
     ) -> Result<Self> {
+        Self::stage_scope(tx, scope, owner, previous, None)
+    }
+
+    fn stage_scope(
+        tx: &rusqlite::Transaction<'_>,
+        scope: &Selection,
+        owner: &str,
+        previous: &Self,
+        single: Option<i64>,
+    ) -> Result<Self> {
         let at = now();
         let initial = !previous.initialized;
-        let restore = durable::Resume::read(tx, initial)?;
+        // A definition edit already holds IMMEDIATE. Remove only this task's
+        // old cursor rows (including any dropped extra rules) in that transaction.
+        let restore = if let Some(id) = single {
+            debug_assert!(!initial && scope.len() == 1 && scope.contains(&id));
+            if durable::enabled() {
+                tx.execute("DELETE FROM RustCronCursors WHERE cron_id=?1", [id])?;
+            }
+            durable::Resume::default()
+        } else {
+            durable::Resume::read(tx, initial)?
+        };
         let tz = zone();
         let mut result = Timers {
             initialized: true,
-            once: durable::deadlines(tx)?,
+            snapshot: Some((data_version(tx)?, tz.clone())),
+            once: durable::deadlines_for(tx, single)?,
+            pulses_changed: true,
             replay_until: if initial && durable::enabled() {
                 at
             } else {
@@ -206,32 +234,36 @@ impl Timers {
         }
         // A write to an unrelated table or task must not advance the cursor
         // past a due slot. Only changed rules start from the new wall clock.
-        let cursors: BTreeMap<_, _> = previous
-            .next
-            .iter()
-            .map(|Reverse((time, id, i))| ((*id, *i), *time))
-            .collect();
         for &id in scope {
             let Some(task) = Task::load(tx, id)? else {
                 continue;
             };
+            if spool::portable(&task) {
+                result.pulses.insert(id, task.rules[0].clone());
+            }
             for (i, rule) in task.rules.iter().enumerate() {
-                if !result.parsed.contains_key(rule) {
-                    let parsed = Calendar::parse(rule)
-                        .ok_or_else(|| format!("invalid cron for task {id} rule {i}"))?;
-                    result.parsed.insert(rule.clone(), parsed);
-                }
+                let (calendar, users) = match result.parsed.entry(rule.clone()) {
+                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        let parsed = Calendar::parse(rule)
+                            .ok_or_else(|| format!("invalid cron for task {id} rule {i}"))?;
+                        e.insert((parsed, 0))
+                    }
+                };
+                *users += 1;
                 // A restart only replays slots allowed by the per-rule look-back below.
-                let next = cursors
+                let next = previous
+                    .cursors
                     .get(&(id, i))
                     .copied()
                     .filter(|_| previous.tasks.get(&id) == Some(&task))
-                    .or_else(|| result.parsed[rule].next(at))
+                    .or_else(|| calendar.next(at))
                     .ok_or_else(|| format!("no next slot for task {id} rule {i}"))?;
                 if durable::enabled() {
                     durable::save(tx, &task, i, next, &tz)?;
                 }
-                result.next.push(Reverse((next, id, i)));
+                result.next.insert((next, id, i));
+                result.cursors.insert((id, i), next);
             }
             result.tasks.insert(id, task);
         }
@@ -247,7 +279,7 @@ impl Timers {
             }
             for (index, rule) in task.rules.iter().enumerate() {
                 let since = task.revision.max(at - task.catchup);
-                if let Some(slot) = result.parsed[rule].latest(since, at) {
+                if let Some(slot) = result.parsed[rule].0.latest(since, at) {
                     if restore
                         .slots
                         .get(&(task.id, index))
@@ -272,6 +304,38 @@ impl Timers {
         Ok(result)
     }
 
+    // Publish only after the caller commits. Unaffected slots, including
+    // overdue slots, must keep their exact heap timestamps.
+    fn install_one(&mut self, id: i64, mut staged: Self) {
+        if let Some(old) = self.tasks.remove(&id) {
+            for (index, rule) in old.rules.iter().enumerate() {
+                if let Some(at) = self.cursors.remove(&(id, index)) {
+                    self.next.remove(&(at, id, index));
+                }
+                if let Some((_, users)) = self.parsed.get_mut(rule) {
+                    *users -= 1;
+                    if *users == 0 {
+                        self.parsed.remove(rule);
+                    }
+                }
+            }
+        }
+        if let Some(task) = staged.tasks.remove(&id) {
+            self.tasks.insert(id, task);
+        }
+        for (rule, (calendar, count)) in staged.parsed {
+            self.parsed.entry(rule).or_insert((calendar, 0)).1 += count;
+        }
+        self.cursors.extend(staged.cursors);
+        self.next.extend(staged.next);
+        self.once.remove(&id);
+        self.once.extend(staged.once);
+        self.pulses_changed = !self.published || self.pulses.get(&id) != staged.pulses.get(&id);
+        self.pulses.remove(&id);
+        self.pulses.extend(staged.pulses);
+        self.published = false;
+    }
+
     fn special_due(&mut self, db: &mut Connection, owner: &str, at: i64) -> Result<bool> {
         if !self.once.values().any(|time| *time <= at) {
             return Ok(false);
@@ -290,21 +354,21 @@ impl Timers {
         at: i64,
         spool: Option<&spool::Spool>,
     ) -> Result<bool> {
-        if !self.next.peek().is_some_and(|entry| entry.0.0 <= at) {
+        if !self.next.first().is_some_and(|entry| entry.0 <= at) {
             return Ok(false);
         }
-        // Only advance the heap after a successful commit. Register the whole
+        // Only advance the deadline index after a successful commit. Register the whole
         // ready burst before allocating its first permit.
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let tz = zone();
         let mut popped = vec![];
         let mut replacements = vec![];
         let result = (|| -> Result<()> {
-            while let Some(&Reverse((mut time, id, i))) = self.next.peek() {
+            while let Some(&(mut time, id, i)) = self.next.first() {
                 if time > at || replacements.len() >= 1024 {
                     break;
                 }
-                popped.push(self.next.pop().unwrap());
+                popped.push(self.next.pop_first().unwrap());
                 let task = &self.tasks[&id];
                 let rule = &task.rules[i];
                 let current = Task::load(&tx, id)?.as_ref() == Some(task);
@@ -346,6 +410,7 @@ impl Timers {
                         )?;
                     }
                     time = self.parsed[rule]
+                        .0
                         .next(if current { time } else { at })
                         .ok_or("invalid timer horizon")?;
                     count += 1;
@@ -353,7 +418,7 @@ impl Timers {
                 if current && durable::enabled() && count > 0 {
                     durable::save(&tx, task, i, time, &tz)?;
                 }
-                replacements.push(Reverse((time, id, i)));
+                replacements.push((time, id, i));
             }
             tx.commit()?;
             Ok(())
@@ -361,6 +426,10 @@ impl Timers {
         if let Err(e) = result {
             self.next.extend(popped);
             return Err(e);
+        }
+        // Keep the reverse lookup at its old value on transaction failure.
+        for &(at, id, i) in &replacements {
+            self.cursors.insert((id, i), at);
         }
         self.next.extend(replacements);
         Ok(true)
@@ -441,6 +510,11 @@ fn live_slot_checks_ignore_history_and_preserve_recovery_scope() -> Result<()> {
     Ok(())
 }
 
+fn data_version(db: &Connection) -> rusqlite::Result<i64> {
+    db.prepare_cached("PRAGMA data_version")?
+        .query_row([], |r| r.get(0))
+}
+
 pub(crate) async fn run(
     path: &Path,
     spec: &str,
@@ -482,11 +556,7 @@ pub(crate) async fn run(
     let mut hup = signal(SignalKind::hangup())?;
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
-    let version = |db: &Connection| {
-        db.prepare_cached("PRAGMA data_version")?
-            .query_row([], |r| r.get::<_, i64>(0))
-    };
-    let mut seen = version(&db)?;
+    let mut seen = data_version(&db)?;
     production::check(&db)?;
     durable::initialize(&db, all)?;
     if super::demo() {
@@ -553,8 +623,11 @@ pub(crate) async fn run(
     let mut repoll = None;
     let mut stopping = false;
     let mut pumping = true;
+    let mut manual_backlog = false;
+    let mut next_submission = None;
     let mut settle = false;
     let mut initialized = Some(initialized);
+    let health_wake = control.as_ref().map(Inbox::health_wake).unwrap_or_default();
     loop {
         if let Some(guard) = &handoff {
             guard.check()?;
@@ -583,7 +656,7 @@ pub(crate) async fn run(
             if refresh || stopping {
                 // data_version only advances on other connections. Never
                 // advance seen past the snapshot used by either worker.
-                let current = version(&db)?;
+                let current = data_version(&db)?;
                 if let Some(worker) = dependencies.as_mut() {
                     let waiting = worker.restoring();
                     worker.tick(&mut db, current, stopping)?;
@@ -598,7 +671,7 @@ pub(crate) async fn run(
                 refresh = false;
                 if !stopping {
                     let busy = !valid
-                        || spool.is_some()
+                        || daemon.as_ref().is_some_and(production::Daemon::polling)
                         || dependencies.as_ref().is_some_and(|w| w.busy())
                         || subscriptions.as_ref().is_some_and(|w| w.busy());
                     watcher.arm(busy, subscriptions.as_ref().map(|w| w.deadline()));
@@ -614,6 +687,9 @@ pub(crate) async fn run(
                             Task::load(&db, id).is_ok_and(|t| t.as_ref() == timers.tasks.get(&id))
                         });
                     if unchanged {
+                        if let Some((version, _)) = timers.snapshot.as_mut() {
+                            *version = current;
+                        }
                         seen = current;
                     } else {
                         match Timers::load(&mut db, &replacement, &owner, &timers, all) {
@@ -641,7 +717,7 @@ pub(crate) async fn run(
                 && let Some(system) = &spool
             {
                 if !timers.published {
-                    system.install(&timers.tasks, &db)?;
+                    system.install(&timers.pulses, timers.pulses_changed, &db)?;
                     timers.published = true;
                 }
                 if daemon.as_mut().map(|d| d.alive()).transpose()? != Some(true) {
@@ -651,7 +727,7 @@ pub(crate) async fn run(
             if !timers.published
                 && let Some(system) = &spool
             {
-                match system.install(&timers.tasks, &db) {
+                match system.install(&timers.pulses, timers.pulses_changed, &db) {
                     Ok(()) => timers.published = true,
                     Err(err) => {
                         eprintln!("crond publish failed, using calendar fallback: {err}");
@@ -665,6 +741,7 @@ pub(crate) async fn run(
                 settle |= cancelling;
             }
             if settle {
+                next_submission = None;
                 if !stopping && let Some(inbox) = control.as_mut() {
                     inbox.probes(&db, valid, handoff.as_ref())?;
                 }
@@ -698,9 +775,9 @@ pub(crate) async fn run(
                     if !stopping && let Some(inbox) = control.as_mut() {
                         inbox.probes(&db, valid, handoff.as_ref())?;
                     }
-                    pumping = queue::pump(
+                    let turn = queue::pump(
                         &mut db,
-                        &timers.tasks,
+                        &timers,
                         &owner,
                         &paths,
                         &mut children,
@@ -711,6 +788,11 @@ pub(crate) async fn run(
                             .is_some_and(|worker| worker.restoring()),
                     )
                     .await?;
+                    pumping = turn != queue::Pump::Idle;
+                    manual_backlog = standalone && all && turn == queue::Pump::ManualBacklog;
+                    if !manual_backlog {
+                        next_submission = None;
+                    }
                     repoll =
                         pumping.then(|| tokio::time::Instant::now() + Duration::from_millis(100));
                 }
@@ -746,8 +828,8 @@ pub(crate) async fn run(
         } else {
             timers
                 .next
-                .peek()
-                .map_or(60000, |slot| (slot.0.0 - now()).clamp(0, 60000) as u64)
+                .first()
+                .map_or(60000, |slot| (slot.0 - now()).clamp(0, 60000) as u64)
         };
         if !stopping && let Some(at) = timers.once.values().min() {
             delay = delay.min((*at - now()).max(0) as u64);
@@ -770,15 +852,19 @@ pub(crate) async fn run(
             delay = delay.min(remaining.max(1))
         }
         tokio::select! {
+            // Wake an idle owner. The next turn checks its lease and serves
+            // the shared probe without changing the FIFO or admission pause.
+            _=health_wake.notified(),if control.is_some() && !stopping=>{},
             _=timings.receive_group(standalone && children.len() > 1)=>{},
+            _=async { daemon.as_mut().unwrap().exited().await },if daemon.is_some() && !stopping=>refresh=true,
             _=watcher.tick(),if control.is_some() && !stopping=>refresh=true,
-            Some(request)=async {control.as_mut().unwrap().recv().await},if control.is_some() && !stopping=>{
+            Some(request)=async {control.as_mut().unwrap().receive_turn(next_submission).await},if control.is_some() && !stopping=>{
                 // Amortize the queue scan and supervisor launch, never the
                 // authorization check, transaction or reply. Do not wait to fill a batch.
                 let first = request.single_submission().filter(|_| all && standalone);
                 // Give waiters an earlier dispatch turn without scanning
                 // the whole queue separately for every new request.
-                let limit = if pumping { 4 } else { 6 };
+                let limit = if manual_backlog { 1 } else if pumping { 4 } else { 6 };
                 let mut seen = Selection::from_iter(first);
                 let started = std::time::Instant::now();
                 let mut current = request;
@@ -791,6 +877,11 @@ pub(crate) async fn run(
                     cancelling|=stopped;
                     settle|=stopped;
                     if all && submitted {refresh=true;}
+                    // Give a completion the next turn when several waves
+                    // are already waiting. Keep the response immediate.
+                    if manual_backlog && submitted && first.is_some() && !children.is_empty() {
+                        next_submission = Some(tokio::time::Instant::now()+Duration::from_millis(40));
+                    }
                     if !submitted || seen.is_empty() || seen.len() >= limit || started.elapsed() >= Duration::from_millis(10) {
                         break;
                     }
@@ -836,13 +927,25 @@ fn zone() -> String {
     }
 }
 
-// The native heap is published synchronously, so no unconfirmed RPC token is
+// The native deadline index is published synchronously, so no unconfirmed RPC token is
 // required. Preserve the original start of every unchanged audit interval.
 fn audit(
     tx: &rusqlite::Transaction<'_>,
     scope: &Selection,
     timers: &Timers,
     all: bool,
+) -> Result<()> {
+    audit_scope(tx, scope, timers, all, None)
+}
+
+// A one-task edit narrows only the active rules being reconciled. The
+// scheduler still owns global coverage and the three-day history policy.
+fn audit_scope(
+    tx: &rusqlite::Transaction<'_>,
+    scope: &Selection,
+    timers: &Timers,
+    all: bool,
+    single: Option<i64>,
 ) -> Result<()> {
     let at = now();
     if all {
@@ -864,14 +967,28 @@ fn audit(
     let desired = "WITH desired AS (SELECT json_extract(value,'$[0]') AS task,json_extract(value,'$[1]') AS idx,json_extract(value,'$[2]') AS rule FROM json_each(?1))";
     let rows = json!(rules).to_string();
     let tz = zone();
-    tx.execute(
-        &format!(
-            "{desired} UPDATE CronPlanRules SET until=?2,closed_by=NULL WHERE until IS NULL
-        AND (?4 OR cron_id IN (SELECT CAST(value AS TEXT) FROM json_each(?5)))
-        AND (cron_id,rule_index,schedule,zone) NOT IN (SELECT task,idx,rule,?3 FROM desired)"
-        ),
-        rusqlite::params![rows, at, tz, all, json!(scope).to_string()],
-    )?;
+    let filter = match single {
+        Some(_) => "cron_id=?4",
+        None if all => "1",
+        None => "cron_id IN (SELECT CAST(value AS TEXT) FROM json_each(?4))",
+    };
+    let close = format!(
+        "{desired} UPDATE CronPlanRules SET until=?2,closed_by=NULL WHERE until IS NULL
+         AND {filter}
+         AND (cron_id,rule_index,schedule,zone) NOT IN (SELECT task,idx,rule,?3 FROM desired)"
+    );
+    let ids = if all {
+        String::new()
+    } else {
+        json!(scope).to_string()
+    };
+    if let Some(id) = single {
+        tx.execute(&close, rusqlite::params![rows, at, tz, id.to_string()])?;
+    } else if all {
+        tx.execute(&close, rusqlite::params![rows, at, tz])?;
+    } else {
+        tx.execute(&close, rusqlite::params![rows, at, tz, ids])?;
+    }
     tx.execute(
         &format!(
             "{desired} INSERT OR IGNORE INTO CronPlanRules(cron_id,rule_index,schedule,zone,since)
@@ -883,7 +1000,7 @@ fn audit(
     tx.execute("DELETE FROM CronPlanRules WHERE until < ?1 AND
         (?2 OR cron_id IN (SELECT CAST(value AS TEXT) FROM json_each(?3))) AND
         (closed_by IS NULL OR closed_by IN (SELECT token FROM CronPlanSwitches WHERE last_at < ?1))",
-        rusqlite::params![at-3*86400000,all,json!(scope).to_string()])?;
+        rusqlite::params![at-3*86400000,all,if all { "[]" } else { &ids }])?;
     Ok(())
 }
 

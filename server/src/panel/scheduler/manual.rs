@@ -57,28 +57,81 @@ pub(super) fn submit_as(
     Ok(json!({"code":200,"data":result}))
 }
 
-// Read the current row, never interpret a command copied from the journal.
-// For single-instance jobs a later submission supersedes the old queue token.
-pub(super) fn task(db: &Connection, id: i64, trigger: &str) -> Result<Option<Task>> {
-    Ok(db.prepare_cached("SELECT c.* FROM Crontabs c JOIN CronManualSubmissions m ON m.trigger_id=?2
-        WHERE c.id=?1 AND m.trigger_id=m.token||'-'||c.id AND json_extract(m.snapshot,'$.id')=c.id
+// The queue scan and the final live read must agree on superseded tokens,
+// including the distinct rule for tasks that allow concurrent instances.
+const CURRENT: &str = "m.trigger_id=m.token||'-'||c.id AND json_extract(m.snapshot,'$.id')=c.id
         AND json_extract(m.snapshot,'$.command')=c.command
         AND json_extract(m.snapshot,'$.recovery_from') IS c.recovery_from
         AND json_extract(m.snapshot,'$.isDisabled') IS c.isDisabled
         AND ((c.allow_multiple_instances=1 AND json_extract(m.snapshot,'$.allow_multiple_instances')=1)
-         OR (c.status=3 AND c.queued_token=m.token))")?.query_row(params![id,trigger],|r|{
-        let rev=r.get::<_,Option<u64>>("recovery_from")?;
-        Ok(Task{id,command:command(r,id,rev)?.replacen("real_time=false ","real_time=true ",1),revision:rev.unwrap_or_default() as i64,
-            rules:vec![],catchup:0,wait:0,skip_pending:false,multiple:r.get::<_,Option<i64>>("allow_multiple_instances")?==Some(1)})
-    }).optional()?)
+         OR (c.status=3 AND c.queued_token=m.token))";
+
+// After the last permit is bound there is no command to construct for
+// the remaining manual jobs. Check them together, in the same transaction.
+// A mixed queue, foreign owner or even one stale row needs normal handling.
+pub(super) fn current_tail(tx: &Transaction, owner: &str) -> Result<bool> {
+    static QUERY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "SELECT NOT EXISTS(
+             SELECT 1 FROM CronConcurrencyWaiters w
+             LEFT JOIN CronTriggers t ON t.id=w.trigger_id
+             LEFT JOIN Crontabs c ON c.id=t.cron_id
+             LEFT JOIN CronManualSubmissions m ON m.trigger_id=t.id
+             WHERE w.owner IS NOT ?1 OR t.source IS NOT 'manual' OR t.state IS NOT 'queued'
+             OR COALESCE(t.stop_requested,0)<>0 OR ({CURRENT}) IS NOT TRUE)"
+        )
+    });
+    Ok(tx.prepare_cached(&QUERY)?.query_row([owner], |r| r.get(0))?)
+}
+
+// Read the current row, never interpret a command copied from the journal.
+pub(super) fn task(db: &Connection, id: i64, trigger: &str) -> Result<Option<Task>> {
+    static QUERY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "SELECT c.* FROM Crontabs c JOIN CronManualSubmissions m ON m.trigger_id=?2
+             WHERE c.id=?1 AND {CURRENT}"
+        )
+    });
+    Ok(db
+        .prepare_cached(&QUERY)?
+        .query_row(params![id, trigger], |r| {
+            let rev = r.get::<_, Option<u64>>("recovery_from")?;
+            Ok(Task {
+                id,
+                command: command(r, id, rev)?.replacen("real_time=false ", "real_time=true ", 1),
+                revision: rev.unwrap_or_default() as i64,
+                rules: vec![],
+                catchup: 0,
+                wait: 0,
+                skip_pending: false,
+                multiple: r.get::<_, Option<i64>>("allow_multiple_instances")? == Some(1),
+            })
+        })
+        .optional()?)
 }
 
 pub(super) fn restore(db: &mut Connection, scope: &Selection, owner: &str) -> Result<()> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let waiting=tx.prepare("SELECT t.id,t.cron_id,w.owner FROM CronTriggers t JOIN CronManualSubmissions m ON m.trigger_id=t.id
+    const WAITING: &str = "SELECT t.id,t.cron_id,w.owner FROM CronTriggers t
+        JOIN CronManualSubmissions m ON m.trigger_id=t.id
         LEFT JOIN CronConcurrencyWaiters w ON w.trigger_id=t.id
-        WHERE t.owner='rust-timer' AND t.source IN ('manual','boot') AND t.state='queued' AND t.started_at IS NULL
-        AND COALESCE(t.stop_requested,0)=0 AND w.owner IS NOT ?1")?.query_map([owner],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,Option<String>>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        WHERE t.owner='rust-timer' AND t.source IN ('manual','boot') AND t.state='queued'
+        AND t.started_at IS NULL AND COALESCE(t.stop_requested,0)=0 AND w.owner IS NOT ?1";
+    // Most completions have nothing to recover. A read can rule out work,
+    // but only a fresh scan under the writer lock may transfer ownership.
+    if !db.prepare_cached(WAITING)?.exists([owner])? {
+        return Ok(());
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let waiting = tx
+        .prepare_cached(WAITING)?
+        .query_map([owner], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     for (id, cron, old) in waiting {
         if !scope.contains(&cron) {
             continue;

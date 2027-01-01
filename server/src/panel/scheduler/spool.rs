@@ -1,6 +1,6 @@
 //! Dedicated BusyBox spool. crond can only send a hint for a calendar slot,
 //! never run a task. The SQLite cursor is authoritative even for late pulses.
-use super::{Result, Task, Tasks};
+use super::{Result, Task};
 use std::{
     env,
     fs::{self, File},
@@ -110,15 +110,29 @@ impl Spool {
         self._lock.sync_all()?;
         Ok(())
     }
-    pub(super) fn install(&self, tasks: &Tasks, db: &rusqlite::Connection) -> Result<()> {
+    pub(super) fn install(
+        &self,
+        pulses: &std::collections::BTreeMap<i64, String>,
+        changed: bool,
+        db: &rusqlite::Connection,
+    ) -> Result<()> {
+        // The disk plan may have changed externally since preflight. Skip
+        // rendering only if the last complete publication is still installed.
+        if !changed
+            && super::production::enabled()
+            && let Some(current) = self.read()?
+            && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM RustCronProduction WHERE id=1
+                 AND pending IS NULL AND installed=?1)",
+                [&current],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Ok(());
+        }
         let mut text = MARKER.to_string();
-        for task in tasks.values().filter(|t| portable(t)) {
-            text.push_str(&format!(
-                "{} : > {}/.pulse-{}\n",
-                task.rules[0],
-                self.dir.display(),
-                task.id
-            ));
+        for (id, rule) in pulses {
+            text.push_str(&format!("{rule} : > {}/.pulse-{id}\n", self.dir.display()));
         }
         if super::production::enabled() {
             return super::production::publish(db, self, &text);

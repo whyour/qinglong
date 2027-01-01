@@ -85,16 +85,9 @@ pub(super) async fn drain(
             polling = false;
         }
         let pending = queue::pump(
-            db,
-            &timers.tasks,
-            owner,
-            paths,
-            &mut jobs,
-            &stamps,
-            polling,
-            false,
+            db, &timers, owner, paths, &mut jobs, &stamps, polling, false,
         )
-        .await?;
+        .await? != queue::Pump::Idle;
         polling = pending;
         if jobs.is_empty() {
             if pending

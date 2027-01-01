@@ -409,18 +409,25 @@ fn pending(db: &Connection, owner: &str) -> Result<bool> {
         .query_row([owner], |r| r.get(0))?)
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) enum Pump {
+    Idle,
+    Waiting,
+    ManualBacklog,
+}
+
 pub(super) async fn pump(
     db: &mut Connection,
-    tasks: &Tasks,
+    timers: &super::Timers,
     owner: &str,
     paths: &execution::Paths,
     children: &mut JoinSet<()>,
     timings: &super::timings::Timings,
     polling: bool,
     hold_boot: bool,
-) -> Result<bool> {
+) -> Result<Pump> {
     if !pending(db, owner)? {
-        return Ok(false);
+        return Ok(Pump::Idle);
     }
     // Only the periodic capacity poll expects no change. After an arrival
     // or settlement, inspect process identities once under the writer lock.
@@ -444,7 +451,7 @@ pub(super) async fn pump(
             |r| r.get(0),
         )?;
         if !changes {
-            return Ok(true);
+            return Ok(Pump::Waiting);
         }
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -457,22 +464,35 @@ pub(super) async fn pump(
     }
     tx.prepare_cached("DELETE FROM CronConcurrencyWaiters WHERE owner=?1 AND NOT EXISTS(SELECT 1 FROM CronTriggers
  WHERE id=trigger_id AND state='queued' AND COALESCE(stop_requested,0)=0)")?.execute([owner])?;
+    // A drain has no synchronized calendar. Never infer freshness across
+    // connections: check data_version inside this IMMEDIATE transaction.
+    let current = super::production::enabled()
+        && !super::draining()
+        && timers.snapshot.as_ref().map(|s| s.0) == Some(super::data_version(&tx)?);
     // Keep the accepted boot trigger and its queue position. A held job
     // consumes no permit and never blocks manual or calendar work. The
     // dependency worker wakes us when the last startup operation settles.
     let mut ready = ready_waiters(&tx, now(), hold_boot)?;
     if hold_boot && ready.is_empty() {
         tx.commit()?;
-        return Ok(false);
+        return Ok(Pump::Idle);
     }
     if super::production::enabled() {
         promote_waiter(&mut ready, view.free, owner);
         spread_periods(&mut ready, view.free, owner);
     }
+    // Use the snapshot already needed for ordering, never a second count
+    // query. This is a hint for the next control turn, not a permit.
+    let wave = children.len() + view.free;
+    let backlog = wave.max(1).saturating_mul(4);
+    let crowded = ready.len() >= backlog
+        && ready.iter().filter(|w| w.is_manual && w.worker == owner).nth(backlog - 1).is_some();
     let mut live = BTreeMap::new();
+    let tasks = &timers.tasks;
     let mut free = view.free;
     let mut launches = vec![];
-    for Waiter {
+    let mut ready = ready.into_iter();
+    while let Some(Waiter {
         id,
         key,
         worker,
@@ -480,7 +500,7 @@ pub(super) async fn pump(
         queued,
         is_manual,
         ..
-    } in ready
+    }) = ready.next()
     {
         let remove = || {
             tx.prepare_cached(
@@ -516,7 +536,8 @@ pub(super) async fn pump(
         let reason = match task {
             Some(t)
                 if is_manual
-                    || (Task::load(&tx, cron)?.as_ref() == Some(t) && queued >= t.revision) =>
+                    || (((current && free == 0) || Task::load(&tx, cron)?.as_ref() == Some(t))
+                        && queued >= t.revision) =>
             {
                 if expired(t, queued, now()) {
                     Some("queue_timeout")
@@ -581,12 +602,29 @@ pub(super) async fn pump(
             free -= 1;
         }
         remove()?;
+        // Only a dispatch which consumed the last permit may take this
+        // shortcut. Already-saturated turns must still publish queue context.
+        if free == 0
+            && is_manual
+            && !launches.is_empty()
+            && ready.len() > 1
+            && ready.as_slice().iter().all(|w| w.is_manual && w.worker == owner)
+            && manual::current_tail(&tx, owner)?
+        {
+            break;
+        }
     }
     tx.commit()?;
     for launch in launches {
         launch.authorize(db, children, timings).await
     }
-    pending(db, owner)
+    Ok(if !pending(db, owner)? {
+        Pump::Idle
+    } else if crowded && free == 0 {
+        Pump::ManualBacklog
+    } else {
+        Pump::Waiting
+    })
 }
 
 #[cfg(test)]
