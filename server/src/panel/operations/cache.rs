@@ -15,9 +15,13 @@ fn resolve(root: &Path, key: &str, prefix: Option<&Path>, venv: bool) -> io::Res
         let base = root.join("dep_cache");
         match prefix {
             None => return Ok("python3"),
-            Some(p) if p == base.join("python3") => return Ok("python3"),
-            Some(p) if p == base.join("python3.12") => return Ok("python3.12"),
-            _ => {}
+            Some(p) => {
+                for leaf in ["python3", "python3.12", "python3.14", "python3.15"] {
+                    if p == base.join(leaf) {
+                        return Ok(leaf);
+                    }
+                }
+            }
         }
     }
     Err(io::Error::new(io::ErrorKind::InvalidInput, "unmanaged dependency prefix"))
@@ -26,11 +30,19 @@ fn resolve(root: &Path, key: &str, prefix: Option<&Path>, venv: bool) -> io::Res
 #[test]
 fn cleanup_only_targets_the_selected_runtime() {
     let root = Path::new("/ql/data");
-    for leaf in ["python3", "python3.12"] {
+    for leaf in ["python3", "python3.12", "python3.14", "python3.15"] {
         let prefix = root.join("dep_cache").join(leaf);
         assert_eq!(resolve(root, "python3", Some(&prefix), false).unwrap(), leaf);
+        assert!(resolve(root, "python3", Some(&prefix), true).is_err());
     }
-    for other in ["/tmp/python3", "/ql/data/dep_cache/../scripts", "/other/dep_cache/python3.12"] {
+    for other in [
+        "/tmp/python3",
+        "/ql/data/dep_cache/../scripts",
+        "/other/dep_cache/python3.12",
+        "/ql/data/dep_cache/python3.14/extra",
+        "/ql/data/dep_cache/python3.15/../python3",
+        "/ql/data/dep_cache/python3.16",
+    ] {
         assert!(resolve(root, "python3", Some(Path::new(other)), false).is_err());
     }
     assert!(resolve(root, "python3", None, true).is_err());

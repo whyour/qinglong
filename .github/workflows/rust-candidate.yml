@@ -2,6 +2,10 @@ name: Rust candidate images
 
 on:
   workflow_call:
+    inputs:
+      python_matrix:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -183,6 +187,40 @@ jobs:
         with:
           name: python311-${{ matrix.name }}-${{ github.sha }}
           path: python311/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 2
+
+      - name: Compare Python runtimes with the same server and UI
+        if: inputs.python_matrix
+        env:
+          BUILDX_NO_DEFAULT_ATTESTATIONS: '1'
+          NATIVE_DIR: ./.tmp/candidate-native
+        run: |
+          set -euo pipefail
+          for minor in 3.14 3.15; do
+            variant="python${minor/./}"
+            mkdir "$variant"
+            cp candidate/build.json "$variant/"
+            docker buildx bake -f docker/rust-candidate.hcl \
+              --set "candidate.args.PYTHON_MINOR=$minor" \
+              --set "candidate.args.PYTHON_CACHE=python$minor" \
+              --set "candidate.tags=ql-rust-py${minor/./}:$TARGET_NAME-$SOURCE_COMMIT" \
+              --set "candidate.output=type=docker,dest=$variant.tar" candidate
+            docker load -i "$variant.tar"
+            python3 server/acceptance/verify-candidate.py "$variant"
+            if [[ "$PLATFORM" == linux/amd64 ]]; then
+              gzip -1 < "$variant.tar" > "$variant/image.tar.gz"
+              (cd "$variant" && sha256sum image.tar.gz image.json build.json > SHA256SUMS)
+            fi
+          done
+      - uses: actions/upload-artifact@v6
+        if: inputs.python_matrix
+        with:
+          name: python-matrix-${{ matrix.name }}-${{ github.sha }}
+          path: |
+            python314/
+            python315/
           compression-level: 0
           if-no-files-found: error
           retention-days: 2

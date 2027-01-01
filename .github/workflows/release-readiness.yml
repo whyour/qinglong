@@ -36,6 +36,11 @@ on:
       - 'test/back/node-runtime-probe.test.cjs'
       - 'test/back/release-runtime-alignment.test.cjs'
   workflow_dispatch:
+    inputs:
+      python_matrix:
+        description: Also build and probe the Python 3.14 and 3.15 candidates
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -50,6 +55,8 @@ jobs:
   images:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'codex/rust-')
     uses: ./.github/workflows/rust-candidate.yml
+    with:
+      python_matrix: ${{ inputs.python_matrix == true || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'codex/python-runtime-')) }}
     permissions:
       contents: read
       actions: read

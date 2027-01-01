@@ -15,9 +15,12 @@ output = Path(sys.argv[1])
 revision = os.environ["SOURCE_COMMIT"]
 name = os.environ["TARGET_NAME"]
 platform = os.environ["PLATFORM"]
-compat = output.name == "python311"
-python = "3.11" if compat else "3.12"
-repository = "ql-rust-py311" if compat else "ql-rust-check"
+python, repository = {
+    "candidate": ("3.12", "ql-rust-check"),
+    "python311": ("3.11", "ql-rust-py311"),
+    "python314": ("3.14", "ql-rust-py314"),
+    "python315": ("3.15", "ql-rust-py315"),
+}[output.name]
 tag = f"{repository}:{name}-{revision}"
 binary = "/ql/bin/qinglong-server"
 
@@ -60,6 +63,10 @@ labels = config["Labels"]
 assert labels["org.opencontainers.image.revision"] == labels["ql.ui.revision"] == revision
 assert labels["ql.role"] == "rust" and "QL_RUST_PANEL=1" in config["Env"]
 assert labels["ql.python"] == python
+cache = "/ql/data/dep_cache/python3" if python == "3.11" else "/ql/data/dep_cache/python" + python
+for key in ("PYTHON_HOME", "PYTHONUSERBASE"):
+    assert f"{key}={cache}" in config["Env"]
+assert f"PIP_CACHE_DIR={cache}/pip" in config["Env"]
 branch = os.environ["SOURCE_BRANCH"]
 if branch not in ("master", "rust"):
     branch = "develop"
