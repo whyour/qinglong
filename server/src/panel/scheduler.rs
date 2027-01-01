@@ -627,6 +627,7 @@ pub(crate) async fn run(
     let mut next_submission = None;
     let mut settle = false;
     let mut initialized = Some(initialized);
+    let health_wake = control.as_ref().map(Inbox::health_wake).unwrap_or_default();
     loop {
         if let Some(guard) = &handoff {
             guard.check()?;
@@ -851,6 +852,9 @@ pub(crate) async fn run(
             delay = delay.min(remaining.max(1))
         }
         tokio::select! {
+            // Wake an idle owner. The next turn checks its lease and serves
+            // the shared probe without changing the FIFO or admission pause.
+            _=health_wake.notified(),if control.is_some() && !stopping=>{},
             _=timings.receive_group(standalone && children.len() > 1)=>{},
             _=async { daemon.as_mut().unwrap().exited().await },if daemon.is_some() && !stopping=>refresh=true,
             _=watcher.tick(),if control.is_some() && !stopping=>refresh=true,

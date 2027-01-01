@@ -4,6 +4,8 @@ mod history;
 mod plans;
 mod queries;
 mod status;
+mod submission;
+use submission::Submission;
 pub(in crate::panel) use status::execution_id;
 mod views;
 use super::{Result, Selection, execution::Paths, manual, stop};
@@ -20,14 +22,42 @@ use axum::{
 };
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Value, json};
-use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
+
+const CONTROL_CAPACITY: usize = 64;
+const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+
+// Readiness is a level, not a command. Concurrent callers share a single
+// live observation without using a command slot or caching its result.
+#[derive(Default)]
+struct Health {
+    wake: Arc<Notify>,
+    pending: Mutex<Option<watch::Sender<bool>>>,
+}
+
+impl Health {
+    fn subscribe(&self) -> Option<watch::Receiver<bool>> {
+        let mut pending = self.pending.lock().ok()?;
+        if let Some(tx) = pending.as_ref() {
+            return (tx.receiver_count() < CONTROL_CAPACITY).then(|| tx.subscribe());
+        }
+        let (tx, rx) = watch::channel(false);
+        *pending = Some(tx);
+        self.wake.notify_one();
+        Some(rx)
+    }
+}
 
 #[derive(Clone)]
-pub(crate) struct Control(mpsc::Sender<Request>);
+pub(crate) struct Control(mpsc::Sender<Request>, Arc<Health>);
 pub(crate) struct Inbox {
     rx: mpsc::Receiver<Request>,
     pending: Option<Request>,
+    health: Arc<Health>,
 }
 
 impl Request {
@@ -41,13 +71,17 @@ impl Request {
 
     pub(super) fn single_submission(&self) -> Option<i64> {
         match &self.action {
-            Action::Submit(_, ids) if ids.len() == 1 => ids.first().copied(),
+            Action::Submit(_, ids, _) if ids.len() == 1 => ids.first().copied(),
             _ => None,
         }
     }
 }
 
 impl Inbox {
+    pub(super) fn health_wake(&self) -> Arc<Notify> {
+        self.health.wake.clone()
+    }
+
     // Only take a distinct manual submission already waiting at the front.
     // A duplicate must see the first job's normal overlap/queue decision.
     pub(super) fn next_submission(&mut self, seen: &mut Selection) -> Option<Request> {
@@ -92,6 +126,22 @@ impl Inbox {
         ready: bool,
         lease: Option<&super::handoff::Handoff>,
     ) -> Result<()> {
+        // Detach before checking the lease and SQLite. A later arrival must
+        // see the next observation even if this check blocks on the DB.
+        let group = self
+            .health
+            .pending
+            .lock()
+            .map_err(|_| "health lock poisoned")?
+            .take();
+        if let Some(tx) = group
+            && !tx.is_closed()
+        {
+            if let Some(guard) = lease {
+                guard.check()?;
+            }
+            let _ = tx.send(probe(db, ready).body["code"] == 200);
+        }
         if self.pending.is_some() {
             return Ok(());
         }
@@ -164,6 +214,72 @@ fn probe_checks_the_live_schedule_and_recovers_when_the_lock_is_released() -> Re
 }
 
 #[tokio::test]
+async fn live_health_shares_one_check_without_displacing_commands() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE Crontabs(id INTEGER PRIMARY KEY)")?;
+    let (control, mut inbox) = channel();
+    let mut replies = Vec::new();
+    for id in 0..64 {
+        let (reply, rx) = oneshot::channel();
+        let action = Action::Poll(vec![id]);
+        assert!(control.0.try_send(Request { action, reply }).is_ok());
+        replies.push(rx);
+    }
+    assert_eq!(control.call(Action::Poll(vec![64])).await.body["code"], 503);
+    let wake = inbox.health_wake();
+    let (one, two, ()) = tokio::join!(
+        biased;
+        control.healthy(),
+        control.healthy(),
+        async {
+            wake.notified().await;
+            inbox.probes(&db, true, None).unwrap();
+        }
+    );
+    assert!(one && two);
+    // A parked FIFO head must not hide a failed check or reuse old success.
+    for ready in [false, true] {
+        let (ok, ()) = tokio::join!(control.healthy(), async {
+            wake.notified().await;
+            inbox.probes(&db, ready, None).unwrap();
+        });
+        assert_eq!(ok, ready);
+    }
+    db.execute_batch("DROP TABLE Crontabs")?;
+    let (ok, ()) = tokio::join!(control.healthy(), async {
+        wake.notified().await;
+        inbox.probes(&db, true, None).unwrap();
+    });
+    assert!(!ok);
+    for id in 0..64 {
+        assert!(matches!(inbox.recv().await.unwrap().action, Action::Poll(ids) if ids == [id]));
+    }
+    drop(inbox);
+    assert!(!control.healthy().await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_probe_group_is_bounded_and_does_not_cache_success() -> Result<()> {
+    let (control, mut inbox) = channel();
+    let listeners: Vec<_> = (0..64).map(|_| control.1.subscribe().unwrap()).collect();
+    assert!(control.1.subscribe().is_none());
+    drop(listeners);
+    let db = Connection::open_in_memory()?;
+    inbox.probes(&db, true, None)?;
+    let mut first = control.1.subscribe().unwrap();
+    inbox.probes(&db, false, None)?;
+    first.changed().await?;
+    assert!(!*first.borrow());
+    let mut next = control.1.subscribe().unwrap();
+    db.execute_batch("CREATE TABLE Crontabs(id INTEGER PRIMARY KEY)")?;
+    inbox.probes(&db, true, None)?;
+    next.changed().await?;
+    assert!(*next.borrow());
+    Ok(())
+}
+
+#[tokio::test]
 async fn manual_batches_stop_at_the_first_duplicate_or_other_action() {
     let (control, mut inbox) = channel();
     let submit = |id| {
@@ -173,6 +289,7 @@ async fn manual_batches_stop_at_the_first_duplicate_or_other_action() {
                 scope: "crons",
             },
             Selection::from([id]),
+            Submission::new(false),
         )
     };
     let mut replies = vec![];
@@ -234,7 +351,7 @@ enum Action {
     Edit(Writer, plans::Change),
     View(Writer, views::Change),
     Report(Writer, Box<status::Report>),
-    Submit(Writer, Selection),
+    Submit(Writer, Selection, Arc<Submission>),
     Stop(Writer, Selection, Option<i64>, Option<String>, bool),
     Poll(Vec<i64>),
 }
@@ -266,13 +383,21 @@ impl Reply {
 }
 
 pub(crate) fn channel() -> (Control, Inbox) {
-    let (tx, rx) = mpsc::channel(64);
-    (Control(tx), Inbox { rx, pending: None })
+    let (tx, rx) = mpsc::channel(CONTROL_CAPACITY);
+    let health = Arc::new(Health::default());
+    (
+        Control(tx, health.clone()),
+        Inbox { rx, pending: None, health },
+    )
 }
 
 impl Control {
     async fn call(&self, action: Action) -> Reply {
         let is_probe = matches!(&action, Action::Probe);
+        let submission = match &action {
+            Action::Submit(_, _, gate) => Some(gate.clone()),
+            _ => None,
+        };
         let unavailable = |reason| {
             if is_probe { probe_failure(reason) } else { Reply::unavailable() }
         };
@@ -283,14 +408,34 @@ impl Control {
                 mpsc::error::TrySendError::Full(_) => "queue full",
             });
         }
-        match tokio::time::timeout(Duration::from_secs(5), rx).await {
+        if let Some(gate) = submission {
+            return gate.receive(rx).await;
+        }
+        match tokio::time::timeout(REPLY_TIMEOUT, rx).await {
             Ok(Ok(response)) => response,
             Ok(Err(_)) => unavailable("reply dropped"),
             Err(_) => unavailable("reply timeout"),
         }
     }
     pub(crate) async fn healthy(&self) -> bool {
-        self.call(Action::Probe).await.body["code"] == 200
+        if crate::panel::demo() || super::draining() {
+            return self.call(Action::Probe).await.body["code"] == 200;
+        }
+        let Some(mut result) = self.1.subscribe() else {
+            probe_failure("too many concurrent probes");
+            return false;
+        };
+        tokio::select! {
+            _ = self.0.closed() => false,
+            reply = tokio::time::timeout(REPLY_TIMEOUT, result.changed()) => match reply {
+                Ok(Ok(())) => *result.borrow(),
+                Ok(Err(_)) => false,
+                Err(_) => {
+                    probe_failure("reply timeout");
+                    false
+                }
+            },
+        }
     }
     async fn execute(&self, action: Action) -> Response {
         let response = self.call(action).await;
@@ -370,8 +515,8 @@ pub(super) fn handle(
             Action::View(w, _) => (w, None),
             Action::Edit(w, change) => (w, Some(&change.ids)),
             Action::Report(w, report) => (w, Some(&report.ids)),
-            Action::Submit(_, _) if !ready => return Ok(Reply::unavailable()),
-            Action::Submit(w, ids) | Action::Stop(w, ids, ..) => (w, Some(ids)),
+            Action::Submit(_, _, _) if !ready => return Ok(Reply::unavailable()),
+            Action::Submit(w, ids, _) | Action::Stop(w, ids, ..) => (w, Some(ids)),
         };
         if !all && ids.is_some_and(|s| s.is_empty() || !s.is_subset(scope)) {
             return Ok(Reply::error(409, "Task outside native scheduler selection"));
@@ -415,7 +560,7 @@ pub(super) fn handle(
             }
             Action::View(_, change) => change.apply(&tx)?,
             Action::Report(_, report) => report.apply(&tx, paths)?,
-            Action::Submit(_, ids) => Reply::new(manual::submit(&tx, ids, owner)?),
+            Action::Submit(_, ids, _) => Reply::new(manual::submit(&tx, ids, owner)?),
             Action::Stop(_, ids, instance, key, en) => {
                 stop::request(&tx, ids, *instance, key.as_deref(), *en, paths)?
             }
@@ -424,6 +569,11 @@ pub(super) fn handle(
         if response.body["code"] == 200 && !reply.is_closed() {
             if !writer.active(&paths.db)? {
                 return Ok(Reply::error(401, "Token expired"));
+            }
+            if let Action::Submit(_, _, gate) = &action
+                && (reply.is_closed() || !gate.begin_commit(&response))
+            {
+                return Ok(Reply::unavailable());
             }
             tx.commit()?;
             // No await or fallible work between publishing SQLite and the heap.
@@ -528,7 +678,7 @@ async fn batch(
         ids.insert(id);
     }
     let action = if uri.path().ends_with("/run") {
-        Action::Submit(writer, ids)
+        Action::Submit(writer, ids, Submission::new(en))
     } else {
         let key = if let Some(header) = headers.get("idempotency-key") {
             let text = header.to_str().unwrap_or("");
@@ -586,6 +736,7 @@ async fn manual_backpressure_preserves_fifo() {
                 scope: "crons",
             },
             Selection::from([42]),
+            Submission::new(false),
         ),
         reply,
     });
