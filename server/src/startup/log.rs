@@ -1,4 +1,4 @@
-//! Console messages for the panel only. Stdout is a protocol for launchers.
+//! Localized panel diagnostics on stderr and in the live system log. Stdout is a protocol for launchers.
 //! Use fixed translations, validated version strings and numeric values only.
 use std::{env, io::Write, net::SocketAddr, path::Path, time::Duration};
 
@@ -15,7 +15,7 @@ pub(crate) enum Ready {
     Timers { tasks: usize, rules: usize },
 }
 
-fn english() -> bool {
+pub(crate) fn english() -> bool {
     let language = env::var("QL_STARTUP_LANG").or_else(|_| env::var("QL_LANG"));
     match language.as_deref() {
         Ok("en") => true,
@@ -25,6 +25,12 @@ fn english() -> bool {
 }
 
 fn emit(level: &str, message: &str) {
+    let severity = match level {
+        "ERROR" => "error",
+        "WARN" => "warn",
+        _ => "info",
+    };
+    crate::panel::operations::system_logs::event(severity, message);
     let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
     // SAFETY: localtime_r writes to caller-owned memory, read only on success.
     let t = unsafe {

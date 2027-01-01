@@ -323,6 +323,27 @@ impl Change {
         }
     }
 
+    pub(super) fn log_committed(&self, response: &Value) {
+        use crate::panel::operations::system_logs::{event, text};
+        let action = match self.op {
+            Op::Create => text("创建定时任务", "Task created"),
+            Op::Update => text("更新定时任务", "Task updated"),
+            Op::Remove => text("删除定时任务", "Tasks deleted"),
+            Op::Enable(true) => text("启用定时任务", "Tasks enabled"),
+            Op::Enable(false) => text("禁用定时任务", "Tasks disabled"),
+            Op::Import => {
+                event("info", text("已导入定时任务", "Tasks imported"));
+                return;
+            }
+            Op::Pin(_) | Op::Labels(_) => return,
+        };
+        if let Some(id) = self.saved_id(response) {
+            event("info", &format!("{action} #{id}"));
+        } else {
+            event("info", &format!("{action} ({})", self.ids.len()));
+        }
+    }
+
     pub(super) fn affects_timers(&self) -> bool {
         !matches!(self.op, Op::Pin(_) | Op::Labels(_))
     }

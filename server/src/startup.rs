@@ -81,6 +81,7 @@ pub fn main() -> Result<(), Box<dyn Error>> {
     {
         if standalone {
             log::failure(&error.to_string());
+            panel::operations::system_logs::flush();
         }
         panel::upgrade::rollback(&error.to_string()).map_err(|e| e.to_string())?;
     }
@@ -162,6 +163,8 @@ async fn run_panel() -> Result<(), Box<dyn Error>> {
             panel::upgrade::boot().map_err(|e| e.to_string())?;
             log::start();
             bootstrap::prepare(&path, bootstrap::Target::Live)?;
+            let data = path.parent().and_then(Path::parent).ok_or("missing panel data")?;
+            panel::operations::system_logs::attach(data);
             panel::operations::system::restore_host(&path, started)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -216,12 +219,7 @@ async fn run_panel() -> Result<(), Box<dyn Error>> {
             _ = async { server.await } => Err("interrupted legacy drain".into()),
         };
     }
-    let data = path
-        .parent()
-        .and_then(Path::parent)
-        .ok_or("missing panel data")?;
-    panel::operations::system_logs::info(data, "HTTP panel started");
-    panel::operations::system_logs::startup(data, started.elapsed());
+    panel::operations::system_logs::startup(started.elapsed());
     tokio::try_join!(
         async {
             // Dropping this branch on startup failure also aborts the
@@ -250,7 +248,8 @@ async fn run_panel() -> Result<(), Box<dyn Error>> {
             Ok::<(), String>(())
         }
     )?;
-    panel::operations::system_logs::info(data, "HTTP panel stopped");
+    panel::operations::system_logs::info("HTTP 服务已停止", "HTTP panel stopped");
+    panel::operations::system_logs::flush();
     panel::operations::system::restore::restart()?;
     Ok(())
 }

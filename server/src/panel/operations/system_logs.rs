@@ -13,7 +13,7 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     time::UNIX_EPOCH,
 };
-pub(crate) use writer::{info, request, startup, warn};
+pub(crate) use writer::{attach, event, flush, info, request, startup, text, warn};
 fn files(root: &Path) -> Result<Vec<(u64, PathBuf)>> {
     let mut out = vec![];
     if !root.symlink_metadata()?.is_dir() {
@@ -50,6 +50,7 @@ fn open(path: &Path, write: bool) -> Result<fs::File> {
     Ok(handle)
 }
 pub(super) fn clear(dir: &Path) -> Result<Value> {
+    let _guard = writer::clear_pending()?;
     for (_, path) in files(&dir.join("syslog"))? {
         open(&path, true)?.set_len(0)?;
     }
@@ -74,6 +75,7 @@ pub(super) fn read(c: &Call, db: &Connection) -> Result<Response> {
     if !(1..=1048576).contains(&limit) {
         return Ok(StatusCode::BAD_REQUEST.into_response());
     }
+    writer::flush();
     let mut total = 0;
     let mut chunks = vec![];
     let mut remaining = limit;

@@ -2,6 +2,7 @@
 import http.client
 import json
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from threading import Thread
@@ -64,6 +65,46 @@ if scenario in ("demo", "projected"):
         assert request(f"/api/{folder}/entries/check", "POST", [["", None]])[0] == 401
 token = api("user/login", "POST", account)["token"]
 headers["Authorization"] = "Bearer " + token
+# Query the same authenticated endpoint as Settings, including buffered events.
+# Explicit dates cover a startup that changed the process time zone.
+log_url = "/api/system/log?startTime=2000-01-01&endTime=2099-12-31"
+status, raw, _ = request(log_url)
+assert status == 200
+logs = raw.decode()
+zh = scenario == "demo"
+assert ("青龙面板启动成功" if zh else "Qinglong ready in") in logs, scenario
+assert ("HTTP 服务已监听" if zh else "HTTP listening on") in logs, scenario
+assert ("数据库" if zh else "Database") in logs, scenario
+if scenario in ("demo", "projected"):
+    assert ("演示模式" if zh else "Demo mode") in logs
+else:
+    assert "Scheduler ready" in logs
+assert "[ℹ️info " in logs
+assert token not in logs and account["password"] not in logs
+if scenario == "recover":
+    assert "Account cache recovered" in logs
+    api("system/log", "DELETE")
+    # Use a unique command marker that must never be copied into the system log.
+    marker = "private-command-marker"
+    job = api("crons", "POST", {"name": marker, "command": "echo " + marker + "; exit 7",
+                                "schedule": "0 0 1 1 *"})
+    job_id = job["id"]
+    api("crons/run", "PUT", [job_id])
+    for _ in range(100):
+        status, raw, _ = request(log_url)
+        assert status == 200
+        logs = raw.decode()
+        if f"Task process failed #{job_id} (exit code 7," in logs:
+            break
+        time.sleep(0.1)
+    assert f"Task created #{job_id}" in logs
+    assert f"Task started #{job_id}" in logs
+    assert f"Task process failed #{job_id} (exit code 7," in logs
+    assert "[❌error " in logs and marker not in logs and token not in logs
+    assert "Account cache recovered" not in logs
+    api("system/log", "DELETE")
+    time.sleep(0.1)
+    assert b"Task started" not in request(log_url)[1]
 if scenario == "normal":
     print(token)
 if scenario in ("demo", "projected"):

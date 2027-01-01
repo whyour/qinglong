@@ -280,14 +280,10 @@ pub(super) async fn execute(admin: &Admin, route: &str, body: &Value) -> Result<
         "update-check" => {
             let result = check(admin).await;
             if result.is_none() {
-                let data = admin.data.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    crate::panel::operations::system_logs::warn(
-                        &data,
-                        "Update check failed during index transfer or validation",
-                    )
-                })
-                .await;
+                crate::panel::operations::system_logs::warn(
+                    "检查更新失败，无法获取或验证升级索引",
+                    "Update check failed during index transfer or validation",
+                );
             }
             return Ok(match result {
                 Some(v) => reply(success(v)),

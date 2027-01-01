@@ -185,14 +185,14 @@ pub(crate) async fn restore_host(database: &Path, started: std::time::Instant) -
                 != fs::canonicalize(Path::new("/usr/share/zoneinfo").join(&zone)).ok())
             && !matches!(timezone(&zone).await, Ok(true))
         {
-            super::super::system_logs::warn(data, "Could not restore system time zone files");
+            super::super::system_logs::warn("系统时区文件恢复失败", "Could not restore system time zone files");
         }
     }
     if let Some(key) = info["globalSshKey"].as_str().filter(|s| !s.is_empty())
         && !crate::panel::demo()
         && ssh(data, key).is_err()
     {
-        super::super::system_logs::warn(data, "Could not restore the global SSH identity");
+        super::super::system_logs::warn("全局 SSH 身份恢复失败", "Could not restore the global SSH identity");
     }
     Ok(())
 }
@@ -586,7 +586,7 @@ pub(super) async fn set(admin: &Admin, route: &str, body: &Value) -> Result<Resp
     let Some(saved) = admin.save(key, value.clone()).await? else {
         return Ok(denied());
     };
-    super::super::system_logs::info(&admin.data, "Panel setting saved");
+    super::super::system_logs::info("已保存面板设置", "Panel setting saved");
     Ok(reply(success(if key == "globalSshKey" {
         saved
     } else if key == "timezone" {

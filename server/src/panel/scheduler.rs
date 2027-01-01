@@ -522,6 +522,8 @@ pub(crate) async fn run(
     initialized: tokio::sync::oneshot::Sender<crate::startup::log::Ready>,
 ) -> Result<()> {
     use crate::startup::log::Ready;
+    use crate::panel::operations::system_logs::{event, info, text};
+    let mut retrying = false;
     if production::enabled() && (control.is_none() || spec != "all") {
         return Err("invalid production scheduler role".into());
     }
@@ -704,6 +706,7 @@ pub(crate) async fn run(
                             Err(e) => {
                                 watcher.arm(true, None);
                                 if valid {
+                                    event("error", text("调度计划重新加载失败", "Scheduler reload rejected"));
                                     eprintln!("scheduler reload rejected: {e}")
                                 }
                                 valid = false;
@@ -721,7 +724,13 @@ pub(crate) async fn run(
                     timers.published = true;
                 }
                 if daemon.as_mut().map(|d| d.alive()).transpose()? != Some(true) {
+                    let restarting = daemon.is_some();
                     daemon = Some(production::Daemon::launch(system)?);
+                    if restarting {
+                        event("warn", text("系统 crond 异常退出，已重新启动", "System crond exited and was restarted"));
+                    } else {
+                        info("系统 crond 已启动", "System crond started");
+                    }
                 }
             }
             if !timers.published
@@ -730,6 +739,7 @@ pub(crate) async fn run(
                 match system.install(&timers.pulses, timers.pulses_changed, &db) {
                     Ok(()) => timers.published = true,
                     Err(err) => {
+                        event("warn", text("系统计划发布失败，使用内置调度", "Crond publication failed, using calendar fallback"));
                         eprintln!("crond publish failed, using calendar fallback: {err}");
                         timers.published = true;
                         valid = false;
@@ -805,14 +815,24 @@ pub(crate) async fn run(
                 valid = false;
                 watcher.arm(true, None);
             }
+            if !retrying {
+                event("error", text("调度器运行异常，正在重试", "Scheduler failed, retrying"));
+                retrying = true;
+            }
             eprintln!("scheduler retry: {err}");
             pumping = true;
             tokio::time::sleep(Duration::from_millis(150)).await;
-        } else if valid && !stopping && let Some(tx) = initialized.take() {
-            let _ = tx.send(Ready::Timers {
-                tasks: timers.tasks.len(),
-                rules: timers.next.len(),
-            });
+        } else if valid && !stopping {
+            if retrying {
+                retrying = false;
+                info("调度器已恢复", "Scheduler recovered");
+            }
+            if let Some(tx) = initialized.take() {
+                let _ = tx.send(Ready::Timers {
+                    tasks: timers.tasks.len(),
+                    rules: timers.next.len(),
+                });
+            }
         }
         if stopping && children.is_empty() && !settle && !cancelling {
             queue::shutdown(&mut db, &owner)?;
@@ -892,8 +912,13 @@ pub(crate) async fn run(
             _=term.recv()=>stopping=true,
             _=interrupt.recv()=>stopping=true,
             _=hup.recv(),if !stopping=>match Timers::load(&mut db,&scope,&owner,&timers,all){
-                Ok(new)=>{timers=new;repoll=None;pumping=true;valid=true;if control.is_none(){println!("{}",json!({"reloaded":true,"rules":timers.next.len()}))}},
-                Err(e)=>eprintln!("scheduler reload rejected: {e}"),
+                Ok(new)=>{timers=new;repoll=None;pumping=true;valid=true;
+                    info("调度计划已重新加载", "Scheduler reloaded");
+                    if control.is_none(){println!("{}",json!({"reloaded":true,"rules":timers.next.len()}))}},
+                Err(e)=>{
+                    event("error", text("调度计划重新加载失败", "Scheduler reload rejected"));
+                    eprintln!("scheduler reload rejected: {e}");
+                },
             },
             _=children.join_next(),if !children.is_empty()=>{
                 settle=true;

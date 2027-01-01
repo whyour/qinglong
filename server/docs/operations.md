@@ -377,6 +377,10 @@ QL_OFFLINE_SYSTEM_TEST=1 node -r ts-node/register/transpile-only server/tests/co
 
 Docker 和 npm 的面板启动日志使用 `QL_LANG=zh` 或 `QL_LANG=en`。显式启动配置优先，其次使用已加载的语言设置，未指定时沿用面板的系统语言判断。挂载文件尚未读取时只能使用进程环境。日志写入标准错误，标准输出保留供工具读取的监听地址。设置 `LOG_LEVEL=warn` 或 `error` 可以关闭启动信息。HTTP 监听后还需等待调度器初始化和升级确认，演示模式仅启用控制通道。启动耗时从 Rust HTTP 进程开始初始化计时，不含容器拉取和外层脚本。编排仍请使用 `/api/health`。
 
+系统设置的“系统日志”按服务端语言记录面板启动、调度计划变更、任务进程起止、异常与恢复、配置保存、慢请求和 HTTP 5xx。日志语言跟随上面的启动配置，切换浏览器语言不会重写历史记录。任务进程的退出码用于诊断，最终执行结果以任务记录及退出回执为准。离线预检、监护子进程和数据卷验证前的失败请查看控制台。请求只记录白名单方法和模块、状态码、耗时，省略路径参数、查询串和正文。任务只记录编号、运行结果及耗时，不复制命令、输出或环境变量。
+
+默认等级为 `info`。设置 `LOG_LEVEL=debug` 可对普通请求按十分之一采样，健康检查不采样。超过 1 秒的请求记为 `warn`，5xx 优先记为 `error`。面板按天在数据卷的 `syslog` 下轮转，每段最多 20 MiB，写入时只回收面板管理的旧分段，保留最近 7 天。系统日志按约 25 ms 合并写入，空闲时不轮询。最多暂存 256 条，过载时记录省略数量。强制中止时尚未写盘的日志可能丢失，不影响调度事务和任务退出回执。
+
 Docker 可将普通文件只读挂载至 `/ql/.env`。支持 DeployEnv、CORS_ORIGIN、BIND_HOST、QlBaseUrl、JWT_SECRET、JWT_EXPIRES_IN、QL_TRUST_PROXY、QL_LANG、LOG_LEVEL、TZ 和七牛配置。容器显式变量优先。端口通过容器变量 QlPort 指定。历史 config.sh 仍是可执行的受信任配置。
 
 空卷首次启动可在 `/ql/data/config/auth.json` 预置仅含 username、password 的 JSON（最多 16 KiB，禁止空值及 admin/admin）。可只读挂载文件或使用 config 内部的投影链接。保持 config 目录可写。已有账号只认数据库，替换文件不会修改密码。Demo 允许登录后新增环境变量和修改面板标题。

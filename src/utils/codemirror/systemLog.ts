@@ -6,10 +6,10 @@ import {
 } from '@codemirror/view';
 import { RangeSet, RangeSetBuilder } from '@codemirror/state';
 
-const infoWord = /\[ℹ️info/g;
-const debugWord = /\[⚠️debug/g;
-const warnWord = /\[❌warn/g;
-const errorWord = /\[🐛error/g;
+const infoWord = /\[(?:ℹ️)?info\b/g;
+const debugWord = /\[(?:🐛)?debug\b/g;
+const warnWord = /\[(?:⚠️)?warn\b/g;
+const errorWord = /\[(?:❌)?error\b/g;
 
 const customWordClassMap = {
   info: 'system-log-info',
