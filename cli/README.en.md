@@ -1,6 +1,6 @@
 # QingLong 2.x / 3.x remote management CLI
 
-The independently versioned remote CLI uses OpenAPI on 2.x and 3.x. The local Node loader is for 2.x only. [Switch images or npm installation directories](../docs/releases/3.0.0.en.md) to migrate to 3.0.
+CLI 1.0.0 manages QingLong 2.x and 3.x panels through OpenAPI. You can upgrade the CLI independently and keep your 0.1.x login settings and commands. The local Node loader is for 2.x only. [Switch images or npm installation directories](../docs/releases/3.0.0.en.md) to migrate to 3.0.
 
 [简体中文](README.md) | **English**
 

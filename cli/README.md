@@ -1,6 +1,6 @@
 # QingLong 2.x / 3.x 远程管理 CLI
 
-远程 CLI 通过 OpenAPI 管理 2.x 和 3.x 面板，版本号独立。旧版 Node 本地加载器仅适用于 2.x。迁移至 3.0 时请[切换镜像或 npm 安装目录](../docs/releases/3.0.0.md)。
+CLI 1.0.0 通过 OpenAPI 管理青龙 2.x 和 3.x 面板。CLI 与面板独立升级，沿用 0.1.x 的登录配置和命令。旧版 Node 本地加载器仅适用于 2.x。迁移至 3.0 时请[切换镜像或 npm 安装目录](../docs/releases/3.0.0.md)。
 
 **简体中文** | [English](README.en.md)
 
