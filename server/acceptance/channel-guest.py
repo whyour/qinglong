@@ -96,7 +96,11 @@ def check_versions():
             before = len(requests)
             item = api("system/update-check", "PUT", {})
             assert requests[before:] == [index_path]
-            assert item["nativeAvailable"] and item["hasNewVersion"] is (label == "prior")
+            if label == "prior" and preview_version_change:
+                assert item["olderRelease"] and not item["nativeAvailable"]
+                assert not item["hasNewVersion"] and "upgradeTarget" not in item
+            else:
+                assert item["nativeAvailable"] and item["hasNewVersion"] is (label == "prior")
             assert item["sourceCommit"] == indexes[label]["sourceCommit"]
             assert item["lastVersion"] == indexes[label]["version"]
             results.append(item)
@@ -245,6 +249,9 @@ account = dict(username="release", password=secrets.token_hex(12) + "Aa1")
 api("user/init", "PUT", account)
 assert check_status(None) == (401, 401) and not requests
 token = api("user/login", "POST", account)["token"]
+# Preview starts on the candidate, even across a version bump. Exercise a
+# same-build reload and an explicit downgrade refusal in that case.
+preview_version_change = branch == "rust" and indexes["prior"]["version"] != indexes["current"]["version"]
 checks = check_versions()
 
 def rejected(route, body):
@@ -279,7 +286,7 @@ assert api("system")["version"] == initial["version"]
 history = [check_runtime(initial, 1)]
 bootstrap = os.environ.get("QL_CHANNEL_BOOTSTRAP") == "1"
 assert not bootstrap or branch == "rust"
-sequence = ("current",) if bootstrap or forward else ("prior", "current", "prior")
+sequence = ("current",) if bootstrap or forward or preview_version_change else ("prior", "current", "prior")
 for count, label in enumerate(sequence, start=2):
     index = indexes[label]
     entry = index["packages"][target]
@@ -334,7 +341,7 @@ for count, label in enumerate(sequence, start=2):
     after = check_runtime(index, count)
     assert after["instanceId"] != history[-1]["instanceId"]
     history.append(after)
-if forward:
+if forward or preview_version_change:
     assert api("system")["version"] == indexes["current"]["version"]
     routes[index_path] = root / "prior.json"
     (root / "version.yaml").write_text("version: " + indexes["prior"]["version"] + "\n")

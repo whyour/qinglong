@@ -83,13 +83,25 @@ async fn preview() -> Option<Value> {
         .clone()
 }
 
-async fn check(admin: &Admin) -> Option<Value> {
-    if std::env::var("QL_BRANCH").as_deref() == Ok("rust") {
-        return preview().await;
+// A rolling channel can offer another commit of the same version. A
+// lower version must not expose a confirmation token, even on preview.
+fn checked_preview(current: &str, mut latest: Value) -> Option<Value> {
+    if is_older(current, latest["lastVersion"].as_str()?)? {
+        latest["hasNewVersion"] = json!(false);
+        latest["nativeAvailable"] = json!(false);
+        latest["olderRelease"] = json!(true);
+        latest.as_object_mut()?.remove("upgradeTarget");
     }
+    Some(latest)
+}
+
+async fn check(admin: &Admin) -> Option<Value> {
     let current = tokio::fs::read_to_string(admin.root.join("version.yaml"))
         .await
         .ok()?;
+    if std::env::var("QL_BRANCH").as_deref() == Ok("rust") {
+        return checked_preview(&current, preview().await?);
+    }
     let output = Command::new("curl")
         .args([
             "-q",
@@ -365,6 +377,24 @@ pub(super) async fn execute(admin: &Admin, route: &str, body: &Value) -> Result<
 mod tests {
     use super::*;
     #[test]
+    fn preview_blocks_downgrades_but_allows_rolling_builds() {
+        let check = |remote| checked_preview(
+            "version: 3.0.0",
+            json!({"lastVersion":remote,"hasNewVersion":true,"nativeAvailable":true,"upgradeTarget":"bound"}),
+        );
+        for older in ["2.25.0", "3.0.0-rc.9"] {
+            let denied = check(older).unwrap();
+            assert_eq!(denied["olderRelease"], true);
+            assert_eq!(denied["hasNewVersion"], false);
+            assert_eq!(denied["nativeAvailable"], false);
+            assert!(denied.get("upgradeTarget").is_none());
+        }
+        assert_eq!(check("3.0.0+build").unwrap()["upgradeTarget"], "bound");
+        assert_eq!(check("3.1.0-rc.1").unwrap()["hasNewVersion"], true);
+        assert!(check("3.0").is_none());
+    }
+
+    #[test]
     fn versions() {
         let current = "version: 2.25.0-rc.8";
         assert_eq!(
@@ -385,10 +415,14 @@ mod tests {
             let info = compare(&format!("version: {local}"), "version: 3.0.0").unwrap();
             assert_eq!(info["hasNewVersion"], true);
         }
-        let same = checked_release("version: 3.0.0+ci.4", None, Some(("3.0.0".into(), json!("pin")))).unwrap();
+        let same = checked_release(
+            "version: 3.0.0+ci.4", None, Some(("3.0.0".into(), json!("pin"))),
+        ).unwrap();
         assert_eq!(same["hasNewVersion"], false);
         assert_eq!(same["nativeAvailable"], true);
-        let older = checked_release("version: 3.0.0", None, Some(("2.25.0".into(), json!("pin")))).unwrap();
+        let older = checked_release(
+            "version: 3.0.0", None, Some(("2.25.0".into(), json!("pin"))),
+        ).unwrap();
         assert_eq!(older["olderRelease"], true);
         assert!(older["upgradeTarget"].is_null());
         assert!(compare("version: 3.0.0-rc.01", "version: 3.0.0").is_none());
