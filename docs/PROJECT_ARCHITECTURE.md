@@ -1,4 +1,6 @@
-# Project Architecture Guide
+# Historical Node architecture (2.x)
+
+> For the current Rust backend see [server/README.md](../server/README.md). Paths under `back/` below refer to the [frozen Node reference](https://github.com/whyour/qinglong/tree/dea4a60a6fbcba8685bcbbbf4f938825ec52b0bc/back). Use a separate checkout for legacy development.
 
 This document is written for AI coding agents and maintainers who need to understand and modify this project safely. It focuses on where behavior lives, how the application starts, and which files are usually involved for common changes.
 
@@ -44,7 +46,7 @@ Frontend assets in production
 The default `pnpm start` runs Umi and a locally compiled Rust server. See [the development guide](../server/README.md). The following sections describe the legacy Node backend used by existing npm installations.
 
 ```bash
-pnpm start:legacy
+pnpm start:legacy  # historical checkout only
 ```
 
 This runs:

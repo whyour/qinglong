@@ -124,7 +124,7 @@ pnpm start
 
 Open your browser and visit <http://127.0.0.1:8000>. The development server proxies API requests to the backend on port 5700.
 
-`pnpm start` builds the Rust backend in Linux using the local Docker engine and restarts it on source changes. Development data lives in a dedicated Docker volume per checkout. The first run downloads the build images and dependencies. Use `pnpm start:legacy` for the old Node development server. See the [development guide](server/README.md).
+`pnpm start` builds the Rust backend in Linux using the local Docker engine and restarts it on source changes. Development data lives in a dedicated Docker volume per checkout. The first run downloads the build images and dependencies. Use a separate 2.25.0 installation for the legacy Node panel. See the [development guide](server/README.md).
 
 ## Links
 

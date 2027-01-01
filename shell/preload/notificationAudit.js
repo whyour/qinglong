@@ -23,10 +23,10 @@ module.exports = async function reportNotificationAudit(payload) {
       fs.readFileSync(path.join(certDir, 'client.key')),
       fs.readFileSync(path.join(certDir, 'client.crt')),
     );
-    const definition = loader.loadSync(
-      path.join(process.env.QL_DIR, 'back/protos/api.proto'),
-      { keepCase: true, defaults: true },
-    );
+    const definition = loader.loadSync(path.join(__dirname, 'api.proto'), {
+      keepCase: true,
+      defaults: true,
+    });
     const Api = grpc.loadPackageDefinition(definition).com.ql.api.Api;
     client = new Api(
       `localhost:${process.env.GRPC_PORT || '5500'}`,

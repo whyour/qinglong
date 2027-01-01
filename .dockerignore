@@ -1,3 +1,4 @@
+.tmp
 .git
 .gitnexus
 .claude
@@ -12,8 +13,9 @@ src/.umi*
 .turbopack
 **/__pycache__
 **/*.log
-# Kept in the repository for existing non-container Node installations.
+# Legacy Node compatibility files are excluded from native images.
 back
+shell/preload/api.proto
 shell/start*.sh
 shell/panel-*.sh
 shell/upgrade.cjs

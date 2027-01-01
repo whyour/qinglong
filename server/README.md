@@ -1,6 +1,6 @@
 # 青龙 Rust 服务
 
-容器默认由 `qinglong-server` 作为 PID 1 独立提供 HTTP、鉴权、调度、执行监护与升级。Node.js、TypeScript、Python 和 Bash 用于用户任务。仓库保留原 Node 安装方式，切回 Node 面板需要停机换镜像。
+容器默认由 `qinglong-server` 作为 PID 1 独立提供 HTTP、鉴权、调度、执行监护与升级。Node.js、TypeScript、Python 和 Bash 用于用户任务。切回旧 Node 面板请先按手册离线排空积压，再换回原镜像或原 npm 安装目录。
 
 [镜像构建与 Python 版本](../docker/README.md) · [离线切换与数据卷注意事项](docs/operations.md)
 
@@ -12,7 +12,13 @@
 - `pnpm build:back` 编译 release。Linux 已有 Cargo 时用本机工具链，产物在 `server/target/release/`。其他情况用 Docker，产物在 `.tmp/rust-dev/target/release/`。可设置 `QL_RUST_BUILD=native` 或 `docker` 选择构建与验证方式。开发服务始终使用容器构建的 debug 版本。
 - `qinglong-back` 的 Vercel 项目仍要求分发旧版 `static/build`。仅在 `VERCEL=1` 且未指定原生或容器构建时，`pnpm build:back` 调用旧版编译命令。此入口不会将 Rust 二进制作为静态文件公开。
 - `pnpm test:runtime` 在临时数据目录验证鉴权、环境变量及重启。运行 `pnpm benchmark:execution -- --runs=10 --output=execution-baseline.json` 验证 Rust 监护进程、日志和退出回执。原生运行要求 Python 3、Node.js 和 Bash。新基准的 CPU 包括子进程，不与旧 Node 观察器的父进程 CPU 直接对比。
-- 旧 npm 面板使用 `pnpm start:legacy`、`pnpm build:back:legacy` 和 `pnpm panel:legacy`。原有前后端测试保留在 `pnpm test`，旧基准为 `pnpm benchmark:execution:legacy`。这些命令可能使用原来的本地数据。
+## Node 历史对照
+
+首次运行 `pnpm test:setup`，将旧版锁文件对应的依赖安装在 `.tmp/node-reference/`，不写入应用的 node_modules。之后 `pnpm test` 运行后端与前端测试。用 `npm run build:cli` 和 `npm run test:legacy-cli` 验证旧 CLI 接口与启动器，用 `pnpm benchmark:execution:legacy` 复测旧观察器。要执行单项契约测试，可设置绝对路径 `QL_SHADOW_BIN` 后运行 `pnpm test:contract --test server/tests/contracts/scheduler-contract.test.cjs`。
+
+这些命令和旧静态托管的 `build:back:legacy` 通过 `scripts/node-reference.sh` 读取清理前的固定提交 `58171befd`，校验目录树后在临时目录使用当前已跟踪文件、示例配置和已安装的依赖。测试结束后自动删除。普通 Rust 构建与运行无需此提交。浅克隆在本地先执行 `git fetch --no-tags origin 58171befdb09be9cfb838441c9bd8c4caf77e055`。GitHub Actions 和 Vercel 缺少对象时只向临时仓库取该提交。
+
+历史源码包含向 Rust 过渡期间的修改。正式版回切验收使用原版 2.25.0 镜像或已保留的 npm 安装，不使用测试快照。
 
 ## 构建和测试
 

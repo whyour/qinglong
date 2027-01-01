@@ -20,7 +20,7 @@ class GrpcClient {
   }
 
   static #config = {
-    protoPath: join(process.env.QL_DIR, 'back/protos/api.proto'),
+    protoPath: join(__dirname, 'api.proto'),
     serverAddress: `localhost:${process.env.GRPC_PORT || '5500'}`,
     protoOptions: {
       keepCase: true,

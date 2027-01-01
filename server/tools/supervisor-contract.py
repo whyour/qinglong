@@ -26,8 +26,9 @@ def supervise(command, permit=b'run\n', sink=None, duplex=False, combined=False)
                 assert 3 in (guard.fileno(), local.fileno(), remote.fileno()) or os.fstat(3)
                 channel = dict(stdin=subprocess.PIPE, pass_fds=(3, remote.fileno()),
                                preexec_fn=lambda: os.dup2(remote.fileno(), 3))
-            with subprocess.Popen(['/proc/1/exe', '--supervise', command, str(os.getpid()), root / key,
-                                   '/ql/back/shared/managedExit.cjs'], cwd=root, **channel,
+            # The old reporter argument is still required but no longer executed.
+            with subprocess.Popen(['/proc/1/exe', '--supervise', command, str(os.getpid()), root / key, ''],
+                                  cwd=root, **channel,
                                   stdout=sink or subprocess.PIPE, stderr=sink if combined else subprocess.PIPE,
                                   env=dict(os.environ, QL_TRIGGER_ID=key,
                                            QL_SUPERVISOR_LOG_BOUND='1' if combined else '')) as child:
