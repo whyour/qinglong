@@ -21,6 +21,7 @@ subtle = "2.6"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "json", "multipart", "ws"] }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto"] }

@@ -62,6 +62,8 @@ docker run -d \
 
 ### npm
 
+[3.0.0 · A new core — migration and rollback](docs/releases/3.0.0.en.md). Stop 2.25 and back up your data first. Switch Docker images or use a separate npm prefix.
+
 Install the current stable version in an empty directory on Linux. Prepare Node.js, npm, Python 3 and your script dependencies first.
 
 ```bash
@@ -69,9 +71,9 @@ npm i @whyour/qinglong
 ```
 
 - **Through 2.25.x**, configure `QL_DIR`, `QL_DATA_DIR` and the required system services before starting the Node panel. See [legacy setup](README-NODE.md#legacy).
-- **From 2.26**, start a fresh Rust installation with `./node_modules/.bin/qinglong` in the same directory. Data defaults to `$HOME/ql/data`.
+- **From 3.0**, start a fresh Rust installation with `./node_modules/.bin/qinglong` in the same directory. Data defaults to `$HOME/ql/data`.
 
-Keep existing installations intact. Follow the [upgrade and rollback guide](README-NODE.md) to switch versions.
+Keep existing installations intact. Follow the [upgrade and rollback guide](docs/releases/3.0.0.en.md) to switch versions.
 
 ## Deployment
 

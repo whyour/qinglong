@@ -355,47 +355,9 @@ fn preview_candidate(index: &Value, target: &str) -> Result<Expected> {
 }
 
 fn older(next: &str, current: &str) -> Result<bool> {
-    fn parse(v: &str) -> Option<([u64; 3], Option<&str>)> {
-        let core = v.split('+').next()?;
-        let (core, pre) = core
-            .split_once('-')
-            .map_or((core, None), |(a, b)| (a, Some(b)));
-        let mut parts = core.split('.');
-        let mut n = [0; 3];
-        for v in &mut n {
-            *v = parts.next()?.parse().ok()?;
-        }
-        if parts.next().is_some()
-            || pre.is_some_and(|p| {
-                p.split('.').any(|seg| {
-                    seg.is_empty() || !seg.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
-                })
-            })
-        {
-            return None;
-        }
-        Some((n, pre))
-    }
-    let (a, b) = parse(next).ok_or("invalid target version")?;
-    let (x, y) = parse(current).ok_or("invalid installed version")?;
-    if a != x {
-        return Ok(a < x);
-    }
-    let (Some(b), Some(y)) = (b, y) else {
-        return Ok(b.is_some());
-    };
-    for (l, r) in b.split('.').zip(y.split('.')) {
-        if l == r {
-            continue;
-        }
-        let numeric = |s: &str| s.bytes().all(|v| v.is_ascii_digit());
-        return Ok(match (numeric(l), numeric(r)) {
-            (true, true) => (l.len(), l) < (r.len(), r),
-            (false, false) => l < r,
-            (n, _) => n,
-        });
-    }
-    Ok(b.split('.').count() < y.split('.').count())
+    let next = semver::Version::parse(next).map_err(|_| "invalid target version")?;
+    let current = semver::Version::parse(current).map_err(|_| "invalid installed version")?;
+    Ok(next.cmp_precedence(&current).is_lt())
 }
 
 #[test]
@@ -405,7 +367,12 @@ fn reject_unintentional_downgrades() {
     assert!(older("2.25.0-rc.9", "2.25.0").unwrap());
     assert!(!older("2.25.0+2", "2.25.0+3").unwrap());
     assert!(!older("2.25.0", "2.25.0-rc.10").unwrap());
-    assert!(older("2.25", "2.24.9").is_err());
+    assert!(older("2.25.0", "3.0.0").unwrap());
+    assert!(!older("3.0.0", "2.25.0").unwrap());
+    for bad in ["2.25", "03.0.0", "3.0.0-rc.01", "3.0.0+", "3.0.0+bad+meta"] {
+        assert!(older(bad, "3.0.0").is_err());
+        assert!(older("3.0.0", bad).is_err());
+    }
 }
 
 // Bind the exact validated index bytes (including build, commit, URLs,
@@ -422,27 +389,35 @@ fn confirmation(branch: &str, target: &str, index_sha: &str) -> String {
 pub(super) fn preview_check(target: &str) -> Result<Value> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("index.json");
-    let url = env::var("QL_UPGRADE_INDEX_URL")
+    let branch = super::super::release_branch();
+    let custom = env::var("QL_UPGRADE_INDEX_URL")
         .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| channel("rust"));
+        .filter(|s| !s.is_empty());
+    if branch == "develop"
+        && (custom.is_some() || env::var_os("QL_UPGRADE_FILE").is_some_and(|v| !v.is_empty()))
+    {
+        return Err("custom upgrades cannot confirm the official develop index".into());
+    }
+    let url = custom.unwrap_or_else(|| channel(branch));
     let sha = fetch(&url, &path, INDEX, None)?;
     let index: Value = read_json(&path, INDEX)?;
-    let binding = if url == channel("rust") {
-        preview_candidate(&index, target)?
-    } else {
-        candidate(&index, target, true)?
+    let version = index["version"].as_str().ok_or("missing rolling version")?;
+    let binding = match branch {
+        "develop" => official_candidate(&index, branch, target, version)?,
+        "rust" if url == channel(branch) => preview_candidate(&index, target)?,
+        "rust" => candidate(&index, target, true)?,
+        _ => return Err("unknown rolling channel".into()),
     };
-    let version = index["version"].as_str().ok_or("missing preview version")?;
+    let label = if branch == "rust" { "Rust" } else { "develop" };
     let current = option_env!("QL_RUST_SOURCE_COMMIT").ok_or("missing running commit")?;
     let commit = binding.commit;
     Ok(json!({
         "hasNewVersion": current != commit,
         "nativeAvailable": true,
-        "upgradeTarget": confirmation("rust",target,&sha),
+        "upgradeTarget": confirmation(branch,target,&sha),
         "lastVersion": version,
         "sourceCommit": commit,
-        "lastLog": format!("Rust · {current} → {commit}"),
+        "lastLog": format!("{label} · {current} → {commit}"),
         "lastLogLink": format!("https://github.com/whyour/qinglong/commit/{commit}")
     }))
 }
@@ -570,7 +545,7 @@ pub(super) fn download(
         return Err("更新版本已变化，请重新检查更新".into());
     }
     let index: Value = read_json(&path, INDEX)?;
-    if url == channel(branch) || !job.state["upgradeTarget"].is_null() {
+    if url == channel(branch) || !job.state["upgradeTarget"].is_null() || index.get("version").is_some() {
         let version = index["version"].as_str().ok_or("missing release version")?;
         if older(version, &super::super::version(&job.root)?)? {
             return Err("远程版本低于当前版本，已停止更新".into());

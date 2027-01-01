@@ -11,20 +11,36 @@ export async function prepareUpgradeSelection(
   staticRoot: string,
 ): Promise<{ source: string; target: string; directory: string } | undefined> {
   const cliRoot = context.env.QL_CLI_ROOT;
-  if (!cliRoot) return undefined;
-  if (!path.isAbsolute(cliRoot))
-    fail(translate(context.env, '已选择的 CLI 安装路径必须为绝对路径。'), 2);
-  for (const entry of ['entrypoints.js', 'cronEntrypoint.js'])
-    await fs.access(path.join(cliRoot, 'dist/local', entry));
   const manifest = JSON.parse(
     await fs.readFile(path.join(sourceRoot, 'package.json'), 'utf8'),
   );
   const version =
     manifest.version ||
-    (await fs.readFile(path.join(sourceRoot, 'version.yaml'), 'utf8')).match(
-      /^\uFEFF?version:\s*["']?([^\s"']+)/m,
-    )?.[1];
-  if (typeof version !== 'string' || !/^2\./.test(version))
+    (
+      await fs
+        .readFile(path.join(sourceRoot, 'version.yaml'), 'utf8')
+        .catch((error: NodeJS.ErrnoException) => {
+          if (!cliRoot && error.code === 'ENOENT') return '';
+          throw error;
+        })
+    ).match(/^\uFEFF?version:\s*["']?([^\s"']+)/m)?.[1];
+  if (typeof version === 'string' && /^3\./.test(version))
+    fail(
+      translate(
+        context.env,
+        '3.x 使用 Rust 面板。请更换 Docker 镜像或使用独立 npm 安装目录迁移。',
+      ),
+      2,
+    );
+  if (!cliRoot) return undefined;
+  if (!path.isAbsolute(cliRoot))
+    fail(translate(context.env, '已选择的 CLI 安装路径必须为绝对路径。'), 2);
+  for (const entry of ['entrypoints.js', 'cronEntrypoint.js'])
+    await fs.access(path.join(cliRoot, 'dist/local', entry));
+  if (
+    typeof version !== 'string' ||
+    !/^2\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[\w.-]+)?(?:\+[\w.-]+)?$/.test(version)
+  )
     fail(
       translate(context.env, '保留 CLI 入口仅支持已确认的 2.x 升级载荷。'),
       2,

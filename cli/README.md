@@ -1,4 +1,6 @@
-# QingLong 2.x 远程管理 CLI
+# QingLong 2.x / 3.x 远程管理 CLI
+
+远程 CLI 通过 OpenAPI 管理 2.x 和 3.x 面板，版本号独立。旧版 Node 本地加载器仅适用于 2.x。迁移至 3.0 时请[切换镜像或 npm 安装目录](../docs/releases/3.0.0.md)。
 
 **简体中文** | [English](README.en.md)
 
@@ -93,11 +95,11 @@ ql app list --json
 
 ### 权限检查、退出与失败
 
-`auth status` 默认检查 crons 读取权限，可用 `--scope subscriptions`、`--scope apps` 等检查对应资源。它只验证代表性读取，不代表所有写操作都获授权。2.x 的 crons scope 同时覆盖读取和执行。
+`auth status` 默认检查 crons 读取权限，可用 `--scope subscriptions`、`--scope apps` 等检查对应资源。它只验证代表性读取，不代表所有写操作都获授权。2.x / 3.x 的 crons scope 同时覆盖读取和执行。
 
 `auth logout` 仅删除本机应用配置，不撤销服务端 token，也不清除父进程中的 QL_ACCESS_TOKEN。令牌模式仍可能继续访问；如需撤销访问，使用面板提供的应用或会话管理。重置应用密钥会使旧应用 token 失效，需要使用新密钥重新 login。
 
-URL 使用面板根地址，可包含代理路径前缀，不附加 `/open`。远程连接默认要求 HTTPS，回环地址仍允许 HTTP。仅在确认网络路径可信时，可用 `ql login --url http://panel.example:5799 --allow-http` 显式允许该面板地址使用明文 HTTP。例外只随本次登录保存的地址生效，包括后续命令与令牌刷新；不影响 `QL_URL` / `QL_ACCESS_TOKEN` 直连。不跟随重定向，也不自动降级到 HTTP。2.x 应用 token 接口以查询参数传递凭据，代理应避免记录该查询字符串。401/403 不自动重放操作；直接令牌失效时需更换，CLI 不会转而使用保存的应用凭据。
+URL 使用面板根地址，可包含代理路径前缀，不附加 `/open`。远程连接默认要求 HTTPS，回环地址仍允许 HTTP。仅在确认网络路径可信时，可用 `ql login --url http://panel.example:5799 --allow-http` 显式允许该面板地址使用明文 HTTP。例外只随本次登录保存的地址生效，包括后续命令与令牌刷新；不影响 `QL_URL` / `QL_ACCESS_TOKEN` 直连。不跟随重定向，也不自动降级到 HTTP。2.x / 3.x 应用 token 接口以查询参数传递凭据，代理应避免记录该查询字符串。401/403 不自动重放操作；直接令牌失效时需更换，CLI 不会转而使用保存的应用凭据。
 
 ## 输出契约
 

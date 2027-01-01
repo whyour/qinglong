@@ -55,7 +55,7 @@ export function helpFor(
   const program = quietCommand(
     spec ? `ql ${displayName(spec.name)}` : `ql${group ? ' ' + group : ''}`,
   );
-  program.description('QingLong 2.x CLI');
+  program.description('QingLong CLI');
   if (spec) {
     if (spec.arguments) program.arguments(spec.arguments);
     program.description(helpText(spec.summary));

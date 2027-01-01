@@ -146,8 +146,8 @@ dependencies:
     specifier: npm:@whyour/sqlite3@2.0.0
     version: /@whyour/sqlite3@2.0.0
   tar:
-    specifier: 8.1.3
-    version: 8.1.3
+    specifier: 8.2.4
+    version: 8.2.4
   toad-scheduler:
     specifier: ^3.0.1
     version: 3.0.1
@@ -16777,8 +16777,8 @@ packages:
       - react-native-b4a
     dev: false
 
-  /tar@8.1.3:
-    resolution: {integrity: sha512-fHIMw03Uyq1N9ZKZhNjz3lEgr/vvZ8FtkVMxkXVSNFnNGZiSeEelLsP3RkVEq8kZbyT7u8schJSKAuMZpyOIEg==}
+  /tar@8.2.4:
+    resolution: {integrity: sha512-AuMVS/ogNu+hQOm99w0Xp5ploZmO7EbPxXEV7hwy3E5IWj5eRdoO8CaXRdHHhascsTVN7DcGrVTb/YWpOajjiw==}
     engines: {node: '>=22'}
     dev: false
 
