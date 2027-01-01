@@ -5,10 +5,11 @@ const yaml = require('js-yaml');
 
 const read = (name) => fs.readFileSync(name, 'utf8');
 
-test('old and new Compose files are standalone and preserve the project-relative volume', () => {
-  const current = read('deploy/docker/docker-compose.yml');
-  assert.equal(read('docker/docker-compose.yml'), current);
-  const { web } = yaml.load(current).services;
+test('standalone Compose preserves the 2.25.0 project-relative volume and port', () => {
+  const legacy = yaml.load(read('test/fixtures/compose-2.25.0.yml'));
+  const { web } = yaml.load(read('deploy/docker/docker-compose.yml')).services;
+  assert.deepEqual(web.volumes, legacy.services.web.volumes);
+  assert.deepEqual(web.ports, legacy.services.web.ports);
   assert.deepEqual(web.volumes, ['./data:/ql/data']);
   assert.deepEqual(web.ports, ['5700:5700']);
   for (const dir of ['docker', 'deploy/docker']) {
@@ -25,13 +26,7 @@ test('old and new Compose files are standalone and preserve the project-relative
   }
 });
 
-test('compatibility build paths lead to the production recipe and the container entrypoint stays fixed', () => {
-  for (const name of ['Dockerfile', 'rust-candidate.hcl']) {
-    assert.equal(
-      fs.realpathSync('docker/' + name),
-      fs.realpathSync('deploy/docker/' + name),
-    );
-  }
+test('Bake uses deploy/docker while the in-image entrypoint stays fixed', () => {
   assert.match(
     read('deploy/docker/rust-candidate.hcl'),
     /dockerfile = "deploy\/docker\/Dockerfile"/,
