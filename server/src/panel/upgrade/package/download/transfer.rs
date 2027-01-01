@@ -355,47 +355,9 @@ fn preview_candidate(index: &Value, target: &str) -> Result<Expected> {
 }
 
 fn older(next: &str, current: &str) -> Result<bool> {
-    fn parse(v: &str) -> Option<([u64; 3], Option<&str>)> {
-        let core = v.split('+').next()?;
-        let (core, pre) = core
-            .split_once('-')
-            .map_or((core, None), |(a, b)| (a, Some(b)));
-        let mut parts = core.split('.');
-        let mut n = [0; 3];
-        for v in &mut n {
-            *v = parts.next()?.parse().ok()?;
-        }
-        if parts.next().is_some()
-            || pre.is_some_and(|p| {
-                p.split('.').any(|seg| {
-                    seg.is_empty() || !seg.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
-                })
-            })
-        {
-            return None;
-        }
-        Some((n, pre))
-    }
-    let (a, b) = parse(next).ok_or("invalid target version")?;
-    let (x, y) = parse(current).ok_or("invalid installed version")?;
-    if a != x {
-        return Ok(a < x);
-    }
-    let (Some(b), Some(y)) = (b, y) else {
-        return Ok(b.is_some());
-    };
-    for (l, r) in b.split('.').zip(y.split('.')) {
-        if l == r {
-            continue;
-        }
-        let numeric = |s: &str| s.bytes().all(|v| v.is_ascii_digit());
-        return Ok(match (numeric(l), numeric(r)) {
-            (true, true) => (l.len(), l) < (r.len(), r),
-            (false, false) => l < r,
-            (n, _) => n,
-        });
-    }
-    Ok(b.split('.').count() < y.split('.').count())
+    let next = semver::Version::parse(next).map_err(|_| "invalid target version")?;
+    let current = semver::Version::parse(current).map_err(|_| "invalid installed version")?;
+    Ok(next.cmp_precedence(&current).is_lt())
 }
 
 #[test]
@@ -405,7 +367,12 @@ fn reject_unintentional_downgrades() {
     assert!(older("2.25.0-rc.9", "2.25.0").unwrap());
     assert!(!older("2.25.0+2", "2.25.0+3").unwrap());
     assert!(!older("2.25.0", "2.25.0-rc.10").unwrap());
-    assert!(older("2.25", "2.24.9").is_err());
+    assert!(older("2.25.0", "3.0.0").unwrap());
+    assert!(!older("3.0.0", "2.25.0").unwrap());
+    for bad in ["2.25", "03.0.0", "3.0.0-rc.01", "3.0.0+", "3.0.0+bad+meta"] {
+        assert!(older(bad, "3.0.0").is_err());
+        assert!(older("3.0.0", bad).is_err());
+    }
 }
 
 // Bind the exact validated index bytes (including build, commit, URLs,
@@ -570,7 +537,7 @@ pub(super) fn download(
         return Err("更新版本已变化，请重新检查更新".into());
     }
     let index: Value = read_json(&path, INDEX)?;
-    if url == channel(branch) || !job.state["upgradeTarget"].is_null() {
+    if url == channel(branch) || !job.state["upgradeTarget"].is_null() || index.get("version").is_some() {
         let version = index["version"].as_str().ok_or("missing release version")?;
         if older(version, &super::super::version(&job.root)?)? {
             return Err("远程版本低于当前版本，已停止更新".into());

@@ -97,6 +97,23 @@ test('unsupported target and unrecognized loader fail before service stop', asyn
   );
   await assert.rejects(
     reloadPanel(f.ctx, 'system', { source: f.source, static: f.staticRoot }),
+    /Docker.*npm/,
+  );
+  const env = { ...f.ctx.env };
+  delete env.QL_CLI_ROOT;
+  await assert.rejects(
+    reloadPanel({ ...f.ctx, env }, 'system', {
+      source: f.source,
+      static: f.staticRoot,
+    }),
+    /Docker.*npm/,
+  );
+  await fs.writeFile(
+    path.join(f.source, 'package.json'),
+    '{"version":"2.invalid"}',
+  );
+  await assert.rejects(
+    reloadPanel(f.ctx, 'system', { source: f.source, static: f.staticRoot }),
     /verified 2.x/,
   );
   await fs.writeFile(

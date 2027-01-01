@@ -75,22 +75,31 @@ pub(crate) fn version(source: &Path) -> Result<String> {
         .trim_start_matches('\u{feff}')
         .lines()
         .find_map(|line| line.strip_prefix("version:"))
-        .and_then(|v| v.split_whitespace().next())
+        .map(str::trim)
         .map(|v| v.trim_matches(['\'', '"']))
         .ok_or("missing release version")?;
-    let mut parts = v.split(['-', '+']).next().unwrap_or("").split('.');
-    if !(0..3).all(|_| {
-        parts
-            .next()
-            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-    }) || parts.next().is_some()
-        || !v
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b".-_+".contains(&b))
-    {
-        return Err("invalid release version".into());
-    }
+    semver::Version::parse(v).map_err(|_| "invalid release version")?;
     Ok(v.to_owned())
+}
+
+// Recheck the installed version whenever a stage is opened, including
+// offline files, custom indexes and a previously downloaded ready pointer.
+fn validate_target(current: &str, incoming: &str) -> Result<()> {
+    let installed = semver::Version::parse(current)?;
+    let target = semver::Version::parse(incoming)?;
+    if target.cmp_precedence(&installed).is_lt() {
+        return Err("远程版本低于当前版本，已停止更新".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn stage_rechecks_release_order() {
+    assert!(validate_target("3.0.0", "2.25.0").is_err());
+    assert!(validate_target("3.0.0", "3.0.0-rc.1").is_err());
+    assert!(validate_target("3.0.0+one", "3.0.0+two").is_ok());
+    assert!(validate_target("3.0.0-rc.10", "3.0.0").is_ok());
+    assert!(validate_target("2.25.0", "3.0.0").is_ok());
 }
 
 fn release_branch() -> &'static str {
@@ -172,7 +181,13 @@ impl Stage {
                 }
             }
         }
-        let meta = json!({"version":version(&source)?,"sourceCommit":build["sourceCommit"],
+        let incoming = version(&source)?;
+        validate_target(&version(root)?, &incoming)?;
+        let manifest: Value = read_json(&source.join("package.json"), 4 << 20)?;
+        if manifest["version"].as_str() != Some(incoming.as_str()) {
+            return Err("package and release versions differ".into());
+        }
+        let meta = json!({"version":incoming,"sourceCommit":build["sourceCommit"],
                         "backendSha256":files[NATIVE],"stageDirectory":name});
         Ok(Self {
             dir,

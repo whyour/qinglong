@@ -1,6 +1,6 @@
 ---
 name: qinglong-cli
-description: Manage all currently supported QingLong 2.x OpenAPI resources through the remote ql npm CLI, including tasks, subscriptions, applications, environment variables, scripts, configuration, logs, dependencies, system, dashboard and user operations.
+description: Manage all currently supported QingLong 2.x / 3.x OpenAPI resources through the remote ql npm CLI, including tasks, subscriptions, applications, environment variables, scripts, configuration, logs, dependencies, system, dashboard and user operations.
 ---
 
 # QingLong remote management

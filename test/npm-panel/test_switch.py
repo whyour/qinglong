@@ -13,6 +13,15 @@ activate = module["check_activation"]
 
 
 class Versions(unittest.TestCase):
+    def test_major_transition(self):
+        stable = {"qinglong": {"version": "3.0.0", "sha256": "a" * 64}}
+        activate({"version": "2.25.0"}, stable)
+        for older in ("2.25.0", "3.0.0-rc.10"):
+            candidate = {"qinglong": {"version": older, "sha256": "b" * 64}}
+            activate(candidate, stable)
+            with self.assertRaisesRegex(ValueError, "downgrade"):
+                activate(stable, candidate)
+
     def test_order(self):
         order = ["1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta",
                  "1.0.0-beta.2", "1.0.0-beta.11", "1.0.0-rc.1", "1.0.0", "1.0.1-dev"]

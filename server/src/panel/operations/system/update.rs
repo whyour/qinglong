@@ -15,22 +15,25 @@ fn field<'a>(s: &'a str, name: &str) -> Option<&'a str> {
             .trim_matches(['\'', '"']),
     )
 }
-fn semver(v: &str) -> Option<[u64; 3]> {
-    let mut result = [0; 3];
-    let mut parts = v.split('.');
-    for n in &mut result {
-        let part = parts.next()?;
-        if !part.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        *n = part.parse().ok()?;
-    }
-    parts.next().is_none().then_some(result)
+fn semver(v: &str) -> Option<semver::Version> {
+    semver::Version::parse(v).ok()
 }
+
+fn is_older(local: &str, remote: &str) -> Option<bool> {
+    let installed = semver(field(local, "version:")?)?;
+    Some(semver(remote)?.cmp_precedence(&installed).is_lt())
+}
+
 fn compare(local: &str, remote: &str) -> Option<Value> {
-    let current = semver(field(local, "version:")?.split(['-', '+']).next()?)?;
+    let current = semver(field(local, "version:")?)?;
     let version = field(remote, "version:")?;
-    let mut result = json!({"hasNewVersion":current<semver(version)?,"lastVersion":version});
+    let target = semver(version)?;
+    // Only stable notes may advertise a release. An installed prerelease can
+    // still upgrade to the stable release with the same major/minor/patch.
+    if !target.pre.is_empty() {
+        return None;
+    }
+    let mut result = json!({"hasNewVersion":target.cmp_precedence(&current).is_gt(),"lastVersion":version});
     if let Some(value) = field(remote, "changeLog:") {
         let log = if matches!(value, "|" | "|-" | "|+") {
             let mut text = remote
@@ -116,8 +119,7 @@ async fn check(admin: &Admin) -> Option<Value> {
         _ => None,
     };
     if let Some(latest) = &notes
-        && latest["hasNewVersion"] != true
-        && field(&current, "version:")? != latest["lastVersion"].as_str()?
+        && is_older(&current, latest["lastVersion"].as_str()?)?
     {
         return checked_release(&current, notes, None);
     }
@@ -147,7 +149,7 @@ fn checked_release(
         }
     };
     let remote = latest["lastVersion"].as_str()?;
-    if latest["hasNewVersion"] != true && field(current, "version:")? != remote {
+    if is_older(current, remote)? {
         latest["nativeAvailable"] = json!(false);
         latest["olderRelease"] = json!(true);
         return Some(latest);
@@ -374,10 +376,22 @@ mod tests {
             json!({"hasNewVersion":true,"lastLog":"item\n","lastLogLink":"url","lastVersion":"2.25.1"})
         );
         assert!(
-            !compare(current, "version: 2.25.0").unwrap()["hasNewVersion"]
+            compare(current, "version: 2.25.0").unwrap()["hasNewVersion"]
                 .as_bool()
                 .unwrap()
         );
-        assert!(compare(current, "version: 2.26.0-rc.1").is_none());
+        assert!(compare(current, "version: 3.0.0-rc.1").is_none());
+        for local in ["2.25.0", "2.99.99", "3.0.0-rc.10+build"] {
+            let info = compare(&format!("version: {local}"), "version: 3.0.0").unwrap();
+            assert_eq!(info["hasNewVersion"], true);
+        }
+        let same = checked_release("version: 3.0.0+ci.4", None, Some(("3.0.0".into(), json!("pin")))).unwrap();
+        assert_eq!(same["hasNewVersion"], false);
+        assert_eq!(same["nativeAvailable"], true);
+        let older = checked_release("version: 3.0.0", None, Some(("2.25.0".into(), json!("pin")))).unwrap();
+        assert_eq!(older["olderRelease"], true);
+        assert!(older["upgradeTarget"].is_null());
+        assert!(compare("version: 3.0.0-rc.01", "version: 3.0.0").is_none());
+        assert!(compare(current, "version: 03.0.0").is_none());
     }
 }

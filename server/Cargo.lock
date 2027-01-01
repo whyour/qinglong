@@ -1067,6 +1067,7 @@ dependencies = [
  "rusqlite",
  "ryu-js",
  "scrypt",
+ "semver",
  "serde",
  "serde_json",
  "subtle",

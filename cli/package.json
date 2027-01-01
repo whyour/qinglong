@@ -1,7 +1,7 @@
 {
   "name": "@whyour/qinglong-cli",
-  "version": "0.1.5",
-  "description": "Authenticated remote management CLI for QingLong 2.x",
+  "version": "0.1.6",
+  "description": "Authenticated remote management CLI for QingLong",
   "type": "commonjs",
   "bin": {
     "ql": "dist/npm/ql.js"

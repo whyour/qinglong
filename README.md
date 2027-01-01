@@ -64,6 +64,8 @@ docker run -d \
 
 ### npm
 
+[3.0.0 全芯出发 · 迁移与回切](docs/releases/3.0.0.md) · 从 2.25 升级前请停服备份。Docker 更换镜像，npm 使用独立安装目录。
+
 在 Linux 的空目录中安装当前稳定版。先准备 Node.js、npm、Python 3 和脚本依赖。
 
 ```bash
@@ -71,7 +73,7 @@ npm i @whyour/qinglong
 ```
 
 - **2.25.x 及更早版本**使用 Node 面板。先配置 `QL_DIR`、`QL_DATA_DIR` 和系统服务，详见[旧版启动](README-NODE.md#legacy)。
-- **2.26 起**使用 Rust 面板。新装后在同一目录执行 `./node_modules/.bin/qinglong`，默认数据目录为 `$HOME/ql/data`。
+- **3.0 起**使用 Rust 面板。新装后在同一目录执行 `./node_modules/.bin/qinglong`，默认数据目录为 `$HOME/ql/data`。
 
 已有安装请保留原目录，按[升级和回切说明](README-NODE.md)操作。
 

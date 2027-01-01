@@ -10,6 +10,8 @@ export const english: Record<string, string> = {
     'The endpoint returned JSON; no download was saved.',
   '已选择的 CLI 安装路径必须为绝对路径。':
     'The selected CLI installation path must be absolute.',
+  '3.x 使用 Rust 面板。请更换 Docker 镜像或使用独立 npm 安装目录迁移。':
+    '3.x runs the Rust panel. Switch Docker images or migrate to a separate npm installation directory.',
   '保留 CLI 入口仅支持已确认的 2.x 升级载荷。':
     'Preserving CLI entries requires a verified 2.x upgrade payload.',
   '无法确认已选择的 CLI 命令加载器，请检查安装。':

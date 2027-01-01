@@ -205,6 +205,13 @@ def exercise(tmp, legacy, native):
             (new / ".env").write_text(settings + "# changed\n")
             switch("rollback", "differing .env")
             (new / ".env").write_text(settings)
+            for path in (old / "static/build/app.js", new / "package.json"):
+                original = path.read_bytes()
+                try:
+                    path.write_bytes(original + b"\n")
+                    switch("rollback", "installation changed")
+                finally:
+                    path.write_bytes(original)
             switch("rollback")
     with sqlite3.connect(db) as dbh:
         assert dbh.execute("PRAGMA integrity_check").fetchall() == [("ok",)]

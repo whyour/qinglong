@@ -51,6 +51,22 @@ def check_activation(src, dest):
             raise ValueError("different native builds have no proven upgrade order")
 
 
+def installation_identity(root, package):
+    native = package.get("qinglong")
+    entry = root / ("runtime/static/build/qinglong-runtime-shadow" if native else "static/build/app.js")
+    manifest = root / "package.json"
+    for path in (manifest, entry):
+        if path.resolve(strict=True) != path or not path.is_file():
+            raise ValueError("expected regular installation files")
+    digest = hashlib.sha256()
+    with entry.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    if native and digest.hexdigest() != native["backendSha256"]:
+        raise ValueError("missing or damaged native installation")
+    return {"manifest": hashlib.sha256(manifest.read_bytes()).hexdigest(), "backend": digest.hexdigest()}
+
+
 def switch_release(action, current):
     if not current.is_absolute() or not current.is_symlink():
         raise ValueError("current must be an absolute symlink to the installed package")
@@ -69,10 +85,13 @@ def switch_release(action, current):
     with (current.parent / ".npm-switch.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         old = current.resolve(strict=True)
+        receipt = ROOT / ".previous.json"
+        if receipt.is_symlink():
+            raise ValueError("expected a regular rollback receipt")
         if action == "rollback":
             if old != ROOT:
                 raise ValueError("not the active npm candidate")
-            record = json.loads((ROOT / ".previous.json").read_text())
+            record = json.loads(receipt.read_text())
             if record["data"] != str(data) or record["pointer"] != str(current):
                 raise ValueError("different installation or data directory")
             target = Path(record["release"]).resolve(strict=True)
@@ -89,12 +108,18 @@ def switch_release(action, current):
             raise ValueError("not an installed Node panel")
         if action == "activate":
             check_activation(src, dest)
-        if action == "rollback" and dest["version"] != record["version"]:
-            raise ValueError("the previous installation changed")
+        before = installation_identity(old, src)
+        after = installation_identity(target, dest)
+        if action == "activate":
+            record = dict(pointer=str(current), data=str(data), release=str(old), version=src["version"],
+                          previousIdentity=before, activeIdentity=after)
+            if receipt.exists() and json.loads(receipt.read_text()) != record:
+                raise ValueError("use a fresh npm prefix for this installation")
+        elif (dest["version"] != record["version"] or str(target) != record["release"]
+              or record.get("activeIdentity") != before or record.get("previousIdentity") != after):
+            raise ValueError("the installation changed since activation")
         if dest.get("qinglong"):
             native = target / "runtime/static/build/qinglong-runtime-shadow"
-            if hashlib.sha256(native.read_bytes()).hexdigest() != dest["qinglong"]["backendSha256"]:
-                raise ValueError("missing or damaged native installation")
             subprocess.run([native, "--upgrade-probe"], check=True, timeout=30, stdout=subprocess.DEVNULL)
         elif not (target / "static/build/app.js").is_file():
             raise ValueError("missing legacy backend")
@@ -139,15 +164,9 @@ def switch_release(action, current):
                 raise ValueError("reconcile missing previous .env first")
             with destination.open("xb") as file:
                 file.write(source.read_bytes())
-        if action == "activate":
-            record = dict(pointer=str(current), data=str(data), release=str(old), version=src["version"])
-            receipt = ROOT / ".previous.json"
-            if receipt.exists():
-                if json.loads(receipt.read_text()) != record:
-                    raise ValueError("use a fresh npm prefix for this installation")
-            else:
-                with receipt.open("x") as file:
-                    json.dump(record, file)
+        if action == "activate" and not receipt.exists():
+            with receipt.open("x") as file:
+                json.dump(record, file)
         with tempfile.TemporaryDirectory(dir=current.parent) as tmp:
             link = Path(tmp) / "next"
             link.symlink_to(target)
