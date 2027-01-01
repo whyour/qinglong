@@ -56,4 +56,4 @@ The subscription list/get commands omit repository URLs, pull credentials, proxi
 
 Success is JSON on stdout; failures are on stderr with nonzero exit status: 1 operational/API error, 2 usage error, 3 missing authentication, HTTP/API 401/403 or a two-factor challenge. Only cached application tokens refresh automatically; rejected credentials or changed permissions require user attention. CLI requests are not automatically retried.
 
-The 2.x `crons` application scope covers both reads and writes. This skill is not a read-only security boundary. Do not assume instructions restrict a general-purpose shell. `<cli> auth logout` removes local credentials; it does not revoke server tokens. Revoke/reset the application credentials in the panel when needed.
+The 2.x / 3.x `crons` application scope covers both reads and writes. This skill is not a read-only security boundary. Do not assume instructions restrict a general-purpose shell. `<cli> auth logout` removes local credentials; it does not revoke server tokens. Revoke/reset the application credentials in the panel when needed.

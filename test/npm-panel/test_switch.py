@@ -1,4 +1,5 @@
 """Use only synthetic release trees. Never launch a service."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,43 @@ activate = module["check_activation"]
 
 
 class Versions(unittest.TestCase):
+    def test_major_transition(self):
+        stable = {"qinglong": {"version": "3.0.0", "sha256": "a" * 64}}
+        activate({"version": "2.25.0"}, stable)
+        for older in ("2.25.0", "3.0.0-rc.10"):
+            candidate = {"qinglong": {"version": older, "sha256": "b" * 64}}
+            activate(candidate, stable)
+            with self.assertRaisesRegex(ValueError, "downgrade"):
+                activate(stable, candidate)
+
+    def test_online_update_is_the_activation_baseline(self):
+        original = {"qinglong": {"version": "3.0.0", "sha256": "a" * 64}}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            slots = root / "runtime/.rust-releases"
+            pointer = slots / "active.json"
+            release = module["active_release"]
+            self.assertIsNone(release(root, original))
+            slot = slots / "00000000-0000-0000-0000-000000000001"
+            binary = slot / "static/build/qinglong-runtime-shadow"
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b"backend")
+            (slot / "package.json").write_text('{"version":"3.1.0"}')
+            job = dict(id=slot.name, status="completed", rust=True, version="3.1.0",
+                       backendSha256=hashlib.sha256(b"backend").hexdigest())
+            pointer.write_text(json.dumps(job))
+            active = release(root, original)
+            for version, message in [("3.0.1", "downgrade"), ("3.1.0", "order")]:
+                with self.assertRaisesRegex(ValueError, message):
+                    activate(original, {"qinglong": {"version": version}}, active)
+            activate(original, {"qinglong": {"version": "3.1.1"}}, active)
+            binary.write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "record"):
+                release(root, original)
+            pointer.write_text(json.dumps(dict(job, id="../outside")))
+            with self.assertRaisesRegex(ValueError, "invalid"):
+                release(root, original)
+
     def test_order(self):
         order = ["1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta",
                  "1.0.0-beta.2", "1.0.0-beta.11", "1.0.0-rc.1", "1.0.0", "1.0.1-dev"]

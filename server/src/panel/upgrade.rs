@@ -134,7 +134,7 @@ fn verify(root: &Path, job: &Value) -> Result<()> {
 }
 mod lock;
 mod package;
-pub(crate) use package::{download, version};
+pub(crate) use package::{download, release_branch, version};
 
 async fn prepare(admin: &Admin, job: &Value) -> Result<()> {
     let (root, data, ticket) = (admin.root.clone(), admin.data.clone(), job.clone());

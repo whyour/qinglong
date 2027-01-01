@@ -15,22 +15,25 @@ fn field<'a>(s: &'a str, name: &str) -> Option<&'a str> {
             .trim_matches(['\'', '"']),
     )
 }
-fn semver(v: &str) -> Option<[u64; 3]> {
-    let mut result = [0; 3];
-    let mut parts = v.split('.');
-    for n in &mut result {
-        let part = parts.next()?;
-        if !part.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        *n = part.parse().ok()?;
-    }
-    parts.next().is_none().then_some(result)
+fn semver(v: &str) -> Option<semver::Version> {
+    semver::Version::parse(v).ok()
 }
+
+fn is_older(local: &str, remote: &str) -> Option<bool> {
+    let installed = semver(field(local, "version:")?)?;
+    Some(semver(remote)?.cmp_precedence(&installed).is_lt())
+}
+
 fn compare(local: &str, remote: &str) -> Option<Value> {
-    let current = semver(field(local, "version:")?.split(['-', '+']).next()?)?;
+    let current = semver(field(local, "version:")?)?;
     let version = field(remote, "version:")?;
-    let mut result = json!({"hasNewVersion":current<semver(version)?,"lastVersion":version});
+    let target = semver(version)?;
+    // Only stable notes may advertise a release. An installed prerelease can
+    // still upgrade to the stable release with the same major/minor/patch.
+    if !target.pre.is_empty() {
+        return None;
+    }
+    let mut result = json!({"hasNewVersion":target.cmp_precedence(&current).is_gt(),"lastVersion":version});
     if let Some(value) = field(remote, "changeLog:") {
         let log = if matches!(value, "|" | "|-" | "|+") {
             let mut text = remote
@@ -80,13 +83,27 @@ async fn preview() -> Option<Value> {
         .clone()
 }
 
-async fn check(admin: &Admin) -> Option<Value> {
-    if std::env::var("QL_BRANCH").as_deref() == Ok("rust") {
-        return preview().await;
+// A rolling channel can offer another commit of the same version. A
+// lower version must not expose a confirmation token, even on preview.
+fn checked_preview(current: &str, mut latest: Value) -> Option<Value> {
+    if is_older(current, latest["lastVersion"].as_str()?)? {
+        latest["hasNewVersion"] = json!(false);
+        latest["nativeAvailable"] = json!(false);
+        latest["olderRelease"] = json!(true);
+        latest.as_object_mut()?.remove("upgradeTarget");
     }
+    Some(latest)
+}
+
+async fn check(admin: &Admin) -> Option<Value> {
     let current = tokio::fs::read_to_string(admin.root.join("version.yaml"))
         .await
         .ok()?;
+    // Rolling builds bind the version and commit to the same index used for
+    // download. The stable changelog can lag or lead either channel.
+    if matches!(release::release_branch(), "rust" | "develop") {
+        return checked_preview(&current, preview().await?);
+    }
     let output = Command::new("curl")
         .args([
             "-q",
@@ -116,8 +133,7 @@ async fn check(admin: &Admin) -> Option<Value> {
         _ => None,
     };
     if let Some(latest) = &notes
-        && latest["hasNewVersion"] != true
-        && field(&current, "version:")? != latest["lastVersion"].as_str()?
+        && is_older(&current, latest["lastVersion"].as_str()?)?
     {
         return checked_release(&current, notes, None);
     }
@@ -147,7 +163,7 @@ fn checked_release(
         }
     };
     let remote = latest["lastVersion"].as_str()?;
-    if latest["hasNewVersion"] != true && field(current, "version:")? != remote {
+    if is_older(current, remote)? {
         latest["nativeAvailable"] = json!(false);
         latest["olderRelease"] = json!(true);
         return Some(latest);
@@ -363,6 +379,24 @@ pub(super) async fn execute(admin: &Admin, route: &str, body: &Value) -> Result<
 mod tests {
     use super::*;
     #[test]
+    fn preview_blocks_downgrades_but_allows_rolling_builds() {
+        let check = |remote| checked_preview(
+            "version: 3.0.0",
+            json!({"lastVersion":remote,"hasNewVersion":true,"nativeAvailable":true,"upgradeTarget":"bound"}),
+        );
+        for older in ["2.25.0", "3.0.0-rc.9"] {
+            let denied = check(older).unwrap();
+            assert_eq!(denied["olderRelease"], true);
+            assert_eq!(denied["hasNewVersion"], false);
+            assert_eq!(denied["nativeAvailable"], false);
+            assert!(denied.get("upgradeTarget").is_none());
+        }
+        assert_eq!(check("3.0.0+build").unwrap()["upgradeTarget"], "bound");
+        assert_eq!(check("3.1.0-rc.1").unwrap()["hasNewVersion"], true);
+        assert!(check("3.0").is_none());
+    }
+
+    #[test]
     fn versions() {
         let current = "version: 2.25.0-rc.8";
         assert_eq!(
@@ -374,10 +408,26 @@ mod tests {
             json!({"hasNewVersion":true,"lastLog":"item\n","lastLogLink":"url","lastVersion":"2.25.1"})
         );
         assert!(
-            !compare(current, "version: 2.25.0").unwrap()["hasNewVersion"]
+            compare(current, "version: 2.25.0").unwrap()["hasNewVersion"]
                 .as_bool()
                 .unwrap()
         );
-        assert!(compare(current, "version: 2.26.0-rc.1").is_none());
+        assert!(compare(current, "version: 3.0.0-rc.1").is_none());
+        for local in ["2.25.0", "2.99.99", "3.0.0-rc.10+build"] {
+            let info = compare(&format!("version: {local}"), "version: 3.0.0").unwrap();
+            assert_eq!(info["hasNewVersion"], true);
+        }
+        let same = checked_release(
+            "version: 3.0.0+ci.4", None, Some(("3.0.0".into(), json!("pin"))),
+        ).unwrap();
+        assert_eq!(same["hasNewVersion"], false);
+        assert_eq!(same["nativeAvailable"], true);
+        let older = checked_release(
+            "version: 3.0.0", None, Some(("2.25.0".into(), json!("pin"))),
+        ).unwrap();
+        assert_eq!(older["olderRelease"], true);
+        assert!(older["upgradeTarget"].is_null());
+        assert!(compare("version: 3.0.0-rc.01", "version: 3.0.0").is_none());
+        assert!(compare(current, "version: 03.0.0").is_none());
     }
 }

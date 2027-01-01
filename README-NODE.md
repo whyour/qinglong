@@ -1,6 +1,6 @@
 # 非 Docker 安装与升级
 
-2.26.0 起，面板服务由 Rust 运行。Node.js 继续运行 JS、TS 脚本及工具。新用户请按已安装的版本阅读旧版说明或 [Rust 安装](#rust-安装)。
+3.0.0 起，面板服务由 Rust 运行。Node.js 继续运行 JS、TS 脚本及工具。新用户请按已安装的版本阅读旧版说明或 [Rust 安装](#rust-安装)。
 
 <a id="legacy"></a>
 
@@ -25,7 +25,7 @@
 
 ### 新装
 
-2.26 发布后，在空目录执行以下命令。数据默认保存在 `$HOME/ql/data`，如需自定义，启动前设置以 `/data` 结尾的绝对路径 `QL_DATA_DIR`，确保父目录存在。不要将数据放入 node_modules。重启、升级和回切时请使用相同用户和数据目录。
+3.0 发布后，在空目录执行以下命令。数据默认保存在 `$HOME/ql/data`，如需自定义，启动前设置以 `/data` 结尾的绝对路径 `QL_DATA_DIR`，确保父目录存在。不要将数据放入 node_modules。重启、升级和回切时请使用相同用户和数据目录。
 
 ```sh
 npm i @whyour/qinglong
@@ -36,7 +36,7 @@ npm i @whyour/qinglong
 
 ### 从已安装的 Node npm 包冷切换并回切
 
-离线激活按上游版本的 SemVer 优先级比较，包含预发布标识，忽略构建元数据。允许同版本从 Node 切换至 Rust。两个 Rust 包上游版本相同且归档摘要不同时，无法从提交哈希证明新旧顺序，默认拒绝激活。升级请使用更高的上游版本，降级须使用原安装的匹配回退凭据。版本检查失败不会复制配置、写入回退凭据或切换 current。
+离线激活按上游版本的 SemVer 优先级比较，包含预发布标识，忽略构建元数据。允许同版本从 Node 切换至 Rust。两个 Rust 包上游版本相同且归档摘要不同时，无法从提交哈希证明新旧顺序，默认拒绝激活。升级请使用更高的上游版本，降级须使用原安装的匹配回退凭据。如果已通过面板在线更新，比较时同时检查实际激活的版本，回切时核对原目录的激活记录。新前缀不得包含已激活的在线更新。保留新目录中的 `.previous.json`。工具会核对两个安装目录、数据目录、包清单和后端入口的摘要。不要在原目录重装，即使版本号相同。版本检查失败不会复制配置、写入回退凭据或切换 current。
 
 1. 按以下示例把新包装到全新前缀，**不要启动**。保留原服务的 `QL_DATA_DIR` 并显式导出，切换工具不会猜测旧数据目录。
 
@@ -44,7 +44,7 @@ npm i @whyour/qinglong
 export HOME_QL="$HOME/ql"
 export QL_DATA_DIR="/srv/qinglong/data"  # 换成原有外部数据目录
 CANDIDATE="$HOME_QL/r1"
-npm install --prefix "$CANDIDATE" @whyour/qinglong
+npm install --prefix "$CANDIDATE" @whyour/qinglong@3.0.0
 NEW="$CANDIDATE/node_modules/@whyour/qinglong"
 test -x "$NEW/runtime/static/build/qinglong-runtime-shadow"
 ```

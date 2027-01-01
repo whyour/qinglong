@@ -82,10 +82,49 @@ class Mirror(BaseHTTPRequestHandler):
             shutil.copyfileobj(f, self.wfile, 128 * 1024)
 
 
+def check_develop_versions():
+    # A stable release may be older, newer, malformed or unavailable. None
+    # of these states may alter the selected build or the confirmation.
+    version = root / "version.yaml"
+    routes[index_path] = root / "current.json"
+    results = []
+    for stable in ("2.25.0", "99.0.0", "invalid", None):
+        version.write_text(f"version: {stable}\n")
+        routes["/version.yaml"] = version if stable else None
+        before = len(requests)
+        item = api("system/update-check", "PUT", {})
+        assert requests[before:] == [index_path]
+        assert item["lastVersion"] == indexes["current"]["version"]
+        assert item["sourceCommit"] == indexes["current"]["sourceCommit"]
+        assert item["nativeAvailable"] and not item["hasNewVersion"]
+        assert len(item["upgradeTarget"]) == 64
+        assert not results or results[0] == item
+        results.append(item)
+    routes["/version.yaml"] = version
+    invalid = root / "invalid-develop.json"
+    for fields in (dict(channel="master"), dict(packages={}), dict(version="invalid")):
+        invalid.write_text(json.dumps(dict(indexes["current"], **fields)))
+        routes[index_path] = invalid
+        before = len(requests)
+        assert check_status(token) == (200, 400)
+        assert requests[before:] == [index_path]
+    routes[index_path] = root / "current.json"
+    return results
+
+
 def check_versions():
     # Serve both real HTTPS destinations only inside the private network namespace.
     # The fixture never changes curl flags, trust on the host, or production URLs.
     version = root / "version.yaml"
+    if branch == "develop":
+        if not forward:
+            return check_develop_versions()
+        # The older binary may still require matching stable metadata on
+        # this first hop. Exercise the new policy after it activates.
+        routes["/version.yaml"] = version
+        version.write_text("version: " + indexes["current"]["version"] + "\n")
+        routes[index_path] = root / "current.json"
+        return [api("system/update-check", "PUT", {})]
     missing = root / "missing.json"
     missing.write_text(json.dumps(dict(indexes["current"], packages={})))
     if branch == "rust":
@@ -96,7 +135,11 @@ def check_versions():
             before = len(requests)
             item = api("system/update-check", "PUT", {})
             assert requests[before:] == [index_path]
-            assert item["nativeAvailable"] and item["hasNewVersion"] is (label == "prior")
+            if label == "prior" and preview_version_change:
+                assert item["olderRelease"] and not item["nativeAvailable"]
+                assert not item["hasNewVersion"] and "upgradeTarget" not in item
+            else:
+                assert item["nativeAvailable"] and item["hasNewVersion"] is (label == "prior")
             assert item["sourceCommit"] == indexes[label]["sourceCommit"]
             assert item["lastVersion"] == indexes[label]["version"]
             results.append(item)
@@ -245,6 +288,10 @@ account = dict(username="release", password=secrets.token_hex(12) + "Aa1")
 api("user/init", "PUT", account)
 assert check_status(None) == (401, 401) and not requests
 token = api("user/login", "POST", account)["token"]
+# Preview starts on the candidate, even across a version bump. Exercise a
+# same-build reload and an explicit downgrade refusal in that case.
+preview_version_change = branch == "rust" and indexes["prior"]["version"] != indexes["current"]["version"]
+forward = os.getenv("QL_FORWARD") == "1"
 checks = check_versions()
 
 def rejected(route, body):
@@ -273,13 +320,12 @@ marker = Path("/ql/data/transition.log")
 cron = api("crons", "POST", dict(name="sentinel", command="echo live >> " + str(marker),
                                  schedule="0 0 29 2 *"))
 cron_id = (cron[0] if isinstance(cron, list) else cron)["id"]
-forward = os.getenv("QL_FORWARD") == "1"
 initial = indexes["prior" if forward else "current"]
 assert api("system")["version"] == initial["version"]
 history = [check_runtime(initial, 1)]
 bootstrap = os.environ.get("QL_CHANNEL_BOOTSTRAP") == "1"
 assert not bootstrap or branch == "rust"
-sequence = ("current",) if bootstrap or forward else ("prior", "current", "prior")
+sequence = ("current",) if bootstrap or forward or preview_version_change else ("prior", "current", "prior")
 for count, label in enumerate(sequence, start=2):
     index = indexes[label]
     entry = index["packages"][target]
@@ -334,7 +380,9 @@ for count, label in enumerate(sequence, start=2):
     after = check_runtime(index, count)
     assert after["instanceId"] != history[-1]["instanceId"]
     history.append(after)
-if forward:
+    if branch == "develop" and forward:
+        checks.extend(check_develop_versions())
+if forward or preview_version_change:
     assert api("system")["version"] == indexes["current"]["version"]
     routes[index_path] = root / "prior.json"
     (root / "version.yaml").write_text("version: " + indexes["prior"]["version"] + "\n")

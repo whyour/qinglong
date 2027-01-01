@@ -519,7 +519,7 @@ test('standalone compiled artifact and symlink run without repo runtime dependen
   fs.symlinkSync(path.join(dist, 'ql.js'), link);
   const help = await f.invoke(['--help', '--json'], {}, link);
   assert.equal(help.code, 0, help.err);
-  assert.match(JSON.parse(help.out).data.help, /QingLong 2.x/);
+  assert.match(JSON.parse(help.out).data.help, /QingLong CLI/);
   const login = await f.invoke(['login', '--url', f.url, '--json'], {}, link);
   assert.equal(login.code, 0, login.err);
   const list = await f.invoke(['task', 'list', '--json'], {}, link);
