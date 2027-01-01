@@ -222,8 +222,13 @@ const $ = {
 
 async function one() {
   const url = 'https://v1.hitokoto.cn/';
-  const res = await httpClient.request(url);
+  const res = await httpClient.request(url, {
+    signal: AbortSignal.timeout(timeout),
+  });
   const body = await res.body.json();
+  if (!body?.hitokoto) {
+    throw new Error('返回内容中没有一言');
+  }
   return `${body.hitokoto}    ----${body.from}`;
 }
 
@@ -2006,7 +2011,12 @@ async function sendNotify(text, desp, params = {}) {
   }
 
   if (![false, 'false'].includes(push_config.HITOKOTO)) {
-    desp += '\n\n' + (await one());
+    try {
+      desp += '\n\n' + (await one());
+    } catch (err) {
+      // 一言只是附加内容，获取失败时仍需推送正文
+      console.log('获取一言失败，本次推送不附带一言\n', err);
+    }
   }
 
   await Promise.all([
