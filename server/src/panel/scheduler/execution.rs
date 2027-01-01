@@ -50,6 +50,7 @@ impl Paths {
     }
 }
 pub(super) struct Gate {
+    task_id: i64,
     child: Child,
     timing: tokio::net::UnixStream,
     id: String,
@@ -82,12 +83,17 @@ impl Gate {
         let _ = self.timing.shutdown().await;
         let sender = timings.sender.clone();
         children.spawn(async move {
+            use crate::panel::operations::system_logs::{event, text};
             let mut stamp = [0; 13];
+            let mut started = None;
             if self.timing.read_exact(&mut stamp).await.is_ok()
                 && let Some(time) = std::str::from_utf8(&stamp)
                     .ok()
                     .and_then(|s| s.parse::<i64>().ok())
             {
+                started = Some(time);
+                let label = text("开始执行任务", "Task started");
+                event("info", &format!("{label} #{}", self.task_id));
                 let _ = sender
                     .send(super::timings::Stamp {
                         id: self.id,
@@ -96,7 +102,26 @@ impl Gate {
                     })
                     .await;
             }
-            let _ = self.child.wait().await;
+            // The monitor mirrors the child exit. The durable receipt remains
+            // authoritative, including after a panel restart or forced stop.
+            let status = self.child.wait().await;
+            if let Some(start) = started {
+                let elapsed = now().saturating_sub(start).max(0);
+                let (level, label, code) = match status.ok().and_then(|s| s.code()) {
+                    Some(0) => ("info", text("任务进程结束", "Task process finished"), 0),
+                    Some(code) => ("error", text("任务进程异常退出", "Task process failed"), code),
+                    None => {
+                        let label = text("任务监护进程中断", "Task monitor interrupted");
+                        event("warn", &format!("{label} #{} ({elapsed} ms)", self.task_id));
+                        return;
+                    }
+                };
+                let exit = text("退出码", "exit code");
+                event(level, &format!("{label} #{} ({exit} {code}, {elapsed} ms)", self.task_id));
+            } else if permit {
+                let label = text("未收到任务启动时间", "Missing task start timestamp");
+                event("warn", &format!("{label} #{}", self.task_id));
+            }
         });
     }
 }
@@ -255,6 +280,7 @@ pub(super) fn bind(
             AND (status IS NOT 3 OR queued_token=(SELECT token FROM CronManualSubmissions WHERE trigger_id=?4))")?.execute(params![task.id,pid,name,id])?;
     }
     Ok(Gate {
+        task_id: task.id,
         child,
         timing,
         id: id.to_owned(),

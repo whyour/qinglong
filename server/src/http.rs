@@ -374,7 +374,7 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
             && (list || route == "/api/envs" || route.starts_with("/api/envs/")))
         .then(|| Arc::new(crate::timing::Timings::default()));
         let monitored = !matches!(route, "/api/health" | "/open/health");
-        let started = monitored.then(std::time::Instant::now);
+        let started = monitored.then(|| (std::time::Instant::now(), request.method().clone()));
         let handle = crate::timing::scope(trace.clone(), async {
             let _total = crate::timing::start(crate::timing::Total);
             if localized && !defer_locale {
@@ -458,10 +458,10 @@ async fn serve(State(state): State<HttpState>, mut request: Request, next: Next)
             )
                 .into_response();
         }
-        if let Some(started) = started
-            && let Some(data) = state.database.parent().and_then(std::path::Path::parent)
-        {
-            panel::operations::system_logs::request(data, res.status().as_u16(), started.elapsed());
+        if let Some((started, method)) = started {
+            panel::operations::system_logs::request(
+                method.as_str(), route, res.status().as_u16(), started.elapsed(),
+            );
         }
         res
     };

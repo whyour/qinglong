@@ -586,6 +586,15 @@ pub(super) fn handle(
                     *timers = next;
                 }
             }
+            match &action {
+                Action::Edit(_, change) => change.log_committed(&response.body),
+                Action::Stop(_, ids, ..) => {
+                    use crate::panel::operations::system_logs::{event, text};
+                    let label = text("已请求停止任务", "Task stop requested");
+                    event("info", &format!("{label} ({})", ids.len()));
+                }
+                _ => {}
+            }
             changed = true;
         }
         Ok(response)
