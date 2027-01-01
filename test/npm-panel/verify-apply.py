@@ -2,6 +2,7 @@
 import http.client
 import json
 import os
+import runpy
 import secrets
 import time
 from pathlib import Path
@@ -48,7 +49,12 @@ api("user/init", "PUT", auth)
 headers["Authorization"] = "Bearer " + api("user/login", "POST", auth)["token"]
 wait_for(api("system/update", "PUT", {}), "ready")
 wait_for(api("system/reload", "PUT", {"type": "system"}), "completed")
-assert Path("runtime/.rust-releases/active.json").is_file()
+root = Path.cwd()
+switch = runpy.run_path(str(root / "switch.py"))
+package = json.loads((root / "package.json").read_text())
+active = switch["active_release"](root, package)
+assert active["version"] == package["qinglong"]["version"]
+assert active["backend"] == package["qinglong"]["backendSha256"]
 assert api("health")["status"] == "ok"
 zh = os.environ["QL_LANG"] == "zh"
 ready = "青龙面板启动成功" if zh else "Qinglong ready in"

@@ -37,34 +37,67 @@ def precedence(value):
     return int(major), int(minor), int(patch), pre is None, tuple(parts)
 
 
-def check_activation(src, dest):
+def check_activation(src, dest, active=None):
     installed = src.get("qinglong")
     candidate = dest["qinglong"]
     before = precedence(installed["version"] if installed else src["version"])
+    if active:
+        # Online updates leave the enclosing npm package unchanged. An active
+        # slot has no npm archive hash to establish same-release equivalence.
+        before = max(before, precedence(active["version"]))
     after = precedence(candidate["version"])
     if after < before:
         raise ValueError("use a matching rollback receipt for downgrades")
     # No monotonic build number is present in this archive format. Keep the
     # same-release Node migration, but don't guess ordering from Git hashes.
     if installed and before == after:
-        if not installed.get("sha256") or installed["sha256"] != candidate["sha256"]:
+        if active or not installed.get("sha256") or installed["sha256"] != candidate["sha256"]:
             raise ValueError("different native builds have no proven upgrade order")
+
+
+def file_digest(path):
+    if path.resolve(strict=True) != path or not path.is_file():
+        raise ValueError("expected regular installation files")
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def installation_identity(root, package):
     native = package.get("qinglong")
     entry = root / ("runtime/static/build/qinglong-runtime-shadow" if native else "static/build/app.js")
-    manifest = root / "package.json"
-    for path in (manifest, entry):
-        if path.resolve(strict=True) != path or not path.is_file():
-            raise ValueError("expected regular installation files")
-    digest = hashlib.sha256()
-    with entry.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    if native and digest.hexdigest() != native["backendSha256"]:
+    backend = file_digest(entry)
+    if native and backend != native["backendSha256"]:
         raise ValueError("missing or damaged native installation")
-    return {"manifest": hashlib.sha256(manifest.read_bytes()).hexdigest(), "backend": digest.hexdigest()}
+    return {"manifest": file_digest(root / "package.json"), "backend": backend}
+
+
+def active_release(root, package):
+    if not package.get("qinglong"):
+        return None
+    slots = root / "runtime/.rust-releases"
+    pointer = slots / "active.json"
+    if pointer.is_symlink() or slots.is_symlink():
+        raise ValueError("invalid active release path")
+    if not pointer.exists():
+        return None
+    if pointer.resolve(strict=True) != pointer or not pointer.is_file():
+        raise ValueError("invalid active release pointer")
+    job = json.loads(pointer.read_text())
+    if (not isinstance(job, dict) or job.get("status") != "completed" or job.get("rust") is not True
+            or not isinstance(job.get("id"), str) or not re.fullmatch(r"[0-9a-fA-F-]{36}", job["id"])):
+        raise ValueError("invalid active release")
+    slot = slots / job["id"]
+    backend = file_digest(slot / "static/build/qinglong-runtime-shadow")
+    manifest = slot / "package.json"
+    identity = file_digest(manifest)
+    version = json.loads(manifest.read_text())["version"]
+    precedence(version)
+    if version != job["version"] or backend != job["backendSha256"]:
+        raise ValueError("active release does not match its record")
+    return {"id": job["id"], "version": version, "backend": backend, "manifest": identity}
 
 
 def switch_release(action, current):
@@ -106,16 +139,20 @@ def switch_release(action, current):
             raise ValueError("unexpected package")
         if not src.get("qinglong") and not (old / "static/build/app.js").is_file():
             raise ValueError("not an installed Node panel")
+        previous_slot = active_release(old, src) if action == "activate" else active_release(target, dest)
         if action == "activate":
-            check_activation(src, dest)
+            if active_release(target, dest):
+                raise ValueError("use a fresh npm prefix without an online update")
+            check_activation(src, dest, previous_slot)
         before = installation_identity(old, src)
         after = installation_identity(target, dest)
         if action == "activate":
             record = dict(pointer=str(current), data=str(data), release=str(old), version=src["version"],
-                          previousIdentity=before, activeIdentity=after)
+                          previousIdentity=before, activeIdentity=after, previousSlot=previous_slot)
             if receipt.exists() and json.loads(receipt.read_text()) != record:
                 raise ValueError("use a fresh npm prefix for this installation")
         elif (dest["version"] != record["version"] or str(target) != record["release"]
+              or record.get("previousSlot") != previous_slot
               or record.get("activeIdentity") != before or record.get("previousIdentity") != after):
             raise ValueError("the installation changed since activation")
         if dest.get("qinglong"):
@@ -184,5 +221,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         switch_release(args.action, args.current)
-    except (OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as error:
         sys.exit(f"Offline npm switch refused ({error})")
