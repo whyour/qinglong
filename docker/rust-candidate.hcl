@@ -6,7 +6,7 @@ variable "TARGET_NAME" {}
 variable "NATIVE_DIR" {}
 
 group "default" {
-  targets = ["candidate", "python311", "upgrade"]
+  targets = SOURCE_BRANCH == "master" ? ["candidate", "python311", "upgrade"] : ["candidate", "upgrade"]
 }
 
 target "platform" {

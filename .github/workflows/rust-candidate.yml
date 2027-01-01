@@ -139,7 +139,7 @@ jobs:
           }
           mkdir candidate
           cp "$QL_MATRIX_WORK/$RUST_TARGET/result.json" candidate/build.json
-      - name: Build Python 3.12 and 3.11 images and one native upgrade archive
+      - name: Build the default image and native upgrade archive
         env:
           BUILDX_NO_DEFAULT_ATTESTATIONS: '1'
         run: |
@@ -165,13 +165,15 @@ jobs:
           fi
           gzip -1 <candidate.tar > candidate/image.tar.gz
           (cd candidate && sha256sum image.tar.gz image.json build.json upgrade/* > SHA256SUMS)
-          docker buildx bake -f docker/rust-candidate.hcl python311
-          docker load -i python311.tar
-          mkdir python311
-          cp candidate/build.json python311/
-          python3 server/acceptance/verify-candidate.py python311
-          gzip -1 <python311.tar > python311/image.tar.gz
-          (cd python311 && sha256sum image.tar.gz image.json build.json > SHA256SUMS)
+          if [[ "$GITHUB_REF" == refs/heads/master ]]; then
+            docker buildx bake -f docker/rust-candidate.hcl python311
+            docker load -i python311.tar
+            mkdir python311
+            cp candidate/build.json python311/
+            python3 server/acceptance/verify-candidate.py python311
+            gzip -1 <python311.tar > python311/image.tar.gz
+            (cd python311 && sha256sum image.tar.gz image.json build.json > SHA256SUMS)
+          fi
       - uses: actions/upload-artifact@v6
         with:
           name: rust-${{ matrix.name }}-${{ github.sha }}
@@ -180,6 +182,7 @@ jobs:
           if-no-files-found: error
           retention-days: 2
       - uses: actions/upload-artifact@v6
+        if: github.ref == 'refs/heads/master'
         with:
           name: python311-${{ matrix.name }}-${{ github.sha }}
           path: python311/
@@ -290,15 +293,19 @@ jobs:
           pattern: rust-*-${{ github.sha }}
           path: artifacts
       - uses: actions/download-artifact@v7
+        if: github.ref == 'refs/heads/master'
         with:
           pattern: python311-*-${{ github.sha }}
           path: artifacts
-      - name: Verify both Python image matrices and native upgrade checksums
+      - name: Verify channel images and native upgrade checksums
         run: |
           bash docker/check-release.sh artifacts
-          bash docker/release-images.sh rehearse artifacts develop
-          bash docker/publish-rust-preview.sh rehearse
-          bash docker/release-images.sh check artifacts master
+          if [[ "$GITHUB_REF" == refs/heads/master ]]; then
+            bash docker/release-images.sh rehearse artifacts master
+          else
+            bash docker/release-images.sh rehearse artifacts develop
+            bash docker/publish-rust-preview.sh rehearse
+          fi
       - uses: actions/upload-artifact@v6
         with:
           name: release-inventory-${{ github.sha }}

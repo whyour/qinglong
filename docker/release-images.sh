@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Promote only the exact Docker archives that passed CI. The check path has no
-# registry or Docker access, and resolves both release tag sets during CI.
+# registry or Docker access, and resolves tags for the selected channel.
 set -euo pipefail
 mode=${1:?check, rehearse or publish}
 root=${2:?verified artifact directory}
@@ -18,7 +18,9 @@ if [[ $mode == publish ]]; then
 fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-for role in rust python311; do
+roles=(rust)
+if [[ $branch == master ]]; then roles+=(python311); fi
+for role in "${roles[@]}"; do
   suffix=''
   tag=ql-rust-check
   if [[ $role == python311 ]]; then suffix=-311; tag=ql-rust-py311; fi
@@ -46,7 +48,7 @@ for role in rust python311; do
     echo "$group $(wc -l < "$work/$group.plan") platforms -> $(xargs < "$work/$group.tags")"
   done
 done
-[[ $(cat "$work"/*.plan | wc -l) -eq 22 ]]
+[[ $(cat "$work"/*.plan | wc -l) -eq $((11 * ${#roles[@]})) ]]
 [[ $mode != check ]] || exit 0
 
 # Stage by revision in both registries before moving any rolling tag.
