@@ -74,11 +74,14 @@ test('only a successful official channel push can promote tested artifacts', () 
             repository === 'whyour/qinglong' &&
             event_name === 'push' &&
             ['refs/heads/develop', 'refs/heads/master'].includes(ref);
-          assert.equal(
-            vm.runInNewContext(promote.if, { github }),
-            allowed,
-            JSON.stringify(github),
-          );
+          for (const stable of ['true', 'false', '']) {
+            const needs = { build: { outputs: { stable } } };
+            assert.equal(
+              vm.runInNewContext(promote.if, { github, needs }),
+              allowed && stable === 'true',
+              JSON.stringify({ github, stable }),
+            );
+          }
         }
       }
     }

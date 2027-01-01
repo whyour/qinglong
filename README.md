@@ -25,7 +25,9 @@ Timed task management platform supporting Python3, JavaScript, Shell, Typescript
 [演示](http://demo.qinglong.online:4433/) / [反馈](https://github.com/whyour/qinglong/issues) / [Telegram 频道](https://t.me/jiao_long) / [打赏开发者](https://user-images.githubusercontent.com/22700758/244744295-29cd0cd1-c8bb-4ea1-adf6-29bd390ad4dd.jpg)
 </div>
 
-![cover](https://user-images.githubusercontent.com/22700758/244847235-8dc1ca21-e03f-4606-9458-0541fab60413.png)
+**版本说明**　此分支准备面板 `3.0.0-rc.0` 和远程 CLI `1.0.0-rc.0`，尚未发布。npm 当前稳定版分别为 `2.25.0` 和 `0.1.5`。从 2.x 迁移前请阅读[升级与回切说明](docs/releases/3.0.0.md)。
+
+![定时任务列表，展示执行状态、定时规则和最近运行时间](docs/images/tasks-zh.png)
 
 ## 功能
 

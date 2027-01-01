@@ -139,7 +139,7 @@ def check_versions():
                 assert item["olderRelease"] and not item["nativeAvailable"]
                 assert not item["hasNewVersion"] and "upgradeTarget" not in item
             else:
-                assert item["nativeAvailable"] and item["hasNewVersion"] is (label == "prior")
+                assert item["nativeAvailable"] and item["hasNewVersion"] is (label == ("current" if forward else "prior"))
             assert item["sourceCommit"] == indexes[label]["sourceCommit"]
             assert item["lastVersion"] == indexes[label]["version"]
             results.append(item)
@@ -290,8 +290,8 @@ assert check_status(None) == (401, 401) and not requests
 token = api("user/login", "POST", account)["token"]
 # Preview starts on the candidate, even across a version bump. Exercise a
 # same-build reload and an explicit downgrade refusal in that case.
-preview_version_change = branch == "rust" and indexes["prior"]["version"] != indexes["current"]["version"]
 forward = os.getenv("QL_FORWARD") == "1"
+preview_version_change = not forward and branch == "rust" and indexes["prior"]["version"] != indexes["current"]["version"]
 checks = check_versions()
 
 def rejected(route, body):
@@ -386,9 +386,13 @@ if forward or preview_version_change:
     assert api("system")["version"] == indexes["current"]["version"]
     routes[index_path] = root / "prior.json"
     (root / "version.yaml").write_text("version: " + indexes["prior"]["version"] + "\n")
-    older = api("system/update-check", "PUT", {})
-    assert older["olderRelease"] and not older["hasNewVersion"]
-    assert not older["nativeAvailable"] and not older.get("upgradeTarget")
+    if branch == "master" and "-" in indexes["prior"]["version"].split("+")[0]:
+        # Master cannot advertise a prerelease, even with a valid package.
+        assert check_status(token) == (200, 400)
+    else:
+        older = api("system/update-check", "PUT", {})
+        assert older["olderRelease"] and not older["hasNewVersion"]
+        assert not older["nativeAvailable"] and not older.get("upgradeTarget")
     # Even an exactly bound older index must be refused before transfer.
     identity = "\n".join((history[-1]["sourceCommit"], branch, target, digest(root / "prior.json")))
     binding = {"upgradeTarget": hashlib.sha256(identity.encode()).hexdigest()}

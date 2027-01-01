@@ -18,7 +18,7 @@ function registryPins(file, directory, commit, version) {
   assert.equal(index.channel, 'master');
   assert.equal(index.version, version);
   assert.equal(version, require('../../package.json').version);
-  assert.match(version, /^\d+\.\d+\.\d+$/);
+  assert.match(version, /^\d+\.\d+\.\d+(?:-rc\.(?:0|[1-9]\d*))?$/);
   assert.equal(index.sourceCommit, commit);
   assert.match(index.buildId, /^\d+-\d+$/);
   assert.deepEqual(Object.keys(index.packages).sort(), targets);
@@ -125,7 +125,8 @@ function packNative(archive, expected, output, index) {
       },
     };
     if (index) {
-      delete metadata.private;
+      // RC archives are for offline rehearsal only. Keep npm's publish guard.
+      if (!version.includes('-')) delete metadata.private;
       metadata.version = version;
       metadata.repository = require('../../package.json').repository;
       metadata.description = require('../../package.json').description;

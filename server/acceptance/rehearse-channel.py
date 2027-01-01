@@ -1,5 +1,6 @@
 """Exercise the actual image and both release payloads without network access."""
 import hashlib
+import runpy
 import tarfile
 import json
 from pathlib import Path
@@ -11,6 +12,7 @@ import time
 
 if not __debug__:
     raise SystemExit("Run with Python assertions enabled")
+precedence = runpy.run_path(str(Path(__file__).resolve().parents[2] / "scripts/npm-panel/switch.py"))["precedence"]
 current, prior, indexes, output = map(Path, sys.argv[1:])
 meta = json.loads((current / "image.json").read_text())
 baseline = json.loads((prior / "image.json").read_text())
@@ -67,7 +69,17 @@ for branch in branches:
         # channel, and never inject a fabricated version into the running panel.
         versions = [json.loads((folder / (label + ".json")).read_bytes())["version"]
                     for label in ("prior", "current")]
-        forward = versions[0] != versions[1] and branch != "rust"
+        # A stable develop build can outrank the next RC. In that case boot
+        # the unmodified candidate, upgrade to the verified higher baseline
+        # and prove the reverse request is rejected. Keep each index paired
+        # with its actual archive. Never rewrite version or binding fields.
+        reverse = precedence(versions[0]) > precedence(versions[1])
+        if reverse:
+            first, second = folder / "prior.json", folder / "current.json"
+            first_data = first.read_bytes()
+            first.write_bytes(second.read_bytes())
+            second.write_bytes(first_data)
+        forward = reverse or (versions[0] != versions[1] and branch != "rust")
         cid = docker("create", *flags, "-e", "QL_FORWARD=" + str(int(forward)), "-e", "QL_BRANCH=" + branch,
                      "-e", "QL_CHANNEL_BOOTSTRAP=" + str(int(bootstrap)),
                      "-e", "JWT_SECRET=" + secrets.token_hex(32), meta["image"])
@@ -77,7 +89,7 @@ for branch in branches:
             assert container["Image"] == meta["image"]
             volume, = container["Mounts"]
             assert volume["Type"] == "volume" and volume["Destination"] == "/ql/data"
-            if forward:
+            if forward and not reverse:
                 old, = (prior / "upgrade").glob("*.tar.gz")
                 assert hashlib.sha256(old.read_bytes()).hexdigest() == baseline["bundleSha256"]
                 with tarfile.open(old, "r:gz") as bundle, tempfile.TemporaryDirectory() as staging:
@@ -95,6 +107,8 @@ for branch in branches:
             docker("cp", str(folder), cid + ":/tmp/channel")
             docker("cp", str(Path(__file__).with_name("channel-guest.py")), cid + ":/tmp/test.py")
             for label, path in (("current", current), ("prior", prior)):
+                if reverse:
+                    path = prior if label == "current" else current
                 archive, = (path / "upgrade").glob("*.tar.gz")
                 docker("cp", str(archive), cid + ":/tmp/channel/" + label + ".tar.gz")
             for _ in range(120):
@@ -109,7 +123,7 @@ for branch in branches:
         finally:
             docker("rm", "-fv", cid)
         assert volume["Name"] not in docker("volume", "ls", "-q").splitlines()
-        result.update(image=meta["image"], runner=arch, platform=meta["platform"],
+        result.update(candidate=meta["revision"], baselineNewer=reverse, image=meta["image"], runner=arch, platform=meta["platform"],
                       sameArchitecture=runner == spec["Architecture"], removed=True)
         (output / (target + "-" + branch + ".json")).write_text(json.dumps(result, indent=2) + "\n")
         print(target, branch, [build["sourceCommit"] for build in result["history"]], flush=True)
