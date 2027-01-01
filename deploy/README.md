@@ -14,13 +14,14 @@ docker compose -f deploy/docker/docker-compose.yml up -d
 
 ## 已有 Compose 服务
 
-继续使用原来的项目目录、项目名、环境文件和挂载参数。旧命令 `docker compose -f docker/docker-compose.yml up -d` 保持有效。旧路径仍提供可单独下载的 Compose 文件，并为支持符号链接的源码检出保留 Dockerfile 和 Bake 入口。不要把整个旧目录替换为符号链接，里面可能有用户数据。
+**已拷贝到主机的文件**可以继续在原目录运行。保留本地修改、项目名、环境文件和挂载参数。更新下载脚本时，将仓库中的文件地址改为 `deploy/docker/docker-compose.yml`。不要直接覆盖自定义配置。
 
-若一直使用仓库中的 `docker/data/`，改用新文件时请显式指定原项目目录。先检查以下两条命令输出中的项目名和 `/ql/data` 对应的绝对路径是否相同。曾使用 `-p` 或 `--env-file` 的部署请继续传入相同参数。
+**直接在仓库中部署**时，3.0 起不再提供根目录的 `docker/docker-compose.yml`。更新仓库前记录原项目名、`/ql/data` 的宿主机绝对路径和自定义参数，停服并备份。不要删除旧的 `docker/data/` 或 `.env`。更新后从仓库根目录执行以下检查。若原项目目录并非 `$PWD/docker`，请替换成实际路径，并沿用原有的 `-p`、`--env-file` 和覆盖文件。
 
 ```sh
-docker compose -f docker/docker-compose.yml config
 docker compose --project-directory "$PWD/docker" -f deploy/docker/docker-compose.yml config
 ```
 
-确认备份可用且挂载一致后，才将第二条命令中的 `config` 换成 `up -d`。直接在新目录启动会使用另一份相对数据目录，面板可能显示初始化页面。使用独立下载的 Compose 文件时，将文件保留在原目录即可。
+确认项目名、镜像和数据挂载一致，并完成[升级前检查](../server/docs/operations.md)后，再把 `config` 换成 `up -d`。直接在新目录启动会使用另一份相对数据目录，面板可能显示初始化页面。若已更新仓库，可先用 `docker inspect <原容器名>` 核对挂载和 Compose 项目标签。
+
+自建镜像的脚本请将 Dockerfile 和 Bake 文件路径分别改为 `deploy/docker/Dockerfile` 和 `deploy/docker/rust-candidate.hcl`，构建上下文仍为仓库根目录。容器内部的 `/ql/docker/docker-entrypoint.sh` 保持不变。

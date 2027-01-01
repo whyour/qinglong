@@ -81,6 +81,8 @@ npm i @whyour/qinglong
 
 [Docker Compose 和 Kubernetes 部署](deploy/README.md) · [升级与回切](server/docs/operations.md)
 
+已复制到主机的 Compose 文件可继续在原目录使用。直接引用仓库 `docker/docker-compose.yml` 的脚本请改用 `deploy/docker/docker-compose.yml`，并按[旧部署迁移说明](deploy/README.md#已有-compose-服务)核对原数据挂载。
+
 [查看文档](https://qinglong.online/guide/getting-started/installation-guide)
 
 ## 内置 API

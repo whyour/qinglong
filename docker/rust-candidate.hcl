@@ -1,1 +1,0 @@
-../deploy/docker/rust-candidate.hcl

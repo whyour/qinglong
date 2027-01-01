@@ -9,7 +9,8 @@ on:
       - 'package.json'
       - 'pnpm-lock.yaml'
       - 'deploy/**'
-      - 'docker/**'
+      - 'test/fixtures/compose-2.25.0.yml'
+      - 'test/back/deploy-layout.test.cjs'
       - 'server/**'
       - 'shell/**'
       - '.github/workflows/rust-candidate.yml'
@@ -63,9 +64,21 @@ jobs:
       - name: Verify existing Compose volumes and render Kubernetes manifests
         run: |
           set -eu
-          docker compose -f docker/docker-compose.yml config --format json > "$RUNNER_TEMP/old.json"
-          docker compose --project-directory "$PWD/docker" -f deploy/docker/docker-compose.yml config --format json > "$RUNNER_TEMP/new.json"
-          diff -u "$RUNNER_TEMP/old.json" "$RUNNER_TEMP/new.json"
+          test -z "$(git ls-files -- docker/)"
+          for dir in docker copied-panel; do
+            project="$RUNNER_TEMP/$dir"
+            mkdir -p "$project/data"
+            cp test/fixtures/compose-2.25.0.yml "$project/docker-compose.yml"
+            docker compose -f "$project/docker-compose.yml" config --format json > "$RUNNER_TEMP/old.json"
+            if [ "$dir" = docker ]; then
+              docker compose --project-directory "$project" -f deploy/docker/docker-compose.yml config --format json > "$RUNNER_TEMP/new.json"
+            else
+              cp deploy/docker/docker-compose.yml "$project/docker-compose.yml"
+              docker compose -f "$project/docker-compose.yml" config --format json > "$RUNNER_TEMP/new.json"
+            fi
+            diff -u "$RUNNER_TEMP/old.json" "$RUNNER_TEMP/new.json"
+            jq -e --arg src "$project/data" '.services.web.volumes | any(.type == "bind" and .target == "/ql/data" and .source == $src)' "$RUNNER_TEMP/new.json"
+          done
           kubectl kustomize deploy/kubernetes/overlays/example > "$RUNNER_TEMP/manifest.yaml"
           grep -q 'kind: StatefulSet' "$RUNNER_TEMP/manifest.yaml"
       - run: |
