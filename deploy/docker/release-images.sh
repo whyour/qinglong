@@ -34,7 +34,7 @@ for role in "${roles[@]}"; do
       if [[ $libc == glibc ]]; then tags=("$version-debian" debian); fi
     fi
     for alias in "${tags[@]}"; do echo "$alias$suffix" >>"$work/$group.tags"; done
-    jq -r --arg libc "$libc" '.include[]|select(.libc==$libc)|[.name,.platform]|@tsv' docker/targets.json >"$work/$group.targets"
+    jq -r --arg libc "$libc" '.include[]|select(.libc==$libc)|[.name,.platform]|@tsv' deploy/docker/targets.json >"$work/$group.targets"
     while read -r target platform; do
       path="$root/$role-$target-$GITHUB_SHA"
       ref="$tag:$target-$GITHUB_SHA"

@@ -100,7 +100,7 @@ test('development image and bundle publication serialize separately from product
 });
 
 test('bundle targets exactly match the source image platforms and publisher requirements', () => {
-  const targets = require('../../docker/targets.json').include;
+  const targets = require('../../deploy/docker/targets.json').include;
   assert.equal(targets.length, 11);
   assert.equal(new Set(targets.map((t) => t.platform + '-' + t.libc)).size, 11);
   const { platforms } = require('../../scripts/publish-upgrade-bundles.cjs');
@@ -125,7 +125,7 @@ test('each official platform exports a matching native executable and probes it 
     s390x: 's390x',
     ppc64: 'powerpc64le',
   };
-  for (const { rust, name, libc } of require('../../docker/targets.json')
+  for (const { rust, name, libc } of require('../../deploy/docker/targets.json')
     .include) {
     const arch = name.split('-')[0];
     const abi =
@@ -149,7 +149,7 @@ test('each official platform exports a matching native executable and probes it 
   assert.match(pack.run, /verify-image-migration.sh/);
   assert.match(pack.run, /verify-legacy.py .* --direct/);
   assert.match(
-    fs.readFileSync('docker/Dockerfile', 'utf8'),
+    fs.readFileSync('deploy/docker/Dockerfile', 'utf8'),
     /FROM panel AS pack/,
   );
   assert.doesNotMatch(pack.run, /rollback\.tar|build:back|docker push/);

@@ -79,6 +79,8 @@ npm i @whyour/qinglong
 
 ## 部署
 
+[Docker Compose 和 Kubernetes 部署](deploy/README.md) · [升级与回切](server/docs/operations.md)
+
 [查看文档](https://qinglong.online/guide/getting-started/installation-guide)
 
 ## 内置 API

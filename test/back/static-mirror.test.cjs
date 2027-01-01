@@ -14,7 +14,7 @@ test('the new panel cannot overwrite legacy Node static snapshots', () => {
     .flatMap((job) => job.steps || [])
     .filter((step) => step.run?.includes('publish-static.sh'));
   assert.equal(writers.length, 1);
-  assert.match(writers[0].run, /node docker\/verify-ui\.cjs/);
+  assert.match(writers[0].run, /node deploy\/docker\/verify-ui\.cjs/);
   assert.ok(writers[0].run.trim().endsWith('"rust-$GITHUB_REF_NAME" branch'));
   assert.equal(workflow.jobs['rust-static'].needs, 'promote-images');
   assert.doesNotMatch(JSON.stringify(workflow), /publish-upgrade-info/);

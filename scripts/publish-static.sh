@@ -9,7 +9,7 @@ case "$ref" in
 esac
 script_dir=$(cd "$(dirname "$0")" && pwd)
 # Publish only a complete artifact from the checked-out source commit.
-SOURCE_COMMIT=$(git rev-parse HEAD) node "$script_dir/../docker/verify-ui.cjs"
+SOURCE_COMMIT=$(git rev-parse HEAD) node "$script_dir/../deploy/docker/verify-ui.cjs"
 if [[ "$ref_type" == 'tag' ]]; then
   version=$(awk '$1 == "version:" { print $2; exit }' version.yaml)
   if [[ "$ref" != "v$version" ]]; then

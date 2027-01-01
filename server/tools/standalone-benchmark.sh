@@ -16,7 +16,7 @@ entry=/work/develop.sh
 args=(-v "$PWD/old-panel:/ql/static/build:ro")
 if [[ $role == native ]];then
   args=(-e QL_RUST_PANEL=1 -e QL_RUST_BIN=/work/build/release/qinglong-server)
-  entry=/work/docker/docker-entrypoint.sh
+  entry=/work/deploy/docker/docker-entrypoint.sh
 fi
 start=$(date +%s%3N)
 cid=$(docker run -d --network none --cpus 1 --memory "${mem}m" --memory-swap "${mem}m" --no-healthcheck --name "$name" \

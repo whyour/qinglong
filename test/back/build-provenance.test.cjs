@@ -22,7 +22,7 @@ test('build verification accepts matching source and rejects stale or dirty arti
   fs.writeFileSync(path.join(dir, 'static/build/app.js'), '');
   fs.writeFileSync(path.join(dir, 'static/dist/index.html'), '');
   const write = path.resolve('scripts/write-build-info.cjs');
-  const verify = path.resolve('docker/verify-build.cjs');
+  const verify = path.resolve('deploy/docker/verify-build.cjs');
   execFileSync(process.execPath, [write], { cwd: dir });
   execFileSync(process.execPath, [verify], { cwd: dir });
   const manifestPath = path.join(dir, 'static/build-info.json');
@@ -62,7 +62,7 @@ test('release images receive the same-run artifact and verify it before use', ()
   assert.equal(upload.with['include-hidden-files'], true);
   assert.equal(jobs.images.needs, 'static');
   assert.equal(jobs.images.env.SOURCE_COMMIT, '${{ github.sha }}');
-  const recipe = fs.readFileSync('docker/Dockerfile', 'utf8');
+  const recipe = fs.readFileSync('deploy/docker/Dockerfile', 'utf8');
   assert.match(recipe, /RUN --network=none node verify-ui.cjs/);
   assert.doesNotMatch(recipe, /git clone|git fetch|pnpm build:back/);
 });
@@ -88,10 +88,14 @@ test('web-only provenance rejects a dirty build and unlisted or stale files', (t
       path.join(dir, 'static/build-info.json'),
       JSON.stringify({ ...manifest, ...patch }),
     );
-    return spawnSync(process.execPath, [path.resolve('docker/verify-ui.cjs')], {
-      cwd: dir,
-      env: { ...process.env, SOURCE_COMMIT: sourceCommit },
-    }).status;
+    return spawnSync(
+      process.execPath,
+      [path.resolve('deploy/docker/verify-ui.cjs')],
+      {
+        cwd: dir,
+        env: { ...process.env, SOURCE_COMMIT: sourceCommit },
+      },
+    ).status;
   };
   assert.equal(check({}), 0);
   for (const patch of [
@@ -132,7 +136,7 @@ test('complete artifact manifests reject changed, missing, extra files and untra
     fs.writeFileSync(path.join(dir, 'static', file), file);
   }
   const write = path.resolve('scripts/write-build-info.cjs');
-  const verify = path.resolve('docker/verify-build.cjs');
+  const verify = path.resolve('deploy/docker/verify-build.cjs');
   const run = (script) =>
     spawnSync(process.execPath, [script], { cwd: dir, encoding: 'utf8' });
   assert.equal(run(write).status, 0);

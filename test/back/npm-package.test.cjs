@@ -26,8 +26,8 @@ async function packageFixture(t) {
   };
   for (const name of [
     '.gitignore',
-    'docker/verify-build.cjs',
-    'docker/build-manifest.cjs',
+    'deploy/docker/verify-build.cjs',
+    'deploy/docker/build-manifest.cjs',
     '.env.example',
     'ecosystem.config.js',
     'version.yaml',

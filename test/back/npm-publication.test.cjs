@@ -26,7 +26,7 @@ test('the candidate and reusable build have no registry, npm or tag writer', () 
 });
 
 test('a legacy installation does not get packed into the standalone image', () => {
-  const docker = fs.readFileSync('docker/Dockerfile', 'utf8');
+  const docker = fs.readFileSync('deploy/docker/Dockerfile', 'utf8');
   const ignore = fs.readFileSync('.dockerignore', 'utf8').split('\n');
   assert.doesNotMatch(
     docker,
@@ -40,7 +40,7 @@ test('a legacy installation does not get packed into the standalone image', () =
     'shell/install-*.cjs',
   ])
     assert.ok(ignore.includes(name));
-  assert.match(docker, /COPY docker\/runtime\/ shell\//);
+  assert.match(docker, /COPY deploy\/docker\/runtime\/ shell\//);
 });
 
 test('only a successful official channel push can promote tested artifacts', () => {
@@ -160,7 +160,10 @@ test('preview is a manual, owner-only copy from an identical verified commit', (
   assert.equal(job.permissions.contents, 'read');
   assert.match(JSON.stringify(job.steps), /head_sha == \$sha/);
   assert.equal(workflow.jobs['rust-static'].needs, 'promote-images');
-  const script = fs.readFileSync('docker/publish-rust-preview.sh', 'utf8');
+  const script = fs.readFileSync(
+    'deploy/docker/publish-rust-preview.sh',
+    'utf8',
+  );
   assert.match(script, /develop:rust debian-dev:debian-rust/);
   assert.match(script, /skopeo copy .* --all /);
   assert.doesNotMatch(script, /--preserve-digests/);
@@ -170,7 +173,7 @@ test('preview is a manual, owner-only copy from an identical verified commit', (
   );
   assert.ok(
     candidate.jobs['verify-release'].steps.some((step) =>
-      step.run?.includes('bash docker/publish-rust-preview.sh rehearse'),
+      step.run?.includes('bash deploy/docker/publish-rust-preview.sh rehearse'),
     ),
   );
 });
@@ -207,16 +210,20 @@ test('development requires only the default images, stable requires both matrice
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ql-images-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const sha = 'a'.repeat(40);
-  const targets = require('../../docker/targets.json').include;
-  fs.mkdirSync(path.join(root, 'docker'));
-  for (const file of ['docker/targets.json', 'package.json', 'version.yaml'])
+  const targets = require('../../deploy/docker/targets.json').include;
+  fs.mkdirSync(path.join(root, 'deploy/docker'), { recursive: true });
+  for (const file of [
+    'deploy/docker/targets.json',
+    'package.json',
+    'version.yaml',
+  ])
     fs.copyFileSync(file, path.join(root, file));
   const digest = require('node:crypto')
     .createHash('sha256')
     .update('test')
     .digest('hex');
   const run = (file, args, branch) =>
-    spawnSync('bash', [path.resolve('docker', file), ...args], {
+    spawnSync('bash', [path.resolve('deploy/docker', file), ...args], {
       cwd: root,
       encoding: 'utf8',
       env: {

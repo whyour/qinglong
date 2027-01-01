@@ -7,7 +7,7 @@ const { createHash } = require('node:crypto');
 const root = path.resolve(__dirname, '../..');
 
 const assert = require('node:assert/strict');
-const targets = require('../../docker/targets.json')
+const targets = require('../../deploy/docker/targets.json')
   .include.map(({ name }) => 'linux-' + name)
   .sort();
 

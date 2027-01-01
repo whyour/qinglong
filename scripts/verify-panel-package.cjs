@@ -99,7 +99,7 @@ async function packPanel(output) {
   );
   await run(
     process.execPath,
-    [path.join(repository, 'docker/verify-build.cjs')],
+    [path.join(repository, 'deploy/docker/verify-build.cjs')],
     { cwd: repository },
   );
   await fs.mkdir(output, { recursive: true });
@@ -150,7 +150,7 @@ async function unusedPort() {
   return port;
 }
 
-// Consume the unmodified output of Dockerfile.upgrade-bundle / buildBundle.
+// Consume the unmodified output of the native upgrade stage (buildBundle).
 async function platformFixture(root, directory, expectedCommit) {
   assert.ok(
     directory,

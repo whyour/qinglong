@@ -6,6 +6,9 @@
 .env*
 node_modules
 data
+docker/data
+deploy/docker/data
+deploy/kubernetes/overlays/local
 audit
 docs
 test

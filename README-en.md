@@ -77,6 +77,10 @@ Keep existing installations intact. Follow the [upgrade and rollback guide](docs
 
 ## Deployment
 
+[Docker Compose](deploy/docker/docker-compose.yml) · [Kubernetes](deploy/kubernetes/README.md)
+
+Existing Compose installations should keep their original project directory. The relative `./data` mount follows that directory. When switching from the old repository path, verify `docker compose --project-directory "$PWD/docker" -f deploy/docker/docker-compose.yml config` before starting the service.
+
 [View Documentation](https://qinglong.online/guide/getting-started/installation-guide)
 
 ## Built-in API

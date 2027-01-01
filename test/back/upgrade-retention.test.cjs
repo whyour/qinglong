@@ -5,7 +5,7 @@ const {
   retentionPlan,
   pruneRolling,
 } = require('../../scripts/upgrade-retention.cjs');
-const platforms = require('../../docker/targets.json').include.map(
+const platforms = require('../../deploy/docker/targets.json').include.map(
   (t) => 'linux-' + t.name,
 );
 const hour = 3600000;

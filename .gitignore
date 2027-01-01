@@ -10,6 +10,8 @@
 # production
 /static
 /data
+/docker/data/
+/deploy/docker/data/
 
 # misc
 .DS_Store

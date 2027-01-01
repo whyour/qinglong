@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
-const { collectBuildFiles } = require('../docker/build-manifest.cjs');
+const { collectBuildFiles } = require('../deploy/docker/build-manifest.cjs');
 
 const root = process.cwd();
 const ui = process.argv.includes('--ui');

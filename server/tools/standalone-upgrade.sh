@@ -20,7 +20,7 @@ trap cleanup EXIT
 export JWT_SECRET=$(openssl rand -hex 48)
 for role in develop native rollback restart; do
   args=()
-  entry=/work/docker/docker-entrypoint.sh
+  entry=/work/deploy/docker/docker-entrypoint.sh
   case "$role" in
     develop) entry=/work/develop.sh; args=(-v "$PWD/old-panel:/ql/static/build:ro");;
     native) args=(-e QL_RUST_PANEL=1 -e QL_RUST_BIN=/work/build/release/qinglong-server);;

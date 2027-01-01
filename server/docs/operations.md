@@ -187,7 +187,7 @@ QL_TEST_NATIVE_ONLY=absent QL_TEST_LOAD_MIB=72 QL_TEST_RESTARTS=6 \
 
 ### 独立入口回归与验收
 
-在 env-access dev 的独立 `/tmp/ql-rustpanel.*` 目录使用无网络、无额外 swap、单核的测试容器。准备 `build/release`、`docker/docker-entrypoint.sh`、`server` 和含 UI 的 dev 镜像。另准备 develop 入口 `develop.sh`、编译的 develop 后端 `old-panel`、实验分支后端 `compiled` 与 `extra/node_modules`。以下两个脚本各自创建一次性数据卷，退出后清理容器。记录结果后清理测试目录。
+在 env-access dev 的独立 `/tmp/ql-rustpanel.*` 目录使用无网络、无额外 swap、单核的测试容器。准备 `build/release`、`deploy/docker/docker-entrypoint.sh`、`server` 和含 UI 的 dev 镜像。另准备 develop 入口 `develop.sh`、编译的 develop 后端 `old-panel`、实验分支后端 `compiled` 与 `extra/node_modules`。以下两个脚本各自创建一次性数据卷，退出后清理容器。记录结果后清理测试目录。
 
 ```sh
 export QL_DEV_FIXTURE="$PWD"
@@ -304,7 +304,7 @@ bash "$source/server/tools/validate-linux-http.sh" x86_64-unknown-linux-gnu
 
 将 `QL_MATRIX_PROFILE=release` 导出后再执行上述构建，脚本会使用 `cargo build --locked --release`。基础包须是同一提交通过 `build-platform-bundle.sh` 构建且已完成归档验证的 x64 glibc 包。只用可信的构建输入。x64 glibc 本身保留原包，注册的探针摘要必须与原包完全一致。交叉包复用基础包中相同的源码、前端和纯 JS 依赖。实验脚本针对当前锁文件内唯一的 SQLite 原生模块，若依赖布局变化会直接失败。
 
-- 使用对应的 Debian 12 或 Alpine 3.24 镜像。非 x64 目标需在 `QL_MATRIX_RUNTIMES/<升级包目标>` 下放置 Node 可执行文件 `node`、动态加载器及 lib 和 usr/lib。Debian 使用项目 docker/install-node-debian.sh 所列摘要校验 Node，Alpine 使用官方签名检查对应 CPU 的 nodejs 和运行库。32 位 x86 需内核支持 IA32。
+- 使用对应的 Debian 12 或 Alpine 3.24 镜像。非 x64 目标需在 `QL_MATRIX_RUNTIMES/<升级包目标>` 下放置 Node 可执行文件 `node`、动态加载器及 lib 和 usr/lib。Debian 使用项目 deploy/docker/install-node-debian.sh 所列摘要校验 Node，Alpine 使用官方签名检查对应 CPU 的 nodejs 和运行库。32 位 x86 需内核支持 IA32。
 - 传入 @whyour/sqlite3 2.0.0 官方 release 元数据和对应的 N-API 6 归档目录。脚本核对摘要、ELF 位宽、端序、架构、浮点 ABI、libc 和 Rust 探针。先在只读断网容器用真实目标 Node 加载暂存模块，确认 SQLite 读写后生成目标预检信息。打包后核对全清单并再次用目标 Node 实测归档内容。只有两次预检一致才保留产物。
 - 将已校验的最终归档解到本轮独立目录，设置 `QL_MATRIX_PAYLOAD` 后验证归档内程序、入口页和监督脚本。模拟器只验证功能。交叉构建记录用于实验，不发布到生产渠道。
 

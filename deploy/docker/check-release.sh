@@ -3,7 +3,7 @@
 set -euo pipefail
 root=${1:?expected the CI artifact directory}
 [[ $GITHUB_SHA =~ ^[a-f0-9]{40}$ ]]
-jq -e '(.include | length) == 11 and ([.include[].name] | unique | length) == 11' docker/targets.json >/dev/null
+jq -e '(.include | length) == 11 and ([.include[].name] | unique | length) == 11' deploy/docker/targets.json >/dev/null
 roles=(rust)
 if [[ ${GITHUB_REF:-} == refs/heads/master ]]; then roles+=(python311); fi
 tmp=$(mktemp)
@@ -28,5 +28,5 @@ while read -r name platform; do
     --arg sha "$(sha256sum "$archive" | cut -d' ' -f1)" \
     '.sha256==$sha and $image[0].bundleSha256==$sha and .rustUpgrade.backendSha256==$image[0].binarySha256' \
     "$archive.json" >/dev/null
-done < <(jq -r '.include[] | [.name, .platform] | @tsv' docker/targets.json)
+done < <(jq -r '.include[] | [.name, .platform] | @tsv' deploy/docker/targets.json)
 jq -se --argjson count "$((11 * ${#roles[@]}))" 'select(length==$count)' "$tmp" >release-inventory.json

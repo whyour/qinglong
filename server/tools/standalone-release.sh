@@ -17,7 +17,7 @@ cid=$(docker run -d --network none --cpus 1 --memory "${mem}m" --memory-swap "${
     cp /ql/data/bin/pm2 /ql/data/bin/node
     chmod 700 /ql/data/bin/*
     export PATH=/ql/data/bin:$PATH
-    exec bash /work/docker/docker-entrypoint.sh')
+    exec bash /work/deploy/docker/docker-entrypoint.sh')
 cleanup(){
   docker logs --tail 12 "$cid" 2>&1 | cut -c1-175 || true
   docker rm -fv "$cid" >/dev/null
