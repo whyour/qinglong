@@ -22,7 +22,7 @@ on:
   workflow_dispatch:
     inputs:
       rust_preview_run:
-        description: Successful experiment push run ID for the four isolated Rust tags only
+        description: Successful experiment push run ID for the two isolated Rust tags only
         type: string
         default: ''
       static_sync_only:
@@ -149,12 +149,6 @@ jobs:
         with:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.rust_preview_run }}
-          pattern: python311-*-${{ github.sha }}
-          path: artifacts
-      - uses: actions/download-artifact@v7
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.rust_preview_run }}
           name: release-inventory-${{ github.sha }}
           path: verified
       - name: Assemble the tested archives without public staging tags
@@ -163,7 +157,7 @@ jobs:
           bash docker/check-release.sh artifacts
           cmp release-inventory.json verified/release-inventory.json
           bash docker/release-images.sh rehearse artifacts develop
-      - name: Publish only the four experimental tags
+      - name: Publish only the two experimental tags
         env:
           GH_TOKEN: ${{ github.token }}
           HUB_USER: ${{ secrets.DOCKER_USERNAME }}
@@ -190,6 +184,7 @@ jobs:
           pattern: rust-*-${{ github.sha }}
           path: artifacts
       - uses: actions/download-artifact@v7
+        if: github.ref == 'refs/heads/master'
         with:
           pattern: python311-*-${{ github.sha }}
           path: artifacts

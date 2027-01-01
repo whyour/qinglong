@@ -20,7 +20,7 @@ case ${1:-publish} in
     ;;
   *) exit 2 ;;
 esac
-for pair in develop:rust develop-311:rust-311 debian-dev:debian-rust debian-dev-311:debian-rust-311; do
+for pair in develop:rust debian-dev:debian-rust; do
   source="docker://127.0.0.1:5000/test/hub:${pair%:*}"
   skopeo inspect --raw --tls-verify=false "$source" >"$work/expected"
   for dest in "${destinations[@]}"; do

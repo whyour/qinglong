@@ -53,10 +53,6 @@ jobs:
           path: artifacts
       - uses: actions/download-artifact@v7
         with:
-          pattern: python311-*-${{ github.sha }}
-          path: artifacts
-      - uses: actions/download-artifact@v7
-        with:
           name: release-inventory-${{ github.sha }}
           path: verified
       - name: Reassemble the verified archives in the private registry
@@ -68,7 +64,7 @@ jobs:
           bash docker/check-release.sh artifacts
           cmp release-inventory.json verified/release-inventory.json
           bash docker/release-images.sh rehearse artifacts develop
-      - name: Publish only the four Rust image tags
+      - name: Publish only the two Rust image tags
         env:
           GH_TOKEN: ${{ github.token }}
           HUB_USER: ${{ secrets.DOCKER_USERNAME }}
@@ -84,7 +80,7 @@ jobs:
           printf '%s' "$HUB_PASSWORD" | skopeo login --authfile "$auth" --username "$HUB_USER" --password-stdin docker.io
           printf '%s' "$GH_TOKEN" | skopeo login --authfile "$auth" --username "$GITHUB_ACTOR" --password-stdin ghcr.io
           unset HUB_PASSWORD
-          for pair in develop:rust develop-311:rust-311 debian-dev:debian-rust debian-dev-311:debian-rust-311; do
+          for pair in develop:rust debian-dev:debian-rust; do
             source="docker://127.0.0.1:5000/test/hub:${pair%:*}"
             skopeo inspect --raw --tls-verify=false "$source" >"$work/index"
             for host in docker.io ghcr.io; do

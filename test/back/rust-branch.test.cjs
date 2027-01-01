@@ -8,7 +8,7 @@ const workflow = yaml.load(
   fs.readFileSync('.github/workflows/rust-branch.yml', 'utf8'),
 );
 
-test('only the rust branch can publish the four verified preview images', () => {
+test('only the rust branch can publish the two verified preview images', () => {
   assert.deepEqual(workflow.on, { push: { branches: ['rust'] } });
   assert.equal(
     workflow.jobs.build.uses,
@@ -50,10 +50,7 @@ test('only the rust branch can publish the four verified preview images', () => 
       ),
   );
   const publish = job.steps.at(-1).run;
-  assert.match(
-    publish,
-    /develop:rust develop-311:rust-311 debian-dev:debian-rust debian-dev-311:debian-rust-311;/,
-  );
+  assert.match(publish, /develop:rust debian-dev:debian-rust;/);
   assert.match(publish, /skopeo copy .* --all /);
   assert.ok(publish.includes('cmp "$work/index" "$work/remote"'));
   assert.ok(publish.includes('git/ref/heads/rust'));

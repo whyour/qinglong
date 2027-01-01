@@ -161,10 +161,7 @@ test('preview is a manual, owner-only copy from an identical verified commit', (
   assert.match(JSON.stringify(job.steps), /head_sha == \$sha/);
   assert.equal(workflow.jobs['rust-static'].needs, 'promote-images');
   const script = fs.readFileSync('docker/publish-rust-preview.sh', 'utf8');
-  assert.match(
-    script,
-    /develop:rust develop-311:rust-311 debian-dev:debian-rust debian-dev-311:debian-rust-311/,
-  );
+  assert.match(script, /develop:rust debian-dev:debian-rust/);
   assert.match(script, /skopeo copy .* --all /);
   assert.doesNotMatch(script, /--preserve-digests/);
   assert.ok(script.includes('cmp "$work/expected" "$work/published"'));
@@ -176,4 +173,114 @@ test('preview is a manual, owner-only copy from an identical verified commit', (
       step.run?.includes('bash docker/publish-rust-preview.sh rehearse'),
     ),
   );
+});
+
+test('only master builds and transfers the Python 3.11 artifacts', () => {
+  const { jobs } = yaml.load(
+    fs.readFileSync('.github/workflows/rust-candidate.yml', 'utf8'),
+  );
+  const pack = jobs.images.steps.find(
+    (s) => s.env?.BUILDX_NO_DEFAULT_ATTESTATIONS,
+  );
+  assert.match(
+    pack.run,
+    /if \[\[ "\$GITHUB_REF" == refs\/heads\/master \]\]; then\s+docker buildx bake .* python311/,
+  );
+  for (const job of [
+    jobs.images,
+    jobs['verify-release'],
+    workflow.jobs['promote-images'],
+  ]) {
+    const steps = job.steps.filter((s) =>
+      (s.with?.pattern || s.with?.name || '').startsWith('python311-'),
+    );
+    assert.equal(steps.length, 1);
+    assert.equal(steps[0].if, "github.ref == 'refs/heads/master'");
+  }
+  assert.doesNotMatch(
+    JSON.stringify(workflow.jobs['rust-preview']),
+    /python311-/,
+  );
+});
+
+test('development requires only the default images, stable requires both matrices', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ql-images-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const sha = 'a'.repeat(40);
+  const targets = require('../../docker/targets.json').include;
+  fs.mkdirSync(path.join(root, 'docker'));
+  for (const file of ['docker/targets.json', 'package.json', 'version.yaml'])
+    fs.copyFileSync(file, path.join(root, file));
+  const digest = require('node:crypto')
+    .createHash('sha256')
+    .update('test')
+    .digest('hex');
+  const run = (file, args, branch) =>
+    spawnSync('bash', [path.resolve('docker', file), ...args], {
+      cwd: root,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        GITHUB_SHA: sha,
+        GITHUB_REF: 'refs/heads/' + branch,
+      },
+    });
+  for (const role of ['rust', 'python311']) {
+    const compat = role === 'python311';
+    for (const { name, platform } of targets) {
+      const folder = path.join(root, role + '-' + name + '-' + sha);
+      fs.mkdirSync(path.join(folder, 'upgrade'), { recursive: true });
+      const meta = {
+        role: 'rust',
+        revision: sha,
+        ui: sha,
+        platform,
+        python: compat ? '3.11' : '3.12',
+        binarySha256: digest,
+        bundleSha256: digest,
+        probe: { sourceCommit: sha, target: 'linux-' + name },
+        image: 'sha256:' + digest,
+        tag: (compat ? 'ql-rust-py311:' : 'ql-rust-check:') + name + '-' + sha,
+      };
+      fs.writeFileSync(path.join(folder, 'image.json'), JSON.stringify(meta));
+      fs.writeFileSync(path.join(folder, 'image.tar.gz'), 'test');
+      fs.writeFileSync(
+        path.join(folder, 'SHA256SUMS'),
+        digest + '  image.tar.gz\n',
+      );
+      if (!compat) {
+        const archive = path.join(
+          folder,
+          'upgrade',
+          'qinglong-' + sha + '-linux-' + name + '.tar.gz',
+        );
+        fs.writeFileSync(archive, 'test');
+        fs.writeFileSync(
+          archive + '.json',
+          JSON.stringify({
+            sha256: digest,
+            rustUpgrade: { backendSha256: digest },
+          }),
+        );
+      }
+    }
+    const branch = compat ? 'master' : 'develop';
+    const check = run('check-release.sh', [root], branch);
+    assert.equal(check.status, 0, check.stderr);
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(root, 'release-inventory.json')))
+        .length,
+      compat ? 22 : 11,
+    );
+    const plan = run('release-images.sh', ['check', root, branch], branch);
+    assert.equal(plan.status, 0, plan.stderr);
+    assert.equal(plan.stdout.includes('-311'), compat);
+    if (!compat) {
+      assert.notEqual(run('check-release.sh', [root], 'master').status, 0);
+      assert.notEqual(
+        run('release-images.sh', ['check', root, 'master'], 'master').status,
+        0,
+      );
+    }
+  }
 });
