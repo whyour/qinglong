@@ -23,7 +23,7 @@ work=$tmp/work
 mkdir "$work"
 # Read current tracked files (including edits) so the tests exercise this PR.
 git ls-files -z | tar -cf - --null -T - | tar -xf - -C "$work"
-git -C "$source_repo" archive "$ref" back | tar -xf - -C "$work"
+git -C "$source_repo" archive "$ref" back nodemon.json | tar -xf - -C "$work"
 if [[ $1 == cli ]]; then
   for dir in cli/node_modules cli/dist; do
     ln -s "$root/$dir" "$work/$dir"

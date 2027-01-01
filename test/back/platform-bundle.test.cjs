@@ -14,7 +14,12 @@ test('ARMv7 build checks fresh dependencies for each tree and requires SQLite re
   const target = { platform: 'linux', arch: 'armv7', libc: 'musl' };
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ql-probe-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
-  await checkBuildDependencies(path.resolve(__dirname, '../..'), target);
+  // Probe the actual reference installation, not the temporary checkout
+  // that links to it. The negative case below must still reject escapes.
+  const modules = await fs.realpath(
+    path.resolve(__dirname, '../../node_modules'),
+  );
+  await checkBuildDependencies(path.dirname(modules), target);
   const sqlite = path.join(root, 'node_modules/sqlite3');
   await fs.mkdir(sqlite, { recursive: true });
   const entry = path.join(sqlite, 'index.js');
