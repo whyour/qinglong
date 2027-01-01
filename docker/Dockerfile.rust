@@ -38,8 +38,7 @@ COPY --chmod=0755 docker/docker-entrypoint.sh docker/
 COPY shell/ shell/
 COPY sample/ sample/
 COPY cli/src/internal/maintenance/ cli/src/internal/maintenance/
-COPY back/shared/managedExit.cjs back/shared/
-COPY back/cron/settlement/exitReceipt.cjs back/cron/settlement/
+COPY docker/runtime/ shell/
 COPY tsconfig.json version.yaml package.json pnpm-lock.yaml LICENSE ./
 COPY --from=rustbin --chmod=0755 /qinglong-server bin/qinglong-server
 ARG SOURCE_COMMIT

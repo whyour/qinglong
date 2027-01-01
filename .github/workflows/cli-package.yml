@@ -5,8 +5,7 @@ on:
     paths:
       - 'cli/**'
       - 'shell/**'
-      - 'back/api/**'
-      - 'back/loaders/deps.ts'
+      - 'scripts/node-reference.sh'
       - 'package.json'
       - '.nvmrc'
       - '.github/workflows/cli-package.yml'
@@ -15,8 +14,7 @@ on:
     paths:
       - 'cli/**'
       - 'shell/**'
-      - 'back/api/**'
-      - 'back/loaders/deps.ts'
+      - 'scripts/node-reference.sh'
       - 'package.json'
       - '.nvmrc'
       - '.github/workflows/cli-package.yml'
@@ -85,7 +83,7 @@ jobs:
       - run: npm run check:cli
       - run: npm run test:cli
       - name: Verify the legacy Node API and loader
-        run: node --test cli/test/legacy/*.test.cjs cli/test/linux/entrypoints.test.cjs
+        run: npm run test:legacy-cli
       - name: Verify offline package installation
         env:
           QL_CLI_PACKAGE_OUTPUT: ${{ runner.temp }}/cli-package

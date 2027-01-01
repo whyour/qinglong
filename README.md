@@ -126,7 +126,7 @@ pnpm start
 
 打开你的浏览器，访问 <http://127.0.0.1:8000>，开发服务器会将 API 请求代理到后端的 5700 端口。
 
-`pnpm start` 使用本机 Docker 中的 Linux 构建环境编译 Rust 面板。修改 Rust 源码后会自动重启后端。开发数据使用当前工作树专属的 Docker 卷，不会挂载仓库的 `data` 目录。首次启动需要下载构建镜像和依赖。非容器版 Node 开发入口保留为 `pnpm start:legacy`。详见[开发与验证](server/README.md)。
+`pnpm start` 使用本机 Docker 中的 Linux 构建环境编译 Rust 面板。修改 Rust 源码后会自动重启后端。开发数据使用当前工作树专属的 Docker 卷，不会挂载仓库的 `data` 目录。首次启动需要下载构建镜像和依赖。旧 Node 面板请使用独立的 2.25.0 安装目录。详见[开发与验证](server/README.md)。
 
 ## 链接
 

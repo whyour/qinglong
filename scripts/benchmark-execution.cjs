@@ -28,7 +28,9 @@ const scenarios = [
     schema: 1,
     observerSha256: crypto
       .createHash('sha256')
-      .update(fs.readFileSync('back/shared/childProcess.ts'))
+      .update(
+        fs.readFileSync(require.resolve('../back/shared/childProcess.ts')),
+      )
       .digest('hex'),
     benchmarkSha256: crypto
       .createHash('sha256')

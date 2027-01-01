@@ -58,7 +58,8 @@ root="$PWD"
 a="$root/server/acceptance"
 work=$(mktemp -d)
 mkdir -p "$work"/ref "$work"/candidate "$work"/ui
-git archive "$DEVELOP" | tar -xf - -C "$work/ref"
+NODE_REF=$(git rev-parse v2.25.0^{commit})
+git archive "$NODE_REF" | tar -xf - -C "$work/ref"
 git archive "$DEVELOP" | tar -xf - -C "$work/ui"
 git archive "$REVISION" | tar -xf - -C "$work/candidate"
 cp -cR "$EXISTING_NODE_MODULES" "$work/ui/node_modules"
@@ -67,7 +68,7 @@ mkdir -p "$work/ref/static/build"
 docker --context desktop-linux run --rm --network none --pull=never --platform "$PLATFORM" \
   -v "$work/ref/back:/input/back:ro" -v "$work/ref/static/build:/result" \
   --entrypoint tsc "$BASE" --noCheck --rootDir /input/back --outDir /result -p /input/back/tsconfig.json
-python3 "$a/offline-image.py" --role node --source "$work/ref" --revision "$DEVELOP" \
+python3 "$a/offline-image.py" --role node --source "$work/ref" --revision "$NODE_REF" \
   --base "$BASE" --ui "$work/ui/static/dist" --ui-revision "$DEVELOP" --record "$NODE_RECORD"
 python3 "$a/offline-image.py" --role rust --source "$work/candidate" --revision "$REVISION" \
   --binary "$BINARY" --sha256 "$BINARY_SHA256" --base "$BASE" \

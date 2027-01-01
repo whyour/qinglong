@@ -26,7 +26,7 @@ const run = (program, args, options = {}) =>
 const requiredFiles = [
   ...Object.values(require('../package.json').pnpm?.patchedDependencies || {}),
   '.env.example',
-  'back/protos/api.proto',
+  'shell/preload/api.proto',
   'ecosystem.config.js',
   'tsconfig.json',
   'version.yaml',

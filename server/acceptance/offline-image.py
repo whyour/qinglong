@@ -48,7 +48,7 @@ def paths():
     if args.role == 'historical':
         # The old supervisor uses a TS reporter on abnormal parent death.
         return common + ['back']
-    return common + ['back/shared/managedExit.cjs', 'back/cron/settlement/exitReceipt.cjs']
+    return common
 
 
 def keep(name):
@@ -210,6 +210,8 @@ with tempfile.TemporaryDirectory() as td:
                 dst.add(file, arcname='ql/node_modules/' + name, filter=project_file)
             for name in paths():
                 dst.add(args.source / name, arcname='ql/' + name, filter=project_file)
+            if args.role == 'rust':
+                dst.add(args.source / 'docker/runtime', arcname='ql/shell', filter=project_file)
             dst.add(args.source / '.env.example', arcname='ql/.env', filter=project_file)
             dst.add(args.ui, arcname='ql/static/dist', filter=project_file)
             if args.binary:

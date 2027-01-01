@@ -35,7 +35,6 @@ async function packageFixture(t) {
     'README.md',
     'LICENSE',
     'scripts/prepare-npm-package.cjs',
-    'back/protos/api.proto',
   ])
     await copy(name);
   for (const directory of ['shell', 'sample', 'cli/src/internal/maintenance']) {

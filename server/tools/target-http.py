@@ -54,9 +54,8 @@ with tempfile.TemporaryDirectory() as tmp:
     db = data / 'db/database.sqlite'
     for sub in ['static/dist', '.tmp', 'data/config/.rust-scheduler', 'data/db']:
         (root / sub).mkdir(parents=True)
-    for relative in ['shell/cron-command.py', 'back/shared/managedExit.cjs']:
-        (root / relative).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(Path('/sources') / relative, root / relative)
+    (root / 'shell').mkdir()
+    shutil.copyfile('/sources/shell/cron-command.py', root / 'shell/cron-command.py')
     if payload.is_dir():
         shutil.copyfile(payload / 'static/dist/index.html', root / 'static/dist/index.html')
     else:
