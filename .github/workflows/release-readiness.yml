@@ -8,6 +8,7 @@ on:
       - '.nvmrc'
       - 'package.json'
       - 'pnpm-lock.yaml'
+      - 'deploy/**'
       - 'docker/**'
       - 'server/**'
       - 'shell/**'
@@ -26,7 +27,6 @@ on:
       - 'test/back/publish-upgrade-bundles.test.cjs'
       - 'scripts/upgrade-retention.cjs'
       - 'test/back/upgrade-retention.test.cjs'
-      - 'docker/install-node-debian.sh'
       - 'shell/node-runtime-probe.cjs'
       - 'scripts/verify-panel-package.cjs'
       - 'scripts/npm-panel/**'
@@ -60,14 +60,22 @@ jobs:
         with:
           persist-credentials: false
       - uses: docker/setup-buildx-action@v4
+      - name: Verify existing Compose volumes and render Kubernetes manifests
+        run: |
+          set -eu
+          docker compose -f docker/docker-compose.yml config --format json > "$RUNNER_TEMP/old.json"
+          docker compose --project-directory "$PWD/docker" -f deploy/docker/docker-compose.yml config --format json > "$RUNNER_TEMP/new.json"
+          diff -u "$RUNNER_TEMP/old.json" "$RUNNER_TEMP/new.json"
+          kubectl kustomize deploy/kubernetes/overlays/example > "$RUNNER_TEMP/manifest.yaml"
+          grep -q 'kind: StatefulSet' "$RUNNER_TEMP/manifest.yaml"
       - run: |
           set -eu
           export SOURCE_COMMIT="$GITHUB_SHA" NATIVE_DIR=./server
-          jq -r '.include[] | [.name,.platform,.libc] | @tsv' docker/targets.json |
+          jq -r '.include[] | [.name,.platform,.libc] | @tsv' deploy/docker/targets.json |
           while read -r target platform libc; do
             export TARGET_NAME=$target PLATFORM=$platform LIBC=$libc
-            SOURCE_BRANCH=develop docker buildx bake -f docker/rust-candidate.hcl --print |
+            SOURCE_BRANCH=develop docker buildx bake -f deploy/docker/rust-candidate.hcl --print |
               jq -e '.target | keys == ["candidate","upgrade"]'
-            SOURCE_BRANCH=master docker buildx bake -f docker/rust-candidate.hcl --print |
+            SOURCE_BRANCH=master docker buildx bake -f deploy/docker/rust-candidate.hcl --print |
               jq -e '.target | keys == ["candidate","python311","upgrade"]'
           done

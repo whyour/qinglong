@@ -47,7 +47,7 @@ for phase in fresh recover corrupt;do
   cid=$(docker run -d --network none --cpus 1 --memory "${mem}m" --memory-swap "${mem}m" --no-healthcheck --name "$name" \
     --entrypoint bash -v "$PWD:/work:ro" -v "$volume:/ql/data" -e JWT_SECRET -e QL_DIR=/ql -e QL_DATA_DIR=/ql/data -e QL_SCHEDULER=node \
     -e QL_RUST_BIN=/work/build/release/qinglong-server -e QL_RUST_PANEL=1 -e BIND_HOST=127.0.0.1 -e QlBaseUrl=/panel/ -e TZ=UTC whyour/qinglong:debian-dev \
-    -ec 'export PATH=/ql/data/bin:$PATH; exec bash /work/docker/docker-entrypoint.sh')
+    -ec 'export PATH=/ql/data/bin:$PATH; exec bash /work/deploy/docker/docker-entrypoint.sh')
   if [[ "$phase" == corrupt ]]; then
     status=$(timeout 20 docker wait "$cid")
     test "$status" != 0

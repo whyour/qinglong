@@ -19,9 +19,13 @@ if (process.argv.includes('--clean')) {
   // The native npm pack/publish hooks must enforce the same checks as CI:
   // current commit, clean build, lockfile and every output file's checksum.
   // Capture stdout so npm pack --json remains machine-readable.
-  execFileSync(process.execPath, [path.join(root, 'docker/verify-build.cjs')], {
-    cwd: root,
-  });
+  execFileSync(
+    process.execPath,
+    [path.join(root, 'deploy/docker/verify-build.cjs')],
+    {
+      cwd: root,
+    },
+  );
   const bytes = fs.readFileSync(path.join(root, 'pnpm-lock.yaml'));
   fs.rmSync(copy, { force: true });
   fs.writeFileSync(copy, bytes, { flag: 'wx', mode: 0o644 });

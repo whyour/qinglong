@@ -33,7 +33,6 @@ def digest(path):
 
 def paths():
     common = [
-        'docker/docker-entrypoint.sh',
         'shell',
         'sample',
         'tsconfig.json',
@@ -210,8 +209,13 @@ with tempfile.TemporaryDirectory() as td:
                 dst.add(file, arcname='ql/node_modules/' + name, filter=project_file)
             for name in paths():
                 dst.add(args.source / name, arcname='ql/' + name, filter=project_file)
+            # Archives of earlier releases still use the original source layout.
+            recipes = args.source / 'deploy/docker'
+            if not recipes.is_dir():
+                recipes = args.source / 'docker'
+            dst.add(recipes / 'docker-entrypoint.sh', arcname='ql/docker/docker-entrypoint.sh', filter=project_file)
             if args.role == 'rust':
-                dst.add(args.source / 'docker/runtime', arcname='ql/shell', filter=project_file)
+                dst.add(recipes / 'runtime', arcname='ql/shell', filter=project_file)
             dst.add(args.source / '.env.example', arcname='ql/.env', filter=project_file)
             dst.add(args.ui, arcname='ql/static/dist', filter=project_file)
             if args.binary:

@@ -15,7 +15,7 @@ const verifier = path.join(root, 'scripts/verify-runtime-dependencies.cjs');
 
 test('CI uses the pinned production Node, retaining explicit compatibility coverage', () => {
   assert.match(productionNode, /^24\.\d+\.\d+$/);
-  for (const file of ['docker/Dockerfile']) {
+  for (const file of ['deploy/docker/Dockerfile']) {
     const versions = [...read(file).matchAll(/\bnode:(\d+\.\d+\.\d+)-alpine/g)];
     assert.ok(versions.length >= 2, file);
     for (const [, version] of versions)
@@ -29,16 +29,19 @@ test('CI uses the pinned production Node, retaining explicit compatibility cover
     );
   }
   assert.equal(
-    read('docker/install-node-debian.sh').match(/^version=(.*)$/m)[1],
+    read('deploy/docker/install-node-debian.sh').match(/^version=(.*)$/m)[1],
     productionNode,
   );
-  const recipe = read('docker/Dockerfile');
+  const recipe = read('deploy/docker/Dockerfile');
   assert.match(
     recipe,
     /FROM python:\$\{PYTHON_MINOR\}-slim-trixie AS distro-glibc/,
   );
   assert.match(recipe, /ARG PYTHON_MINOR=3\.12/);
-  assert.match(read('docker/rust-candidate.hcl'), /PYTHON_MINOR = "3\.11"/);
+  assert.match(
+    read('deploy/docker/rust-candidate.hcl'),
+    /PYTHON_MINOR = "3\.11"/,
+  );
   for (const name of [
     'validate',
     'rust-candidate',
@@ -94,7 +97,7 @@ test('the release rehearsal runs the same recipe with isolated probes', () => {
   for (const variant of ['candidate', 'python311'])
     assert.ok(build.run.includes('verify-candidate.py ' + variant));
   assert.match(read('server/acceptance/verify-candidate.py'), /--network=none/);
-  for (const file of ['.nvmrc', 'server/**', 'docker/**', 'shell/**'])
+  for (const file of ['.nvmrc', 'server/**', 'deploy/**', 'shell/**'])
     assert.ok(readiness.on.pull_request.paths.includes(file));
 });
 

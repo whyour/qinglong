@@ -1,7 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
-const { collectBuildFiles } = require('../../docker/build-manifest.cjs');
+const { collectBuildFiles } = require('../../deploy/docker/build-manifest.cjs');
 const sourceCommit = 'a'.repeat(40);
 
 function writeManifest(source, staticRoot) {

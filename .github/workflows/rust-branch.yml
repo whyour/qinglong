@@ -61,9 +61,9 @@ jobs:
         run: |
           set -euo pipefail
           test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/rust" --jq .object.sha)" = "$GITHUB_SHA"
-          bash docker/check-release.sh artifacts
+          bash deploy/docker/check-release.sh artifacts
           cmp release-inventory.json verified/release-inventory.json
-          bash docker/release-images.sh rehearse artifacts develop
+          bash deploy/docker/release-images.sh rehearse artifacts develop
       - name: Publish only the two Rust image tags
         env:
           GH_TOKEN: ${{ github.token }}
@@ -121,7 +121,7 @@ jobs:
           name: indexes-${{ github.sha }}
           path: indexes
       - name: Require the preview index exercised by every target
-        run: node docker/verify-release-index.cjs upgrades indexes/current rust
+        run: node deploy/docker/verify-release-index.cjs upgrades indexes/current rust
       - name: Publish only the Rust preview prerelease
         env:
           GH_TOKEN: ${{ github.token }}

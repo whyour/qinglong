@@ -48,7 +48,7 @@ trap cleanup EXIT
 common=(--network none --cpus 1 --memory "${mem}m" --memory-swap "${mem}m" --no-healthcheck --name "$name" --entrypoint bash -v "$PWD:/work:ro" -v "$PWD/extra/node_modules:/ql/static/node_modules:ro" -v "$volume:/ql/data" -e QL_STARTUP_FIXTURE=isolated -e QL_DIR=/ql -e QL_DATA_DIR=/ql/data -e NODE_ENV=production -e QL_CONTAINER=true -e QL_SCHEDULER=system -e TZ=UTC -e BIND_HOST_GRPC=127.0.0.1)
 docker run --rm "${common[@]}" -w /work/base -e NODE_PATH=/work/tools/node_modules:/work/extra/node_modules:/ql/node_modules -e TS_NODE_PROJECT=/work/base/back/tsconfig.json "$image" -ec 'export PATH=/ql/data/bin:$PATH; node -r ts-node/register/transpile-only /work/server/tests/contracts/startup-contract.cjs seed'
 start(){
- cid=$(docker run -d "${common[@]}" -e QL_RUST_STARTUP=1 -e QL_RUST_BIN=/work/build/release/qinglong-server -e QL_RUST_CROND_DIR=/ql/data/spool -v "$PWD/compiled:/ql/static/build:ro" "$image" -ec 'export PATH=/ql/data/bin:$PATH; exec bash /work/docker/docker-entrypoint.sh')
+ cid=$(docker run -d "${common[@]}" -e QL_RUST_STARTUP=1 -e QL_RUST_BIN=/work/build/release/qinglong-server -e QL_RUST_CROND_DIR=/ql/data/spool -v "$PWD/compiled:/ql/static/build:ro" "$image" -ec 'export PATH=/ql/data/bin:$PATH; exec bash /work/deploy/docker/docker-entrypoint.sh')
 }
 probe(){
  docker exec "$cid" node /work/server/tests/contracts/startup-contract.cjs "$1"
@@ -77,7 +77,7 @@ grep -qx 'oom_kill 0' "$tag.second"
 docker rm -f "$cid" >/dev/null
 cid=
 legacy(){
-  cid=$(docker run -d "${common[@]}" "$@" -e QL_RUST_CROND_DIR=/ql/data/spool -v "$PWD/compiled:/ql/static/build:ro" "$image" -ec 'export PATH=/ql/data/bin:$PATH; exec bash /work/docker/docker-entrypoint.sh')
+  cid=$(docker run -d "${common[@]}" "$@" -e QL_RUST_CROND_DIR=/ql/data/spool -v "$PWD/compiled:/ql/static/build:ro" "$image" -ec 'export PATH=/ql/data/bin:$PATH; exec bash /work/deploy/docker/docker-entrypoint.sh')
 }
 rollback(){
   legacy -e QL_RUST_ROLLBACK=1 -e QL_RUST_BIN=/work/build/release/qinglong-server

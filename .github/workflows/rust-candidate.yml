@@ -49,7 +49,7 @@ jobs:
         id: targets
         run: |
           node <<'NODE' >> "$GITHUB_OUTPUT"
-          const matrix = require('./docker/targets.json');
+          const matrix = require('./deploy/docker/targets.json');
           const targets = matrix.include;
           const platforms = require('./scripts/publish-upgrade-bundles.cjs').platforms;
           require('node:assert/strict').deepEqual(targets.map(t => 'linux-' + t.name).sort(), [...platforms].sort());
@@ -148,7 +148,7 @@ jobs:
           install -m755 "$RUNNER_TEMP/native/qinglong-server" "$NATIVE_DIR/"
           cmp "$NATIVE_DIR/qinglong-server" "$RUNNER_TEMP/native/qinglong-server"
           # Serial probes avoid overlapping emulated ARMv7 processes.
-          docker buildx bake -f docker/rust-candidate.hcl candidate upgrade
+          docker buildx bake -f deploy/docker/rust-candidate.hcl candidate upgrade
           docker load -i candidate.tar
           python3 server/acceptance/verify-candidate.py candidate
           if [[ "$TARGET_NAME" == x64-musl ]]; then
@@ -166,7 +166,7 @@ jobs:
           gzip -1 <candidate.tar > candidate/image.tar.gz
           (cd candidate && sha256sum image.tar.gz image.json build.json upgrade/* > SHA256SUMS)
           if [[ "$GITHUB_REF" == refs/heads/master ]]; then
-            docker buildx bake -f docker/rust-candidate.hcl python311
+            docker buildx bake -f deploy/docker/rust-candidate.hcl python311
             docker load -i python311.tar
             mkdir python311
             cp candidate/build.json python311/
@@ -299,12 +299,12 @@ jobs:
           path: artifacts
       - name: Verify channel images and native upgrade checksums
         run: |
-          bash docker/check-release.sh artifacts
+          bash deploy/docker/check-release.sh artifacts
           if [[ "$GITHUB_REF" == refs/heads/master ]]; then
-            bash docker/release-images.sh rehearse artifacts master
+            bash deploy/docker/release-images.sh rehearse artifacts master
           else
-            bash docker/release-images.sh rehearse artifacts develop
-            bash docker/publish-rust-preview.sh rehearse
+            bash deploy/docker/release-images.sh rehearse artifacts develop
+            bash deploy/docker/publish-rust-preview.sh rehearse
           fi
       - uses: actions/upload-artifact@v6
         with:
@@ -333,7 +333,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TARGETS: ${{ needs.static.outputs.matrix }}
           QL_BASELINE_RUN: ${{ vars.QL_BASELINE_RUN }}
-        run: bash docker/select-baseline.sh
+        run: bash deploy/docker/select-baseline.sh
 
   channels:
     needs: [baseline, images]
@@ -379,7 +379,7 @@ jobs:
           node server/acceptance/channel-index.cjs prior indexes/prior "$OLD_SHA" "$OLD_BUILD" installer.cjs
           node server/acceptance/channel-index.cjs current indexes/current "$GITHUB_SHA" "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" installer.cjs
           for branch in develop master; do
-            node docker/verify-release-index.cjs current/verified indexes/current "$branch"
+            node deploy/docker/verify-release-index.cjs current/verified indexes/current "$branch"
             node scripts/stage-upgrade-mirror.cjs current/verified indexes/current "$branch" "$RUNNER_TEMP/upgrade-$branch"
           done
       - uses: actions/upload-artifact@v6
@@ -420,7 +420,7 @@ jobs:
       - name: Pack the verified Linux targets for offline npm installation
         run: |
           set -euo pipefail
-          for name in $(jq -r '.include[].name' docker/targets.json); do
+          for name in $(jq -r '.include[].name' deploy/docker/targets.json); do
             archive="upgrades/qinglong-$GITHUB_SHA-linux-$name.tar.gz"
             digest=$(jq -er '.sha256' "$archive.json")
             node scripts/npm-panel/pack.cjs "$archive" "$digest" npm-candidates

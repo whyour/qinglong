@@ -348,6 +348,8 @@ Many bugs that appear as "backend logic" may involve state stored under `data/`.
 
 ## Docker And Release Files
 
+For current deployment files see [deploy/](../deploy/README.md). The following paths refer to the historical checkout.
+
 - `docker/Dockerfile`
 - `docker/310.Dockerfile`
 - `docker/docker-compose.yml`

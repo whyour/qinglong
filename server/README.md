@@ -2,7 +2,7 @@
 
 容器默认由 `qinglong-server` 作为 PID 1 独立提供 HTTP、鉴权、调度、执行监护与升级。Node.js、TypeScript、Python 和 Bash 用于用户任务。切回旧 Node 面板请先按手册离线排空积压，再换回原镜像或原 npm 安装目录。
 
-[镜像构建与 Python 版本](../docker/README.md) · [离线切换与数据卷注意事项](docs/operations.md)
+[镜像构建与 Python 版本](../deploy/docker/README.md) · [离线切换与数据卷注意事项](docs/operations.md)
 
 ## 从源码开发
 

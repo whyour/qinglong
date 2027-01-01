@@ -90,7 +90,7 @@ test('select the prior complete rust run, never inject preview artifacts into de
   t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
   const repository = { full_name: 'whyour/qinglong' };
   const commit = 'a'.repeat(40);
-  const targets = require('../../docker/targets.json');
+  const targets = require('../../deploy/docker/targets.json');
   const run = {
     head_sha: commit,
     head_branch: 'rust',
@@ -149,7 +149,7 @@ test('select the prior complete rust run, never inject preview artifacts into de
   );
   for (const branch of ['rust', 'develop', 'master']) {
     const output = path.join(temp, branch);
-    const p = spawnSync('bash', ['docker/select-baseline.sh'], {
+    const p = spawnSync('bash', ['deploy/docker/select-baseline.sh'], {
       encoding: 'utf8',
       env: {
         PATH: temp + ':' + process.env.PATH,
@@ -175,7 +175,7 @@ test('select the prior complete rust run, never inject preview artifacts into de
       assert.match(p.stdout, /No complete, successful Rust baseline/);
       assert.equal(fs.existsSync(output), false);
       const production = () =>
-        spawnSync('bash', ['docker/select-baseline.sh'], {
+        spawnSync('bash', ['deploy/docker/select-baseline.sh'], {
           encoding: 'utf8',
           env: {
             PATH: temp + ':' + process.env.PATH,
