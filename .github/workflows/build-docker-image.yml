@@ -168,7 +168,7 @@ jobs:
   # promote a fully verified run from the current head of an official branch.
   promote-images:
     needs: build
-    if: github.repository == 'whyour/qinglong' && github.event_name == 'push' && !github.event.deleted && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master')
+    if: needs.build.outputs.stable == 'true' && github.repository == 'whyour/qinglong' && github.event_name == 'push' && !github.event.deleted && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master')
     permissions:
       contents: read
       packages: write

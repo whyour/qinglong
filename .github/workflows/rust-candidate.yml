@@ -2,6 +2,10 @@ name: Rust candidate images
 
 on:
   workflow_call:
+    outputs:
+      stable:
+        description: Only stable panel versions can replace public channel pointers
+        value: ${{ jobs.static.outputs.stable }}
 
 permissions:
   contents: read
@@ -33,6 +37,7 @@ jobs:
     timeout-minutes: 20
     outputs:
       matrix: ${{ steps.targets.outputs.matrix }}
+      stable: ${{ steps.targets.outputs.stable }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -55,6 +60,13 @@ jobs:
           require('node:assert/strict').deepEqual(targets.map(t => 'linux-' + t.name).sort(), [...platforms].sort());
           targets.sort((a,b) => Number(b.platform==='linux/amd64')-Number(a.platform==='linux/amd64'));
           console.log('matrix=' + JSON.stringify(matrix));
+          const version = require('./package.json').version;
+          require('node:assert/strict').equal(require('js-yaml').load(require('node:fs').readFileSync('version.yaml','utf8')).version, version);
+          const stable = /^(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}$/.test(version);
+          if (!stable && (process.env.GITHUB_REF === 'refs/heads/develop' || process.env.GITHUB_BASE_REF === 'develop')) {
+            throw new Error('Keep the rolling develop version numeric. Test prereleases on an isolated branch.');
+          }
+          console.log('stable=' + stable);
           NODE
       - run: pnpm build:front && node scripts/write-build-info.cjs --ui
       - uses: actions/upload-artifact@v6

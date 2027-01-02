@@ -22,8 +22,8 @@ patchedDependencies:
 
 dependencies:
   cron-parser:
-    specifier: ^5.4.0
-    version: 5.4.0
+    specifier: ^5.10.1
+    version: 5.10.1
   dayjs:
     specifier: ^1.11.13
     version: 1.11.13
@@ -34,8 +34,8 @@ dependencies:
     specifier: 2.3.0
     version: 2.3.0(@types/node@17.0.45)
   js-yaml:
-    specifier: ^4.1.0
-    version: 4.3.2
+    specifier: ^4.3.3
+    version: 4.3.3
   lodash:
     specifier: ^4.18.0
     version: 4.18.0
@@ -2731,7 +2731,7 @@ packages:
       globals: 13.24.0
       ignore: 5.3.2
       import-fresh: 3.3.1
-      js-yaml: 4.3.2
+      js-yaml: 4.3.3
       minimatch: 3.1.5
       strip-json-comments: 3.1.1
     transitivePeerDependencies:
@@ -7867,7 +7867,7 @@ packages:
     dependencies:
       env-paths: 2.2.1
       import-fresh: 3.3.1
-      js-yaml: 4.3.2
+      js-yaml: 4.3.3
       parse-json: 5.2.0
       typescript: 5.2.2
     dev: true
@@ -7928,8 +7928,8 @@ packages:
     resolution: {integrity: sha512-aK6BbWfhf4U/wCcLHKPJl/xa6VkVstRaPywWtMKGwuOLc/wZTyQYuoxgvZnNsBvv7Kg3YTBQYYBCggcviQczuA==}
     dev: true
 
-  /cron-parser@5.4.0:
-    resolution: {integrity: sha512-HxYB8vTvnQFx4dLsZpGRa0uHp6X3qIzS3ZJgJ9v6l/5TJMgeWQbLkR5yiJ5hOxGbc9+jCADDnydIe15ReLZnJA==}
+  /cron-parser@5.10.1:
+    resolution: {integrity: sha512-pKRrRagItwk9rGIStcUyMxFX34x56zoX3KDf9HJ4ttwkXIK1qxK63EvXvEDmlxI9AdPJ+Y7TEKRftRlW5eSS7A==}
     engines: {node: '>=18'}
     dependencies:
       luxon: 3.7.2
@@ -9279,7 +9279,7 @@ packages:
       is-glob: 4.0.3
       is-path-inside: 3.0.3
       js-sdsl: 4.4.2
-      js-yaml: 4.3.2
+      js-yaml: 4.3.3
       json-stable-stringify-without-jsonify: 1.0.1
       levn: 0.4.1
       lodash.merge: 4.6.2
@@ -11027,8 +11027,8 @@ packages:
       esprima: 4.0.1
     dev: true
 
-  /js-yaml@4.3.2:
-    resolution: {integrity: sha512-SFNOvSJ+Dgf/9An904Yx+CgSlIPCkIpao4qo51lpee25TIRejdH3rhR4EZMGoNx3/TP3O+wzWuiTFl4sqbltzA==}
+  /js-yaml@4.3.3:
+    resolution: {integrity: sha512-Ba8qCsNXxvfnGJyExbqwstn5IFwq8XC2HkzWmJasttDy0B+wDPhZ6CfwcSpSUcgjChic8VBPQG0yumFhofT0rQ==}
     hasBin: true
     dependencies:
       argparse: 2.0.1

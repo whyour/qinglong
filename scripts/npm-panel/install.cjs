@@ -17,6 +17,9 @@ async function installNative() {
   const key = targetKey(target);
   const { platforms, ...pin } = metadata.qinglong;
   if (platforms) {
+    if (metadata.private && !process.env.QL_NPM_ARCHIVE) {
+      throw new Error('An offline candidate requires QL_NPM_ARCHIVE');
+    }
     assert.ok(
       Object.hasOwn(platforms, key),
       'Unsupported Linux platform: ' + key,

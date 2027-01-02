@@ -74,11 +74,14 @@ test('only a successful official channel push can promote tested artifacts', () 
             repository === 'whyour/qinglong' &&
             event_name === 'push' &&
             ['refs/heads/develop', 'refs/heads/master'].includes(ref);
-          assert.equal(
-            vm.runInNewContext(promote.if, { github }),
-            allowed,
-            JSON.stringify(github),
-          );
+          for (const stable of ['true', 'false', '']) {
+            const needs = { build: { outputs: { stable } } };
+            assert.equal(
+              vm.runInNewContext(promote.if, { github, needs }),
+              allowed && stable === 'true',
+              JSON.stringify({ github, stable }),
+            );
+          }
         }
       }
     }
@@ -290,4 +293,32 @@ test('development requires only the default images, stable requires both matrice
       );
     }
   }
+});
+
+test('the checked-in panel version can advance the rolling develop channel', () => {
+  const candidate = yaml.load(
+    fs.readFileSync('.github/workflows/rust-candidate.yml', 'utf8'),
+  );
+  const step = candidate.jobs.static.steps.find((s) => s.id === 'targets');
+  const source = step.run.split('\n').slice(1).join('\n').split('\nNODE')[0];
+  const github = {
+    repository: 'whyour/qinglong',
+    ref: 'refs/heads/develop',
+    event_name: 'push',
+    event: { deleted: false },
+  };
+  const result = spawnSync(process.execPath, ['-e', source], {
+    encoding: 'utf8',
+    env: { ...process.env, GITHUB_REF: github.ref },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const stable = result.stdout.match(/^stable=(.*)$/m)?.[1];
+  const needs = { build: { outputs: { stable } } };
+  assert.equal(
+    require('node:vm').runInNewContext(workflow.jobs['promote-images'].if, {
+      github,
+      needs,
+    }),
+    true,
+  );
 });

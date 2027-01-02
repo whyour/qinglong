@@ -78,7 +78,7 @@ jobs:
             echo '::error::Prereleases require develop and an explicit alpha/beta/rc version.'
             exit 1
           fi
-          npm version "$PRERELEASE_VERSION" --no-git-tag-version --ignore-scripts
+          npm version "$PRERELEASE_VERSION" --allow-same-version --no-git-tag-version --ignore-scripts
       - run: npm ci --prefix cli --no-audit --no-fund
       - run: npm run check:cli
       - run: npm run test:cli

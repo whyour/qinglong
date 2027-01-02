@@ -142,11 +142,11 @@
     }
   },
   "dependencies": {
-    "cron-parser": "^5.4.0",
+    "cron-parser": "^5.10.1",
     "dayjs": "^1.11.13",
     "dotenv": "^16.4.6",
     "ip2region": "2.3.0",
-    "js-yaml": "^4.1.0",
+    "js-yaml": "^4.3.3",
     "lodash": "^4.18.0",
     "nodemailer": "^10.1.4",
     "sqlite3": "npm:@whyour/sqlite3@2.0.0",
