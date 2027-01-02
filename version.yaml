@@ -1,7 +1,7 @@
 version: 3.0.0-rc.1
 changeLogLink: https://github.com/whyour/qinglong/blob/codex/rust-3.0.0-rc.1/docs/releases/3.0.0.md
 # Preparation time. Refresh before publishing.
-publishTime: '2027-01-02 23:52:03'
+publishTime: '2027-01-02 23:58:47'
 changeLog: |
   全芯出发 · 3.0.0-rc.1 候选版（尚未正式发布）
   • 面板服务和调度器改用 Rust，保留 JavaScript、TypeScript、Python 和 Shell 脚本支持。任务增量更新，健康检查与常规请求隔离。
