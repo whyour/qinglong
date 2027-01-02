@@ -62,7 +62,11 @@ jobs:
           console.log('matrix=' + JSON.stringify(matrix));
           const version = require('./package.json').version;
           require('node:assert/strict').equal(require('js-yaml').load(require('node:fs').readFileSync('version.yaml','utf8')).version, version);
-          console.log('stable=' + /^\d+\.\d+\.\d+$/.test(version));
+          const stable = /^(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}$/.test(version);
+          if (!stable && (process.env.GITHUB_REF === 'refs/heads/develop' || process.env.GITHUB_BASE_REF === 'develop')) {
+            throw new Error('Keep the rolling develop version numeric. Test prereleases on an isolated branch.');
+          }
+          console.log('stable=' + stable);
           NODE
       - run: pnpm build:front && node scripts/write-build-info.cjs --ui
       - uses: actions/upload-artifact@v6

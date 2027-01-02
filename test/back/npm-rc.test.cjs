@@ -50,7 +50,12 @@ test('multi-platform npm candidates remain private and require an offline archiv
     backendSha256: 'b'.repeat(64),
   };
   write(filename, 'fixture');
-  const pack = (version) => {
+  const pack = (
+    version,
+    ref = 'refs/heads/master',
+    event = 'push',
+    repo = 'whyour/qinglong',
+  ) => {
     const url =
       'https://github.com/whyour/qinglong/releases/download/upgrade-rust-v' +
       version +
@@ -77,18 +82,34 @@ test('multi-platform npm candidates remain private and require an offline archiv
     return spawnSync(
       process.execPath,
       ['scripts/npm-panel/pack.cjs', filename, sha256, 'out', 'index.json'],
-      { cwd: root, encoding: 'utf8' },
+      {
+        cwd: root,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          GITHUB_REF: ref,
+          GITHUB_EVENT_NAME: event,
+          GITHUB_REPOSITORY: repo,
+        },
+      },
     );
   };
-  for (const version of ['3.0.0-rc.0', '3.0.0']) {
-    const result = pack(version);
+  for (const [isPrivate, ...args] of [
+    [true, '3.0.0-rc.0'],
+    [true, '3.0.0', 'refs/heads/develop'],
+    [true, '3.0.0', 'refs/heads/master', 'workflow_dispatch'],
+    [true, '3.0.0', 'refs/heads/master', 'push', 'fork/qinglong'],
+    [false, '3.0.0'],
+  ]) {
+    const [version] = args;
+    const result = pack(...args);
     assert.equal(result.status, 0, result.stderr);
     execFileSync('tar', ['-xzf', result.stdout.trim()], { cwd: root });
     const manifest = JSON.parse(
       fs.readFileSync(path.join(root, 'package/package.json')),
     );
     assert.equal(manifest.version, version);
-    assert.equal(!!manifest.private, version.includes('-rc.'));
+    assert.equal(!!manifest.private, isPrivate);
     if (manifest.private) {
       const install = spawnSync(process.execPath, ['package/install.cjs'], {
         cwd: root,

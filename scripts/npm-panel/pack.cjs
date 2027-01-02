@@ -126,7 +126,13 @@ function packNative(archive, expected, output, index) {
     };
     if (index) {
       // RC archives are for offline rehearsal only. Keep npm's publish guard.
-      if (!version.includes('-')) delete metadata.private;
+      if (
+        !version.includes('-') &&
+        process.env.GITHUB_REPOSITORY === 'whyour/qinglong' &&
+        process.env.GITHUB_EVENT_NAME === 'push' &&
+        process.env.GITHUB_REF === 'refs/heads/master'
+      )
+        delete metadata.private;
       metadata.version = version;
       metadata.repository = require('../../package.json').repository;
       metadata.description = require('../../package.json').description;

@@ -1,9 +1,9 @@
-version: 3.0.0-rc.0
+version: 3.0.0
 changeLogLink: https://github.com/whyour/qinglong/blob/develop/docs/releases/3.0.0.md
 # Preparation time. Refresh before publishing.
 publishTime: '2027-01-01 20:44:12'
 changeLog: |
-  全芯出发 · 3.0.0 候选版（仅供隔离验证）
+  全芯出发 · 3.0.0 开发版（尚未正式发布）
   • 面板服务和调度器改用 Rust，保留 JavaScript、TypeScript、Python 和 Shell 脚本支持。任务增量更新，健康检查与常规请求隔离。
   • 从 2.25 升级请先停服备份，再更换 Docker 镜像或安装到独立 npm 目录。回切前须排空积压，详见迁移说明。
 
