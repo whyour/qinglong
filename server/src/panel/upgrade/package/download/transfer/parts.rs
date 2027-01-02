@@ -12,7 +12,7 @@ use std::{
 
 // A 1 MiB range cannot complete on an 8 KiB/s link in a 120s slice.
 const CHUNK: u64 = 512 << 10;
-const WIDTH: usize = 3;
+const WIDTH: usize = 6;
 
 const INVALID: &str = "升级包分段响应不匹配，已停止下载";
 const TIMEOUT: &str = "下载超时，已保留完整分段，请重试";
@@ -83,17 +83,19 @@ impl Window {
     fn observe(&mut self, bytes: u64, elapsed: Duration, interrupted: bool) {
         let rate = bytes.saturating_mul(1000) / (elapsed.as_millis() as u64).max(1);
         let regression = self.width > 1 && rate < self.previous_rate / 2;
+        let growing = self.width > 1 && rate > self.previous_rate + self.previous_rate / 10;
         self.previous_rate = rate;
         if interrupted || regression {
             self.width = 1;
             self.clean = 0;
             return;
         }
-        // Allow two streams on a steady slow link. Only probe a third
-        // when both workers are well above the per-range time budget.
+        // Per-connection caps can keep every stream below 32 KiB/s.
+        // Probe a second stream after two clean batches on slow links,
+        // but stop scaling if aggregate throughput has flattened.
         self.clean = self.clean.saturating_add(1);
         let fast = rate >= 32 * 1024 * self.width as u64;
-        if fast || (self.width == 1 && self.clean >= 2) {
+        if fast || growing || (self.width == 1 && self.clean >= 2) {
             self.width = (self.width + 1).min(WIDTH);
             self.clean = 0;
         }
@@ -105,6 +107,22 @@ struct Package<'a> {
     cache: &'a Path,
     size: u64,
     until: Instant,
+}
+
+// Probe only below 32 KiB/s. The eight-second budget requires the
+// replica to deliver a full range at least twice as fast.
+// A fast concurrent batch must not be mistaken for a slow single stream.
+fn slow_primary(bytes: u64, elapsed: Duration) -> bool {
+    bytes >= CHUNK && elapsed >= Duration::from_secs(16 * bytes.div_ceil(CHUNK))
+}
+
+#[test]
+fn probe_slow_primary() {
+    assert!(!slow_primary(0, Duration::from_secs(60)));
+    assert!(!slow_primary(CHUNK, Duration::from_secs(15)));
+    assert!(slow_primary(CHUNK, Duration::from_secs(16)));
+    assert!(!slow_primary(2 * CHUNK, Duration::from_secs(20)));
+    assert!(slow_primary(2 * CHUNK, Duration::from_secs(32)));
 }
 
 impl Package<'_> {
@@ -253,6 +271,7 @@ impl Package<'_> {
         // supply the entire bound archive itself, even after a source switch.
         let mut mirror = super::mirrors::segments(self.url, self.cache, fallback.is_some());
         let mut alternate: Option<String> = None;
+        let mut probed = false;
         let mut missing = std::collections::VecDeque::new();
         let mut done = 0;
         for start in (0..self.size).step_by(CHUNK as usize) {
@@ -333,6 +352,30 @@ impl Package<'_> {
             if whole {
                 return Ok(Some(alternate.unwrap_or_else(|| self.url.to_owned())));
             }
+            // A per-connection cap can be slow without ever stalling. Try
+            // one missing full range on the pinned replica, not a HEAD or
+            // duplicate download. Keep the primary if the probe fails.
+            let elapsed = started.elapsed();
+            if !probed && !retry && alternate.is_none() && slow_primary(received, elapsed)
+                && let Some(url) = mirror.as_deref()
+                && let Some(part) = missing.front()
+                && part.prefix.is_none() && self.length(part.start) == CHUNK
+            {
+                probed = true;
+                let mut probe = Segment { start: part.start, prefix: None, stalls: 0 };
+                let replica = Package {
+                    url,
+                    until: self.until.min(Instant::now() + Duration::from_secs(8)),
+                    ..*self
+                };
+                if let Ok(Transfer::Complete) = replica.range(&mut probe) {
+                    missing.pop_front();
+                    done += CHUNK;
+                    job.progress(done, self.size)?;
+                    alternate = mirror.take();
+                    eprintln!("Slow upgrade source, continuing via GitLab packages");
+                }
+            }
             // One isolated reset is common under parallel load. Shrink the
             // window and retry just the missing suffix before spending a
             // mirror or an anonymous API request. Never retry a bad digest.
@@ -371,7 +414,7 @@ impl Package<'_> {
                     part.stalls = 0;
                 }
             }
-            window.observe(received, started.elapsed(), retry);
+            window.observe(received, elapsed, retry);
         }
         Ok(None)
     }
@@ -525,11 +568,15 @@ fn concurrency_recovers_gradually_and_shrinks_on_loss_or_throughput_collapse() {
     w.observe(CHUNK, slow, false);
     assert_eq!(w.width, 2);
     w.observe(CHUNK * 2, slow, false);
-    assert_eq!(w.width, 2);
-    w.observe(CHUNK * 2, fast, false);
     assert_eq!(w.width, 3);
-    w.observe(CHUNK * 3, fast, false);
+    w.observe(CHUNK * 2, slow, false);
     assert_eq!(w.width, 3);
+    w.observe(CHUNK * 2, slow, false);
+    assert_eq!(w.width, 3);
+    for width in 3..=WIDTH {
+        w.observe(CHUNK * width as u64, fast, false);
+        assert_eq!(w.width, (width + 1).min(WIDTH));
+    }
     w.observe(CHUNK * 3, slow, false);
     assert_eq!(w.width, 1);
     w.observe(CHUNK, fast, false);

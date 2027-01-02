@@ -1,6 +1,6 @@
 //! Persistent scheduler ownership, including direct replacement by an older image.
 use super::{Result, Task, durable, now, spool::Spool};
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::{
     collections::BTreeSet,
     env,
@@ -254,6 +254,43 @@ fn resume_cold(tx: &Transaction, path: &Path, offline: bool) -> Result<()> {
     Ok(())
 }
 
+// A fresh Debian container has no Alpine spool. Only discard the image's
+// built-in periodic jobs, never user commands or an unsettled publication.
+fn detach_alpine_spool(db: &Connection) -> Result<()> {
+    let external: Option<String> = db
+        .query_row(
+            "SELECT external FROM RustCronProduction
+             WHERE id=1 AND directory='/etc/crontabs' AND pending IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(text) = external else {
+        return Ok(());
+    };
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<_> = line.split_ascii_whitespace().collect();
+        if !matches!(
+            fields.as_slice(),
+            ["*/15", "*", "*", "*", "*", "run-parts", "/etc/periodic/15min"]
+                | ["0", "*", "*", "*", "*", "run-parts", "/etc/periodic/hourly"]
+                | ["0", "2", "*", "*", "*", "run-parts", "/etc/periodic/daily"]
+                | ["0", "3", "*", "*", "6", "run-parts", "/etc/periodic/weekly"]
+                | ["0", "5", "1", "*", "*", "run-parts", "/etc/periodic/monthly"]
+        ) {
+            return Err("cannot detach Alpine crond with external jobs".into());
+        }
+    }
+    db.execute(
+        "UPDATE RustCronProduction SET directory='',original=NULL,external='',installed=NULL WHERE id=1",
+        [],
+    )?;
+    Ok(())
+}
+
 pub(super) fn withdraw(
     db: &Connection,
     path: &Path,
@@ -279,6 +316,9 @@ pub(super) fn withdraw(
     if tx.query_row("SELECT EXISTS(SELECT 1 FROM RustCronProduction)", [], |r| {
         r.get::<_, bool>(0)
     })? {
+        if spool.is_none() && env::var("QL_RUST_AUTO_CROND").as_deref() == Ok("0") {
+            detach_alpine_spool(&tx)?;
+        }
         // An older Alpine preview defaulted to the internal timer. Only an
         // automatic first adoption may attach a spool to such a volume.
         if let Some(system) = spool
@@ -605,6 +645,25 @@ mod cold_tests {
     }
 
     const LEGACY: &str = "INSERT INTO CronTriggers(id,cron_id,source,owner,state,observed_at) VALUES(hex(randomblob(16)),1,'system','legacy','queued',1)";
+
+    #[test]
+    fn default_spool_only() -> Result<()> {
+        let db = database()?;
+        db.execute("UPDATE RustCronProduction SET directory='/custom',installed='old'", [])?;
+        detach_alpine_spool(&db)?;
+        db.execute("UPDATE RustCronProduction SET directory='/etc/crontabs',pending='writing' WHERE directory='/custom'", [])?;
+        detach_alpine_spool(&db)?;
+        db.execute("UPDATE RustCronProduction SET pending=NULL,external='0 2 * * * run-parts /etc/periodic/daily && custom'", [])?;
+        assert!(detach_alpine_spool(&db).is_err());
+        db.execute("UPDATE RustCronProduction SET external='# default\n0 2 * * * run-parts /etc/periodic/daily' WHERE installed='old'", [])?;
+        detach_alpine_spool(&db)?;
+        assert!(db.query_row(
+            "SELECT directory='' AND installed IS NULL AND external='' FROM RustCronProduction",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?);
+        Ok(())
+    }
 
     #[test]
     fn recover_external_edits_for_either_side_of_rename() -> Result<()> {
