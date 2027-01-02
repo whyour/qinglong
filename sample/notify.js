@@ -407,10 +407,11 @@ function pushDeerNotify(text, desp) {
     const { DEER_KEY, DEER_URL } = push_config;
     if (DEER_KEY) {
       // PushDeer 建议对消息内容进行 urlencode
-      desp = encodeURI(desp);
       const options = {
         url: DEER_URL || `https://api2.pushdeer.com/message/push`,
-        body: `pushkey=${DEER_KEY}&text=${text}&desp=${desp}&type=markdown`,
+        body: `pushkey=${DEER_KEY}&text=${encodeURIComponent(
+          text,
+        )}&desp=${encodeURIComponent(desp)}&type=markdown`,
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
         },
@@ -456,10 +457,10 @@ function chatNotify(text, desp) {
     const { CHAT_URL, CHAT_TOKEN } = push_config;
     if (CHAT_URL && CHAT_TOKEN) {
       // 对消息内容进行 urlencode
-      desp = encodeURI(desp);
+      const payload = JSON.stringify({ text: `${text}\n${desp}` });
       const options = {
         url: `${CHAT_URL}${CHAT_TOKEN}`,
-        body: `payload={"text":"${text}\n${desp}"}`,
+        body: `payload=${encodeURIComponent(payload)}`,
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
         },
@@ -911,7 +912,9 @@ function iGotNotify(text, desp, params = {}) {
       }
       const options = {
         url: `https://push.hellyw.com/${IGOT_PUSH_KEY.toLowerCase()}`,
-        body: `title=${text}&content=${desp}&${querystring.stringify(params)}`,
+        body: `title=${encodeURIComponent(text)}&content=${encodeURIComponent(
+          desp,
+        )}&${querystring.stringify(params)}`,
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
         },
@@ -1351,7 +1354,9 @@ function qmsgNotify(text, desp) {
     if (QMSG_KEY && QMSG_TYPE) {
       const options = {
         url: `https://qmsg.zendee.cn/${QMSG_TYPE}/${QMSG_KEY}`,
-        body: `msg=${text}\n\n${desp.replace('----', '-')}`,
+        body: `msg=${encodeURIComponent(
+          `${text}\n\n${desp.replace('----', '-')}`,
+        )}`,
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
         },

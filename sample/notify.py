@@ -314,7 +314,8 @@ def go_cqhttp(title: str, content: str) -> Optional[bool]:
         return
     print("go-cqhttp 服务启动")
 
-    url = f'{push_config.get("GOBOT_URL")}?access_token={push_config.get("GOBOT_TOKEN")}&{push_config.get("GOBOT_QQ")}&message=标题:{title}\n内容:{content}'
+    message = urllib.parse.quote(f"标题:{title}\n内容:{content}")
+    url = f'{push_config.get("GOBOT_URL")}?access_token={push_config.get("GOBOT_TOKEN")}&{push_config.get("GOBOT_QQ")}&message={message}'
     response = requests.get(url, timeout=REQUEST_TIMEOUT).json()
 
     if response["status"] == "ok":
@@ -461,7 +462,7 @@ def chat(title: str, content: str) -> Optional[bool]:
     if not push_config.get("CHAT_URL") or not push_config.get("CHAT_TOKEN"):
         return
     print("chat 服务启动")
-    data = "payload=" + json.dumps({"text": title + "\n" + content})
+    data = {"payload": json.dumps({"text": title + "\n" + content})}
     url = push_config.get("CHAT_URL") + push_config.get("CHAT_TOKEN")
     response = requests.post(url, data=data, timeout=REQUEST_TIMEOUT)
 
