@@ -13,9 +13,6 @@ entry=$1
 shift
 root=$(cd "$(dirname "$0")" && pwd -P)
 export QL_DIR="$root/runtime" QL_CONTAINER=false QL_RUST_PANEL=1
-if [[ -z $QL_BRANCH ]] && grep -Eq '^version: [0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$' "$QL_DIR/version.yaml"; then
-  export QL_BRANCH=rc
-fi
 export QL_RUST_BIN="$QL_DIR/static/build/qinglong-runtime-shadow"
 if (( $(printf %s "$QL_DIR/.ql-maintenance/api.sock" | wc -c) >= 108 )); then
   startup_error "请缩短 npm 安装路径，以免超过 Linux 套接字路径限制" "Use a shorter npm prefix for the Linux socket paths."
@@ -30,6 +27,10 @@ while IFS= read -r -d '' item; do
 done < <(node "$root/environment.cjs" "$entry")
 [[ $ready == true ]] || startup_error '加载 npm 配置失败，请检查数据目录和 .env' 'Failed to load npm settings. Check the data directory and .env'
 unset item
+# Use the candidate channel only when neither the host nor .env chose one.
+if [[ -z $QL_BRANCH ]] && grep -Eq '^version: [0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$' "$QL_DIR/version.yaml"; then
+  export QL_BRANCH=rc
+fi
 export PNPM_HOME="${PNPM_HOME:-$QL_DATA_DIR/dep_cache/node}"
 export PATH="$QL_DIR/bin:$PATH:$PNPM_HOME"
 export NODE_PATH="$QL_DIR/node_modules:${NODE_PATH:-/usr/local/bin:/usr/local/lib/node_modules:$PNPM_HOME/global/5/node_modules}"

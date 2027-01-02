@@ -134,7 +134,8 @@ function packNative(archive, expected, output, index) {
         /^\d+\.\d+\.\d+-rc\.(0|[1-9]\d*)$/.test(version) &&
         process.env.GITHUB_EVENT_NAME === 'workflow_dispatch' &&
         process.env.GITHUB_REF === 'refs/heads/codex/rust-' + version &&
-        process.env.GITHUB_WORKFLOW === 'Release isolated RC';
+        process.env.QL_PUBLISH_RC === 'true' &&
+        process.env.GITHUB_SHA === sourceCommit;
       if (process.env.GITHUB_REPOSITORY === 'whyour/qinglong' && (stable || rc))
         delete metadata.private;
       metadata.version = version;

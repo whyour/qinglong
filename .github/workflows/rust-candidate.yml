@@ -2,6 +2,10 @@ name: Rust candidate images
 
 on:
   workflow_call:
+    inputs:
+      publish_rc:
+        type: boolean
+        default: false
     outputs:
       stable:
         description: Only stable panel versions can replace public channel pointers
@@ -95,6 +99,33 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
+
+  rc-cli-analysis:
+    needs: static
+    if: needs.static.outputs.channel == 'rc'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: javascript-typescript
+          build-mode: none
+      - uses: github/codeql-action/analyze@v4
+        with:
+          upload: never
+          output: rc-analysis
+      - name: Check CLI upgrade logging without replacing default CodeQL results
+        run: |
+          set -euo pipefail
+          jq -se '
+            [.[].runs[]] as $runs |
+            any($runs[].tool | (.driver, .extensions[]?) | .rules[]?; .id=="js/clear-text-logging") and
+            ([$runs[].results[]? | select(.ruleId=="js/clear-text-logging") |
+              .locations[]?.physicalLocation.artifactLocation.uri |
+              select(endswith("upgradeArtifacts.cjs"))] | length == 0)
+          ' rc-analysis/*.sarif
 
   images:
     needs: static
@@ -418,6 +449,8 @@ jobs:
           retention-days: 7
 
   npm-candidates:
+    env:
+      QL_PUBLISH_RC: ${{ inputs.publish_rc }}
     needs: channels
     runs-on: ubuntu-latest
     timeout-minutes: 15

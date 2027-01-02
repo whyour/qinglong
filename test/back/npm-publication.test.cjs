@@ -370,7 +370,21 @@ test('RC is a separate manual promotion of the reviewed revision only', () => {
   const rc = yaml.load(
     fs.readFileSync('.github/workflows/release-rc.yml', 'utf8'),
   );
-  assert.deepEqual(Object.keys(rc.on), ['workflow_dispatch']);
+  assert.deepEqual(Object.keys(rc.on), ['workflow_call']);
+  const review = yaml.load(
+    fs.readFileSync('.github/workflows/release-readiness.yml', 'utf8'),
+  );
+  assert.equal(
+    review.jobs['release-rc'].uses,
+    './.github/workflows/release-rc.yml',
+  );
+  assert.equal(review.on.workflow_dispatch.inputs.rc_commit.default, '');
+  assert.equal(review.on.workflow_dispatch.inputs.rc_version.default, '');
+  assert.equal(rc.jobs.build.with.publish_rc, true);
+  assert.match(
+    review.jobs['release-rc'].if,
+    /github.event_name == 'workflow_dispatch'/,
+  );
   const { guard, build } = rc.jobs;
   assert.equal(build.needs, 'guard');
   assert.equal(build.uses, './.github/workflows/rust-candidate.yml');

@@ -1,6 +1,11 @@
 name: Release isolated RC
 on:
-  workflow_dispatch:
+  workflow_call:
+    secrets:
+      DOCKER_USERNAME:
+        required: true
+      DOCKER_PASSWORD:
+        required: true
     inputs:
       version:
         description: Exact RC version to publish
@@ -35,6 +40,8 @@ jobs:
   build:
     needs: guard
     uses: ./.github/workflows/rust-candidate.yml
+    with:
+      publish_rc: true
 
   promote-images:
     needs: build

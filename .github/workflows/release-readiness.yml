@@ -37,6 +37,15 @@ on:
       - 'test/back/node-runtime-probe.test.cjs'
       - 'test/back/release-runtime-alignment.test.cjs'
   workflow_dispatch:
+    inputs:
+      rc_version:
+        description: Leave empty for validation. To publish an RC enter its exact version.
+        type: string
+        default: ''
+      rc_commit:
+        description: Leave empty for validation. To publish enter the reviewed full commit SHA.
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -44,12 +53,28 @@ permissions:
 
 concurrency:
   group: release-readiness-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  release-rc:
+    needs: recipe
+    if: github.event_name == 'workflow_dispatch' && inputs.rc_version != '' && inputs.rc_commit != '' && github.repository == 'whyour/qinglong' && github.sha == inputs.rc_commit && github.ref == format('refs/heads/codex/rust-{0}', inputs.rc_version)
+    uses: ./.github/workflows/release-rc.yml
+    permissions:
+      contents: write
+      packages: write
+      actions: read
+      id-token: write
+    with:
+      version: ${{ inputs.rc_version }}
+      commit: ${{ inputs.rc_commit }}
+    secrets:
+      DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+      DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+
   # The experiment push already builds and exercises the full matrix for that SHA.
   images:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'codex/rust-')
+    if: (github.event_name == 'workflow_dispatch' && !inputs.rc_version && !inputs.rc_commit) || github.event_name == 'pull_request' && ( github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'codex/rust-'))
     uses: ./.github/workflows/rust-candidate.yml
     permissions:
       contents: read
