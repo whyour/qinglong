@@ -142,8 +142,12 @@ mkdir -p "$dir_config/.rust-scheduler" "$dir_db" || exit 1
 
 # Match the original Alpine default. Only Rust admits tasks, crond sends hints.
 unset QL_RUST_AUTO_CROND
-if [[ -z ${QL_SCHEDULER:-} ]] && command -v crond >/dev/null; then
-  export QL_SCHEDULER=system QL_RUST_AUTO_CROND=1
+if [[ -z ${QL_SCHEDULER:-} ]]; then
+  if command -v crond >/dev/null; then
+    export QL_SCHEDULER=system QL_RUST_AUTO_CROND=1
+  elif [[ -f /etc/debian_version && -z ${QL_RUST_CROND_DIR:-} ]]; then
+    export QL_RUST_AUTO_CROND=0
+  fi
 fi
 if [[ ${QL_SCHEDULER:-} == system ]]; then
   export QL_RUST_CROND_DIR="${QL_RUST_CROND_DIR:-$(readlink -f /etc/crontabs)}"
