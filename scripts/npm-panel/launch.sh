@@ -14,10 +14,14 @@ shift
 root=$(cd "$(dirname "$0")" && pwd -P)
 export QL_DIR="$root/runtime" QL_CONTAINER=false QL_RUST_PANEL=1
 export QL_RUST_BIN="$QL_DIR/static/build/qinglong-runtime-shadow"
+if [[ ! -x $QL_RUST_BIN ]]; then
+  startup_error \
+    "缺少运行时。若 npm 12 拦截了安装脚本，请在安装目录核对版本后执行 npm install-scripts approve @whyour/qinglong && npm rebuild @whyour/qinglong。若下载失败，请检查网络或设置 QL_NPM_ARCHIVE 后重新安装。" \
+    "Missing runtime. If npm 12 blocked installation, verify the version in the install directory and run npm install-scripts approve @whyour/qinglong && npm rebuild @whyour/qinglong. If the download failed, check connectivity or set QL_NPM_ARCHIVE and reinstall."
+fi
 if (( $(printf %s "$QL_DIR/.ql-maintenance/api.sock" | wc -c) >= 108 )); then
   startup_error "请缩短 npm 安装路径，以免超过 Linux 套接字路径限制" "Use a shorter npm prefix for the Linux socket paths."
 fi
-[[ -x $QL_RUST_BIN ]] || { startup_error "缺少运行时，请启用安装脚本并重新安装 npm 包" "Missing runtime. Install the npm archive with lifecycle scripts enabled."; }
 
 # A failing process substitution would otherwise silently select default paths.
 ready=false

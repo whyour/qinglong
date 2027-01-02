@@ -103,6 +103,8 @@ Keep standalone Compose files in their original directory. For scripts that refe
 
 On Linux, run `npm install @whyour/qinglong` in an empty directory for the stable release. Check the [system requirements](README-NODE.md) first and follow the instructions for the version you installed.
 
+For 3.x on npm 12, check `npm install-scripts ls` in the installation directory. If blocked, verify the package and version, then run `npm install-scripts approve @whyour/qinglong && npm rebuild @whyour/qinglong`.
+
 - **Through 2.25.x**, follow the [Node setup guide](README-NODE.md#legacy) to configure `QL_DIR`, `QL_DATA_DIR`, and system services.
 - **Once 3.0 ships**, start a fresh Rust installation with `./node_modules/.bin/qinglong` from the installation directory. Data defaults to `$HOME/ql/data`. For upgrades, use a new installation directory and keep the old one for rollback.
 

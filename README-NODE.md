@@ -27,6 +27,20 @@
 
 使用专用普通用户和短的、可写的独立 npm 前缀。需要 Linux、Bash、Node（遵循归档的 Node 和 libc 最低版本）、npm、Python 3（含 sqlite3）、jq、curl 和常用系统命令。脚本按需准备 pnpm、ts-node、Python 依赖及 Git 等。保留现有的绝对路径 `PNPM_HOME`、`NODE_PATH`、`PYTHON_VENV_DIR`、时区和代理配置。旧安装里的相对 venv 先改成外部绝对路径。候选包不安装系统软件，不修改主机服务。
 
+### npm 12 安装脚本授权
+
+npm 12 默认可能拦截青龙的 `postinstall`。即使显示添加包成功，也要检查是否存在运行时。在安装前缀目录中执行下列命令。若使用了 `--prefix "$CANDIDATE"`，先进入 `"$CANDIDATE"`。如果脚本已执行且运行时就绪，请跳过授权和重建。
+
+```sh
+npm install-scripts ls
+# 核对包来源、版本和 postinstall 后，仅授权本次安装的青龙
+npm install-scripts approve @whyour/qinglong
+npm rebuild @whyour/qinglong --foreground-scripts
+test -x node_modules/@whyour/qinglong/runtime/static/build/qinglong-runtime-shadow
+```
+
+授权记录保存在安装前缀的 `package.json`。换版本或新建前缀时需重新核对。离线安装时，重建仍需保留前面设置的 `QL_NPM_ARCHIVE`。升级前确认运行时就绪，再停服切换。
+
 ### 新装
 
 3.0 发布后，在空目录执行以下命令。数据默认保存在 `$HOME/ql/data`，如需自定义，启动前设置以 `/data` 结尾的绝对路径 `QL_DATA_DIR`，确保父目录存在。不要将数据放入 node_modules。重启、升级和回切时请使用相同用户和数据目录。

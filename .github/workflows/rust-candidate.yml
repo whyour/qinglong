@@ -487,6 +487,23 @@ jobs:
           fi
           cd npm-candidates
           sha256sum *.tgz > SHA256SUMS
+      - name: Verify scoped npm 12 approval and rebuild
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/npm12" --ignore-scripts --no-audit --no-fund npm@12.2.3
+          npm12="$RUNNER_TEMP/npm12/node_modules/.bin/npm"
+          export QL_NPM_ARCHIVE="$PWD/upgrades/qinglong-$GITHUB_SHA-linux-x64-glibc.tar.gz"
+          package=("$PWD"/npm-panel/*.tgz)
+          mkdir "$RUNNER_TEMP/approval"
+          cd "$RUNNER_TEMP/approval"
+          "$npm12" install --offline --no-audit --no-fund "${package[0]}"
+          binary=node_modules/@whyour/qinglong/runtime/static/build/qinglong-runtime-shadow
+          test ! -e "$binary"
+          if QL_LANG=en node_modules/.bin/qinglong 2> startup.log; then exit 1; fi
+          grep -F 'npm install-scripts approve @whyour/qinglong' startup.log
+          "$npm12" install-scripts approve @whyour/qinglong --offline
+          "$npm12" rebuild @whyour/qinglong --offline --foreground-scripts
+          test -x "$binary"
       - uses: actions/upload-artifact@v6
         with:
           name: qinglong-npm-${{ github.sha }}
