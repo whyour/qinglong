@@ -423,3 +423,42 @@ test('RC is a separate manual promotion of the reviewed revision only', () => {
     /--tag latest|publish artifacts develop|publish artifacts master/,
   );
 });
+
+test('rehearsal reads only tags produced for that channel', () => {
+  const candidate = yaml.load(
+    fs.readFileSync('.github/workflows/rust-candidate.yml', 'utf8'),
+  );
+  const source = candidate.jobs['verify-release'].steps.find((step) =>
+    step.run?.includes('check-release.sh'),
+  ).run;
+  const check = 'deploy/docker/check-release.sh artifacts';
+  const images = 'deploy/docker/release-images.sh rehearse artifacts ';
+  const preview = 'deploy/docker/publish-rust-preview.sh rehearse';
+  for (const [branch, version, expected] of [
+    ['codex/rust-3.0.0-rc.1', '3.0.0-rc.1', [images + 'rc']],
+    ['codex/rust-check', '3.0.0', [images + 'develop', preview]],
+    ['develop', '3.0.0', [images + 'develop', preview]],
+    ['master', '3.0.0', [images + 'master']],
+  ]) {
+    const result = spawnSync(
+      'bash',
+      ['-ec', 'bash() { echo "$*"; }\njq() { echo "$VERSION"; }\n' + source],
+      {
+        encoding: 'utf8',
+        env: { GITHUB_REF: 'refs/heads/' + branch, VERSION: version },
+      },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(result.stdout.trim().split('\n'), [check, ...expected]);
+  }
+});
+
+test('npm applies the RC default only after reading .env', () => {
+  const source = fs.readFileSync('scripts/npm-panel/launch.sh', 'utf8');
+  assert.ok(source.includes('node "$root/environment.cjs"'));
+  assert.ok(
+    source.indexOf('export QL_BRANCH=rc') >
+      source.indexOf('node "$root/environment.cjs"'),
+  );
+  assert.match(source, /if \[\[ -z \$QL_BRANCH \]\] && grep -Eq/);
+});

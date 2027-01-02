@@ -347,12 +347,10 @@ jobs:
           bash deploy/docker/check-release.sh artifacts
           if [[ "$GITHUB_REF" == refs/heads/master ]]; then
             bash deploy/docker/release-images.sh rehearse artifacts master
+          elif [[ "$GITHUB_REF" == refs/heads/codex/rust-* && $(jq -r .version package.json) == *-rc.* ]]; then
+            bash deploy/docker/release-images.sh rehearse artifacts rc
           else
-            if [[ "$GITHUB_REF" == refs/heads/codex/rust-* && $(jq -r .version package.json) == *-rc.* ]]; then
-              bash deploy/docker/release-images.sh rehearse artifacts rc
-            else
-              bash deploy/docker/release-images.sh rehearse artifacts develop
-            fi
+            bash deploy/docker/release-images.sh rehearse artifacts develop
             bash deploy/docker/publish-rust-preview.sh rehearse
           fi
       - uses: actions/upload-artifact@v6
