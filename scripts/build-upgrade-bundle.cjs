@@ -55,6 +55,25 @@ async function checkScriptModules(source) {
   }
 }
 
+// Match the Debian 12 sysroot in check-linux-targets.py. The image
+// packaging the files can be newer than both native payloads.
+async function minimumGlibc(source, staticRoot) {
+  let minor = 36;
+  for (const file of [
+    path.join(staticRoot, 'build/qinglong-runtime-shadow'),
+    path.join(source, 'node_modules/sqlite3/lib/node_sqlite3.node'),
+  ]) {
+    const elf = await fs.readFile(file);
+    assert.equal(elf.readUInt32BE(0), 0x7f454c46);
+    const versions = [
+      ...elf.toString('latin1').matchAll(/GLIBC_2\.(\d+)(?:\.\d+)?\x00/g),
+    ];
+    assert.ok(versions.length, 'Missing glibc symbol versions in ' + file);
+    for (const match of versions) minor = Math.max(minor, Number(match[1]));
+  }
+  return '2.' + minor;
+}
+
 async function buildBundle(root, output) {
   root = path.resolve(root);
   output = path.resolve(output);
@@ -109,7 +128,10 @@ async function buildBundle(root, output) {
         platform: target.platform,
         arch: target.arch,
         libc: target.libc,
-        libcMinimum: target.libcVersion,
+        libcMinimum:
+          target.libc === 'glibc'
+            ? await minimumGlibc(source, staticRoot)
+            : target.libcVersion,
         endianness: target.endianness,
         armFloatAbi: target.armFloatAbi,
       },
@@ -205,7 +227,12 @@ async function buildBundle(root, output) {
     await fs.rm(workspace, { recursive: true, force: true });
   }
 }
-module.exports = { buildBundle, normalizeModes, checkScriptModules };
+module.exports = {
+  minimumGlibc,
+  buildBundle,
+  normalizeModes,
+  checkScriptModules,
+};
 if (require.main === module)
   buildBundle(process.argv[2] || '/ql', process.argv[3] || '/out').catch(
     (e) => {
