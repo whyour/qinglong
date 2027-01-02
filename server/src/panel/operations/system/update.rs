@@ -101,7 +101,7 @@ async fn check(admin: &Admin) -> Option<Value> {
         .ok()?;
     // Rolling builds bind the version and commit to the same index used for
     // download. The stable changelog can lag or lead either channel.
-    if matches!(release::release_branch(), "rust" | "develop") {
+    if matches!(release::release_branch(), "rust" | "develop" | "rc") {
         return checked_preview(&current, preview().await?);
     }
     let output = Command::new("curl")

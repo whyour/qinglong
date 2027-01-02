@@ -27,6 +27,10 @@ while IFS= read -r -d '' item; do
 done < <(node "$root/environment.cjs" "$entry")
 [[ $ready == true ]] || startup_error '加载 npm 配置失败，请检查数据目录和 .env' 'Failed to load npm settings. Check the data directory and .env'
 unset item
+# Use the candidate channel only when neither the host nor .env chose one.
+if [[ -z $QL_BRANCH ]] && grep -Eq '^version: [0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$' "$QL_DIR/version.yaml"; then
+  export QL_BRANCH=rc
+fi
 export PNPM_HOME="${PNPM_HOME:-$QL_DATA_DIR/dep_cache/node}"
 export PATH="$QL_DIR/bin:$PATH:$PNPM_HOME"
 export NODE_PATH="$QL_DIR/node_modules:${NODE_PATH:-/usr/local/bin:/usr/local/lib/node_modules:$PNPM_HOME/global/5/node_modules}"

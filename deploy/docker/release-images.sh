@@ -4,17 +4,25 @@
 set -euo pipefail
 mode=${1:?check, rehearse or publish}
 root=${2:?verified artifact directory}
-branch=${3:?develop or master}
+branch=${3:?develop, master or rc}
 [[ $mode == check || $mode == rehearse || $mode == publish ]]
-[[ $branch == develop || $branch == master ]]
+[[ $branch == develop || $branch == master || $branch == rc ]]
 [[ $GITHUB_SHA =~ ^[a-f0-9]{40}$ ]]
 version=$(jq -er '.version' package.json)
 [[ $version == "$(awk '$1=="version:" {print $2; exit}' version.yaml)" ]]
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]
+source_branch=$branch
+if [[ $branch == rc ]]; then
+  [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+-rc\.(0|[1-9][0-9]*)$ ]]
+  source_branch="codex/rust-$version"
+fi
 if [[ $mode == publish ]]; then
-  [[ $GITHUB_REPOSITORY == whyour/qinglong && $GITHUB_REF == refs/heads/"$branch" ]]
+  if [[ $branch == rc ]]; then
+    [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]
+  fi
+  [[ $GITHUB_REPOSITORY == whyour/qinglong && $GITHUB_REF == refs/heads/"$source_branch" ]]
   [[ $GITHUB_EVENT_NAME == push || $GITHUB_EVENT_NAME == workflow_dispatch ]]
-  [[ $branch == develop || $version != *-* ]]
+  [[ $branch == rc || $version != *-* ]]
 fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -26,7 +34,10 @@ for role in "${roles[@]}"; do
   if [[ $role == python311 ]]; then suffix=-311; tag=ql-rust-py311; fi
   for libc in musl glibc; do
     group=$role-$libc
-    if [[ $branch == develop ]]; then
+    if [[ $branch == rc ]]; then
+      tags=(rc)
+      if [[ $libc == glibc ]]; then tags=(debian-rc); fi
+    elif [[ $branch == develop ]]; then
       tags=(develop)
       if [[ $libc == glibc ]]; then tags=(debian-dev); fi
     else
@@ -97,7 +108,7 @@ for plan in "$work"/*.plan; do
     jq -s 'map({digest,platform})|sort_by(.digest)' "${descriptors[@]}" >"$work/expected"
     while read -r alias; do
       if [[ $mode == publish ]]; then
-        [[ $(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$branch" --jq .object.sha) == "$GITHUB_SHA" ]]
+        [[ $(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$source_branch" --jq .object.sha) == "$GITHUB_SHA" ]]
       fi
       docker buildx imagetools create "${args[@]}" --tag "$repo:$alias"
       docker buildx imagetools inspect --raw "$repo:$alias" |

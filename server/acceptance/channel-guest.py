@@ -116,7 +116,7 @@ def check_versions():
     # Serve both real HTTPS destinations only inside the private network namespace.
     # The fixture never changes curl flags, trust on the host, or production URLs.
     version = root / "version.yaml"
-    if branch == "develop":
+    if branch in ("develop", "rc"):
         if not forward:
             return check_develop_versions()
         # The older binary may still require matching stable metadata on
@@ -325,7 +325,23 @@ assert api("system")["version"] == initial["version"]
 history = [check_runtime(initial, 1)]
 bootstrap = os.environ.get("QL_CHANNEL_BOOTSTRAP") == "1"
 assert not bootstrap or branch == "rust"
-sequence = ("current",) if bootstrap or forward or preview_version_change else ("prior", "current", "prior")
+# The stable channel must never advertise a prerelease. When both builds
+# are RCs, only the rolling channels perform the actual binary transitions.
+stable_refusal = branch == "master" and "-" in indexes["current"]["version"].split("+")[0]
+if stable_refusal:
+    for label, index in indexes.items():
+        if "-" not in index["version"].split("+")[0]:
+            continue
+        routes[index_path] = root / (label + ".json")
+        (root / "version.yaml").write_text("version: " + index["version"] + "\n")
+        before = len(requests)
+        assert check_status(token) == (200, 400)
+        assert requests[before:] == ["/version.yaml"]
+        assert not Path("/ql/.rust-releases/active.json").exists()
+    assert api("health")["build"]["instanceId"] == history[0]["instanceId"]
+    sequence = ()
+else:
+    sequence = ("current",) if bootstrap or forward or preview_version_change else ("prior", "current", "prior")
 for count, label in enumerate(sequence, start=2):
     index = indexes[label]
     entry = index["packages"][target]
@@ -382,7 +398,7 @@ for count, label in enumerate(sequence, start=2):
     history.append(after)
     if branch == "develop" and forward:
         checks.extend(check_develop_versions())
-if forward or preview_version_change:
+if not stable_refusal and (forward or preview_version_change):
     assert api("system")["version"] == indexes["current"]["version"]
     routes[index_path] = root / "prior.json"
     (root / "version.yaml").write_text("version: " + indexes["prior"]["version"] + "\n")
@@ -407,4 +423,4 @@ with receipts() as db:
     assert db.execute("SELECT count(*) FROM CronTriggers WHERE cron_id=?", (cron_id,)).fetchone() == (len(sequence) + 1,)
 server.shutdown()
 print(json.dumps(dict(target=target, branch=branch, isolated=True, history=history,
-                      requests=requests, ranges=ranges, driftRejected=True, downgradeRejected=forward, updateChecks=checks, executions=len(sequence) + 1, bootstrap=bootstrap, integrity="ok")))
+                      requests=requests, ranges=ranges, driftRejected=True, downgradeRejected=forward and not stable_refusal, prereleaseRejected=stable_refusal, updateChecks=checks, executions=len(sequence) + 1, bootstrap=bootstrap, integrity="ok")))

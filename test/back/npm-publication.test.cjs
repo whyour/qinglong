@@ -295,30 +295,170 @@ test('development requires only the default images, stable requires both matrice
   }
 });
 
-test('the checked-in panel version can advance the rolling develop channel', () => {
+test('rolling develop stays numeric while RC builds remain isolated', () => {
   const candidate = yaml.load(
     fs.readFileSync('.github/workflows/rust-candidate.yml', 'utf8'),
   );
   const step = candidate.jobs.static.steps.find((s) => s.id === 'targets');
   const source = step.run.split('\n').slice(1).join('\n').split('\nNODE')[0];
-  const github = {
-    repository: 'whyour/qinglong',
-    ref: 'refs/heads/develop',
-    event_name: 'push',
-    event: { deleted: false },
+  const run = (branch, version, base = '') => {
+    const result = spawnSync(process.execPath, ['-e', source], {
+      cwd: version ? fixture : process.cwd(),
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        GITHUB_REF: 'refs/heads/' + branch,
+        GITHUB_BASE_REF: base,
+        NODE_PATH: path.resolve('node_modules'),
+      },
+    });
+    return result;
   };
-  const result = spawnSync(process.execPath, ['-e', source], {
-    encoding: 'utf8',
-    env: { ...process.env, GITHUB_REF: github.ref },
-  });
-  assert.equal(result.status, 0, result.stderr);
-  const stable = result.stdout.match(/^stable=(.*)$/m)?.[1];
-  const needs = { build: { outputs: { stable } } };
-  assert.equal(
-    require('node:vm').runInNewContext(workflow.jobs['promote-images'].if, {
-      github,
-      needs,
-    }),
-    true,
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'ql-version-'));
+  try {
+    for (const name of ['deploy', 'scripts'])
+      fs.symlinkSync(path.resolve(name), path.join(fixture, name), 'dir');
+    const actual = run('codex/rust-check');
+    assert.equal(actual.status, 0, actual.stderr);
+    for (const version of ['3.0.0', '3.0.0-rc.1']) {
+      fs.writeFileSync(
+        path.join(fixture, 'package.json'),
+        JSON.stringify({ version }),
+      );
+      fs.writeFileSync(
+        path.join(fixture, 'version.yaml'),
+        'version: ' + version + '\n',
+      );
+      for (const branch of ['develop', 'master', 'codex/rust-3.0-rc1']) {
+        const github = {
+          repository: 'whyour/qinglong',
+          ref: 'refs/heads/' + branch,
+          event_name: 'push',
+          event: { deleted: false },
+        };
+        const result = run(branch, version);
+        if (branch === 'develop' && version.includes('-')) {
+          assert.match(
+            result.stderr,
+            /Keep the rolling develop version numeric/,
+          );
+          assert.match(
+            run('topic', version, 'develop').stderr,
+            /Keep the rolling develop version numeric/,
+          );
+          continue;
+        }
+        assert.equal(result.status, 0, result.stderr);
+        const stable = result.stdout.match(/^stable=(.*)$/m)?.[1];
+        assert.equal(stable, String(!version.includes('-')));
+        const needs = { build: { outputs: { stable } } };
+        assert.equal(
+          require('node:vm').runInNewContext(
+            workflow.jobs['promote-images'].if,
+            { github, needs },
+          ),
+          !version.includes('-') && ['develop', 'master'].includes(branch),
+        );
+      }
+    }
+  } finally {
+    fs.rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test('RC is a separate manual promotion of the reviewed revision only', () => {
+  const rc = yaml.load(
+    fs.readFileSync('.github/workflows/release-rc.yml', 'utf8'),
   );
+  assert.deepEqual(Object.keys(rc.on), ['workflow_call']);
+  const review = yaml.load(
+    fs.readFileSync('.github/workflows/release-readiness.yml', 'utf8'),
+  );
+  assert.equal(
+    review.jobs['release-rc'].uses,
+    './.github/workflows/release-rc.yml',
+  );
+  assert.equal(review.on.workflow_dispatch.inputs.rc_commit.default, '');
+  assert.equal(review.on.workflow_dispatch.inputs.rc_version.default, '');
+  assert.equal(rc.jobs.build.with.publish_rc, true);
+  assert.match(
+    review.jobs['release-rc'].if,
+    /github.event_name == 'workflow_dispatch'/,
+  );
+  const { guard, build } = rc.jobs;
+  assert.equal(build.needs, 'guard');
+  assert.equal(build.uses, './.github/workflows/rust-candidate.yml');
+  const inputs = { version: '3.0.0-rc.1', commit: 'a'.repeat(40) };
+  const allowed = (overrides = {}) =>
+    require('node:vm').runInNewContext(guard.if, {
+      inputs,
+      github: {
+        repository: 'whyour/qinglong',
+        event_name: 'workflow_dispatch',
+        ref: 'refs/heads/codex/rust-' + inputs.version,
+        sha: inputs.commit,
+        ...overrides,
+      },
+      format: (value, arg) => value.replace('{0}', arg),
+    });
+  assert.ok(allowed());
+  for (const overrides of [
+    { event_name: 'push' },
+    { ref: 'refs/heads/develop' },
+    { ref: 'refs/heads/master' },
+    { sha: 'b'.repeat(40) },
+    { repository: 'fork/qinglong' },
+  ])
+    assert.ok(!allowed(overrides));
+  for (const name of [
+    'promote-images',
+    'publish-upgrade-bundles',
+    'publish-panel-npm',
+  ])
+    assert.equal(rc.jobs[name].environment, 'rc');
+  const scripts = JSON.stringify(rc.jobs);
+  assert.match(scripts, /--tag rc /);
+  assert.doesNotMatch(
+    scripts,
+    /--tag latest|publish artifacts develop|publish artifacts master/,
+  );
+});
+
+test('rehearsal reads only tags produced for that channel', () => {
+  const candidate = yaml.load(
+    fs.readFileSync('.github/workflows/rust-candidate.yml', 'utf8'),
+  );
+  const source = candidate.jobs['verify-release'].steps.find((step) =>
+    step.run?.includes('check-release.sh'),
+  ).run;
+  const check = 'deploy/docker/check-release.sh artifacts';
+  const images = 'deploy/docker/release-images.sh rehearse artifacts ';
+  const preview = 'deploy/docker/publish-rust-preview.sh rehearse';
+  for (const [branch, version, expected] of [
+    ['codex/rust-3.0.0-rc.1', '3.0.0-rc.1', [images + 'rc']],
+    ['codex/rust-check', '3.0.0', [images + 'develop', preview]],
+    ['develop', '3.0.0', [images + 'develop', preview]],
+    ['master', '3.0.0', [images + 'master']],
+  ]) {
+    const result = spawnSync(
+      'bash',
+      ['-ec', 'bash() { echo "$*"; }\njq() { echo "$VERSION"; }\n' + source],
+      {
+        encoding: 'utf8',
+        env: { GITHUB_REF: 'refs/heads/' + branch, VERSION: version },
+      },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(result.stdout.trim().split('\n'), [check, ...expected]);
+  }
+});
+
+test('npm applies the RC default only after reading .env', () => {
+  const source = fs.readFileSync('scripts/npm-panel/launch.sh', 'utf8');
+  assert.ok(source.includes('node "$root/environment.cjs"'));
+  assert.ok(
+    source.indexOf('export QL_BRANCH=rc') >
+      source.indexOf('node "$root/environment.cjs"'),
+  );
+  assert.match(source, /if \[\[ -z \$QL_BRANCH \]\] && grep -Eq/);
 });

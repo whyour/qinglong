@@ -61,7 +61,7 @@ assert labels["org.opencontainers.image.revision"] == labels["ql.ui.revision"] =
 assert labels["ql.role"] == "rust" and "QL_RUST_PANEL=1" in config["Env"]
 assert labels["ql.python"] == python
 branch = os.environ["SOURCE_BRANCH"]
-if branch not in ("master", "rust"):
+if branch not in ("master", "rust", "rc"):
     branch = "develop"
 assert "QL_BRANCH=" + branch in config["Env"]
 assert config["Healthcheck"]["Test"] == ["CMD", binary, "--healthcheck"]
