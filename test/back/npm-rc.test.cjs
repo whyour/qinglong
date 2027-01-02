@@ -20,6 +20,7 @@ test('multi-platform npm candidates remain private and require an offline archiv
   for (const file of [
     'scripts/npm-panel/pack.cjs',
     'scripts/npm-panel/install.cjs',
+    'scripts/npm-panel/download.cjs',
   ])
     write(file, fs.readFileSync(file, 'utf8'));
   for (const file of [

@@ -10,6 +10,7 @@ const {
   sha256,
 } = require('./platformBundle.cjs');
 const { restoreEnvironment } = require('./install-package.cjs');
+const { downloadArchive } = require('./download.cjs');
 const metadata = require('./package.json');
 
 async function installNative() {
@@ -34,28 +35,7 @@ async function installNative() {
       archive = process.env.QL_NPM_ARCHIVE || path.join(stage, 'download');
       assert.ok(path.isAbsolute(archive), 'QL_NPM_ARCHIVE must be absolute');
       if (!process.env.QL_NPM_ARCHIVE) {
-        execFileSync('curl', [
-          '--disable',
-          '--fail',
-          '--silent',
-          '--show-error',
-          '--location',
-          '--proto',
-          '=https',
-          '--proto-redir',
-          '=https',
-          '--connect-timeout',
-          '15',
-          '--max-time',
-          '600',
-          '--retry',
-          '2',
-          '--max-filesize',
-          String(pin.size),
-          '--output',
-          archive,
-          pin.url,
-        ]);
+        await downloadArchive(pin, archive);
       }
       const stat = await fs.stat(archive);
       assert.ok(
