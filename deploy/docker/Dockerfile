@@ -8,8 +8,9 @@ ENV PATH=/opt/node-global/bin:$PATH
 WORKDIR /tmp/build
 COPY package.json .npmrc pnpm-lock.yaml ./
 COPY patches/ patches/
-RUN npm i -g pnpm@8.3.1 ts-node typescript@5 && \
-    pnpm install --prod --frozen-lockfile --ignore-scripts && \
+# Only the frozen v6 lockfile needs pnpm 8. Ship pnpm 10 for user scripts.
+RUN npm i -g pnpm@10.34.11 ts-node typescript@5 && \
+    npm exec --yes --package=pnpm@8.3.1 -- pnpm install --prod --frozen-lockfile --ignore-scripts && \
     mkdir -p /scripts/ip2region/data && \
     cp -RL node_modules/undici node_modules/nodemailer /scripts/ && \
     cp -L node_modules/ip2region/data/ip2region.db node_modules/ip2region/data/ipv6wry.db /scripts/ip2region/data/
@@ -148,6 +149,7 @@ COPY shell/ shell/
 COPY deploy/docker/runtime/ shell/
 COPY sample/ sample/
 COPY tsconfig.json version.yaml package.json pnpm-lock.yaml LICENSE ./
+RUN sed -i 's/"packageManager": "pnpm@8.3.1"/"packageManager": "pnpm@10.34.11"/' package.json
 COPY --from=rustbin --chmod=0755 /qinglong-server bin/qinglong-server
 RUN --network=none set -eu; \
     chmod +x shell/*.sh; ln -s qinglong-server bin/qinglong-runtime-shadow; \

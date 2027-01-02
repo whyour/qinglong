@@ -1,0 +1,161 @@
+name: Release isolated RC
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact RC version to publish
+        type: string
+        required: true
+      commit:
+        description: Full reviewed source SHA
+        type: string
+        required: true
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: isolated-rc
+  cancel-in-progress: false
+jobs:
+  guard:
+    if: github.repository == 'whyour/qinglong' && github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/codex/rust-{0}', inputs.version) && github.sha == inputs.commit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Require a matching candidate and exact source revision
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+-rc\.(0|[1-9][0-9]*)$ ]]
+          test "$VERSION" = "$(jq -er .version package.json)"
+          test "$GITHUB_SHA" = "$(git rev-parse HEAD)"
+  build:
+    needs: guard
+    uses: ./.github/workflows/rust-candidate.yml
+
+  promote-images:
+    needs: build
+    environment: rc
+    permissions:
+      contents: read
+      packages: write
+    # Use the same Docker image store as the candidate archive rehearsal.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: rust-*-${{ github.sha }}
+          path: artifacts
+      - uses: actions/download-artifact@v7
+        with:
+          name: release-inventory-${{ github.sha }}
+          path: verified
+      - name: Check the same-run inventory before logging in
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$GITHUB_REF_NAME" --jq .object.sha)" = "$GITHUB_SHA"
+          bash deploy/docker/check-release.sh artifacts
+          cmp release-inventory.json verified/release-inventory.json
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Promote the verified Alpine and Debian archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash deploy/docker/release-images.sh publish artifacts rc
+
+  publish-upgrade-bundles:
+    needs: promote-images
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: rc
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+        with:
+          version: '8.3.1'
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: '.nvmrc'
+      - run: pnpm install --prod --frozen-lockfile --ignore-scripts
+      - uses: actions/download-artifact@v7
+        with:
+          name: release-upgrades-${{ github.sha }}
+          path: upgrades
+      - uses: actions/download-artifact@v7
+        with:
+          name: indexes-${{ github.sha }}
+          path: indexes
+      - name: Require the exact installer and 11 packages from the transition tests
+        run: node deploy/docker/verify-release-index.cjs upgrades indexes/current rc
+      - name: Update the Rust channel after verified uploads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/publish-upgrade-bundles.cjs upgrades "$GITHUB_SHA" "$GITHUB_REPOSITORY" rc indexes/current
+
+  publish-panel-npm:
+    needs: publish-upgrade-bundles
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: rc
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: '.nvmrc'
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: qinglong-npm-${{ github.sha }}
+          path: npm-panel
+      - name: Publish the exact verified RC package with npm trusted publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd npm-panel
+          sha256sum -c SHA256SUMS
+          version=$(jq -er '.version' ../package.json)
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+-rc\.(0|[1-9][0-9]*)$ ]]
+          archive="./whyour-qinglong-$version.tgz"
+          test "$(sha256sum "${archive#./}")" = "$(cat SHA256SUMS)"
+          tar -xOf "$archive" package/package.json | jq -e --arg version "$version" --arg commit "$GITHUB_SHA" '
+            .name=="@whyour/qinglong" and .version==$version and .qinglong.version==$version and
+            .qinglong.sourceCommit==$commit and (.qinglong.platforms|length)==11 and (.private|not)' >/dev/null
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+          if npm view "@whyour/qinglong@$version" version --json --registry=https://registry.npmjs.org >version.json 2>err; then
+            jq -e --arg version "$version" '.==$version' version.json
+            echo "::notice::Preserving immutable npm version $version on rebuild."
+          elif jq -e '.error.code=="E404"' version.json >/dev/null; then
+            npm publish "$archive" --ignore-scripts --access public --tag rc --registry=https://registry.npmjs.org
+          else
+            cat err >&2
+            exit 1
+          fi

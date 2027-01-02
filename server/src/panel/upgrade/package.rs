@@ -106,6 +106,7 @@ pub(crate) fn release_branch() -> &'static str {
     match env::var("QL_BRANCH").as_deref() {
         Ok("develop" | "debian-dev") => "develop",
         Ok("rust") => "rust",
+        Ok("rc" | "debian-rc") => "rc",
         _ => "master",
     }
 }

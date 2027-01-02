@@ -89,11 +89,12 @@ impl Window {
             self.clean = 0;
             return;
         }
-        // Allow two streams on a steady slow link. Only probe a third
-        // when both workers are well above the per-range time budget.
+        // A slow per-connection cap can hide spare bandwidth. Probe a
+        // third stream only after repeated clean, adequately paced batches.
         self.clean = self.clean.saturating_add(1);
         let fast = rate >= 32 * 1024 * self.width as u64;
-        if fast || (self.width == 1 && self.clean >= 2) {
+        let steady = self.clean >= 2 && (self.width == 1 || rate >= 12 * 1024 * self.width as u64);
+        if fast || steady {
             self.width = (self.width + 1).min(WIDTH);
             self.clean = 0;
         }
@@ -526,7 +527,9 @@ fn concurrency_recovers_gradually_and_shrinks_on_loss_or_throughput_collapse() {
     assert_eq!(w.width, 2);
     w.observe(CHUNK * 2, slow, false);
     assert_eq!(w.width, 2);
-    w.observe(CHUNK * 2, fast, false);
+    w.observe(CHUNK * 2, slow, false);
+    assert_eq!(w.width, 2);
+    w.observe(CHUNK * 2, Duration::from_secs(32), false);
     assert_eq!(w.width, 3);
     w.observe(CHUNK * 3, fast, false);
     assert_eq!(w.width, 3);

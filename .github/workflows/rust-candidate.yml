@@ -38,6 +38,7 @@ jobs:
     outputs:
       matrix: ${{ steps.targets.outputs.matrix }}
       stable: ${{ steps.targets.outputs.stable }}
+      channel: ${{ steps.targets.outputs.channel }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -67,6 +68,7 @@ jobs:
             throw new Error('Keep the rolling develop version numeric. Test prereleases on an isolated branch.');
           }
           console.log('stable=' + stable);
+          if (/^\d+\.\d+\.\d+-rc\.(0|[1-9]\d*)$/.test(version) && process.env.GITHUB_REF.startsWith('refs/heads/codex/rust-')) console.log('channel=rc');
           NODE
       - run: pnpm build:front && node scripts/write-build-info.cjs --ui
       - uses: actions/upload-artifact@v6
@@ -105,7 +107,7 @@ jobs:
       PLATFORM: ${{ matrix.platform }}
       TARGET_NAME: ${{ matrix.name }}
       LIBC: ${{ matrix.libc }}
-      SOURCE_BRANCH: ${{ github.ref_name }}
+      SOURCE_BRANCH: ${{ needs.static.outputs.channel || github.ref_name }}
       SOURCE_COMMIT: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v6
@@ -315,7 +317,11 @@ jobs:
           if [[ "$GITHUB_REF" == refs/heads/master ]]; then
             bash deploy/docker/release-images.sh rehearse artifacts master
           else
-            bash deploy/docker/release-images.sh rehearse artifacts develop
+            if [[ "$GITHUB_REF" == refs/heads/codex/rust-* && $(jq -r .version package.json) == *-rc.* ]]; then
+              bash deploy/docker/release-images.sh rehearse artifacts rc
+            else
+              bash deploy/docker/release-images.sh rehearse artifacts develop
+            fi
             bash deploy/docker/publish-rust-preview.sh rehearse
           fi
       - uses: actions/upload-artifact@v6
@@ -394,6 +400,9 @@ jobs:
             node deploy/docker/verify-release-index.cjs current/verified indexes/current "$branch"
             node scripts/stage-upgrade-mirror.cjs current/verified indexes/current "$branch" "$RUNNER_TEMP/upgrade-$branch"
           done
+          if [[ -f indexes/current/rc.json && "$GITHUB_REF" == refs/heads/codex/rust-* ]]; then
+            node deploy/docker/verify-release-index.cjs current/verified indexes/current rc
+          fi
       - uses: actions/upload-artifact@v6
         with:
           name: release-upgrades-${{ github.sha }}
