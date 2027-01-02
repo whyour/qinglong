@@ -91,6 +91,49 @@ const ack = async (action, sub, method = 'PUT', expectedBody) => {
 };
 const activate = (locator) => (mobile ? locator.tap() : locator.click());
 async function swipe(x, y, dx, dy) {
+  // CDP dispatchTouchEvent leaves screenX at zero in headless Chromium.
+  // Tabs track screen coordinates. Keep native input for vertical scrolling.
+  if (dx) {
+    await p.evaluate(
+      async ({ x, y, dx, dy }) => {
+        const target = document.elementFromPoint(x, y);
+        if (!target) throw Error('Swipe starts outside the viewport');
+        const send = (type, clientX, clientY) => {
+          const touch = new Touch({
+            identifier: 1,
+            target,
+            clientX,
+            clientY,
+            screenX: window.screenX + clientX,
+            screenY: window.screenY + clientY,
+            pageX: window.scrollX + clientX,
+            pageY: window.scrollY + clientY,
+          });
+          const active = type === 'touchend' ? [] : [touch];
+          target.dispatchEvent(
+            new TouchEvent(type, {
+              bubbles: true,
+              cancelable: true,
+              composed: true,
+              touches: active,
+              targetTouches: active,
+              changedTouches: [touch],
+            }),
+          );
+        };
+        send('touchstart', x, y);
+        for (let k = 1; k <= 8; k++) {
+          await new Promise((resolve) => setTimeout(resolve, 36));
+          // Ease out to finish the drag without flinging past the target.
+          const progress = 1 - (1 - k / 8) ** 2;
+          send('touchmove', x + dx * progress, y + dy * progress);
+        }
+        send('touchend', x + dx, y + dy);
+      },
+      { x, y, dx, dy },
+    );
+    return;
+  }
   const cd = await ctx.newCDPSession(p);
   try {
     await cd.send('Input.dispatchTouchEvent', {

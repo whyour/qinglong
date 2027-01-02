@@ -116,8 +116,9 @@ try:
         target = ready(transfer.stdout.strip(), old)
         after = json.loads(guest(target, login + check))
         print(json.dumps({"original":old, "rust":rust, "scheduler":mode, "legacy":after}), flush=True)
+        # The drain parks Rust. Starting the legacy scheduler then claims ownership.
         assert after == dict(rows=[[hold[0],"unknown","restart",None,0],[waiting[0],"finished",None,0,1]],
-                             marks=["hold-start","waiting-start","waiting-end"],phase="parked")
+                             marks=["hold-start","waiting-start","waiting-end"],phase="legacy"), after
         docker("stop", "-t", "12", target)
         resumed = panel(rust)
         time.sleep(3)

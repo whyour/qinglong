@@ -750,7 +750,9 @@ export async function suite(env) {
       await tab('客户端 IP');
       await pane().getByText('固定多层', { exact: true }).tap();
       await pane().getByRole('spinbutton').waitFor();
-      await pane().getByRole('rowheader', { name: 'Socket 地址' }).waitFor();
+      await pane()
+        .getByRole('cell', { name: 'Socket 地址', exact: true })
+        .waitFor();
       await ack(
         () => readyButton('重新诊断', pane()).tap(),
         '/api/system/client-ip/diagnose',
