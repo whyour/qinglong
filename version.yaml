@@ -1,16 +1,17 @@
-version: 3.0.0
-changeLogLink: https://github.com/whyour/qinglong/blob/develop/docs/releases/3.0.0.md
-# Preparation time. Refresh before publishing.
-publishTime: '2027-01-01 20:44:12'
+version: 3.0.0-rc.2
+changeLogLink: https://github.com/whyour/qinglong/blob/codex/rust-3.0.0-rc.2/docs/releases/3.0.0.md
+publishTime: '2027-01-03 03:16:22'
 changeLog: |
-  全芯出发 · 3.0.0 开发版（尚未正式发布）
+  全芯出发 · 3.0.0-rc.2 候选版（尚未正式发布）
+  • RC2 修复 npm 安装下载中断，支持分段续传和 GitHub 下载入口故障恢复。npm 12 用户请按安装说明授权青龙的安装脚本。
   • 面板服务和调度器改用 Rust，保留 JavaScript、TypeScript、Python 和 Shell 脚本支持。任务增量更新，健康检查与常规请求隔离。
   • 从 2.25 升级请先停服备份，再更换 Docker 镜像或安装到独立 npm 目录。回切前须排空积压，详见迁移说明。
 
   任务与面板
   • 修复任务视图多标签包含和排除、表格选择与布局、批量提交超时误报。补齐中英文系统日志，新增 MeowPush 通知。
+  • 修复部分通知渠道遇到 &、加号和换行时正文截断或格式错误的问题。
   • 修复 Demo 启动、只读接口与语言偏好，改进非 root 和历史挂载兼容性。
 
   升级与安全
-  • 原生升级包支持 GitHub、GitLab 切换和断点续传。校验目标版本，拦截意外降级。
+  • RC 通过 GitHub 分发原生升级包，支持断点续传。校验目标版本，拦截意外降级。
   • 隔离脚本与日志状态，更新 Rust 鉴权及随机数依赖。

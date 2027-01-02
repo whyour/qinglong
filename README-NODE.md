@@ -17,9 +17,9 @@
 
 ## Rust 安装
 
-在独立目录运行 `npm i @whyour/qinglong@rc` 可试用已发布的候选版。开发分支沿用 `3.0.0` 版本号，npm 的 `rc` 标签不会随开发分支更新。安装 CI 生成的私有多平台包时，须将 `QL_NPM_ARCHIVE` 指向匹配的本地归档。切换 npm 安装仍会拒绝降级和同版本不同内容的替换。
+本候选版为 `3.0.0-rc.2`，请使用隔离数据副本验证。开发分支的 `3.0.0` 版本号更高，请勿从开发版降级。公开发布前请使用同一提交的 CI 产物，npm 的 `rc` 标签可能指向旧版。安装 CI 生成的私有多平台包时，须将 `QL_NPM_ARCHIVE` 指向匹配的本地归档。切换 npm 安装仍会拒绝降级和同版本不同内容的替换。
 
-正式版发布后，在全新前缀安装指定版本。Linux 的 CPU 和 libc 由安装脚本识别。npm 包固定对应的 GitHub Release 归档和校验值，安装时只下载本平台文件。网络受限时可以设置 `QL_NPM_ARCHIVE` 为同一构建的本地归档绝对路径，仍会核对长度和摘要。不要配置 `--ignore-scripts`。
+本候选版发布后，在全新前缀安装指定版本。Linux 的 CPU 和 libc 由安装脚本识别。npm 包固定对应的 GitHub Release 归档和校验值，安装时只下载本平台文件。网络受限时可以设置 `QL_NPM_ARCHIVE` 为同一构建的本地归档绝对路径，仍会核对长度和摘要。不要配置 `--ignore-scripts`。
 
 **下载中断时**，请先保留原服务和数据目录。已发布的 `3.0.0-rc.1` 使用整包下载，可通过上面的 `QL_NPM_ARCHIVE` 离线安装。支持分段下载的安装器会在可写的 npm 缓存中保留已完成的分段。使用同一用户、同一缓存和相同的包版本重新执行安装命令即可续传。若服务器不支持分段，安装器会改为整包下载。
 
@@ -43,10 +43,11 @@ test -x node_modules/@whyour/qinglong/runtime/static/build/qinglong-runtime-shad
 
 ### 新装
 
-3.0 发布后，在空目录执行以下命令。数据默认保存在 `$HOME/ql/data`，如需自定义，启动前设置以 `/data` 结尾的绝对路径 `QL_DATA_DIR`，确保父目录存在。不要将数据放入 node_modules。重启、升级和回切时请使用相同用户和数据目录。
+3.0.0-rc.2 发布后，在空目录执行以下命令。数据默认保存在 `$HOME/ql/data`，如需自定义，启动前设置以 `/data` 结尾的绝对路径 `QL_DATA_DIR`，确保父目录存在。不要将数据放入 node_modules。重启、升级和回切时请使用相同用户和数据目录。
 
 ```sh
-npm i @whyour/qinglong
+npm i @whyour/qinglong@3.0.0-rc.2
+# npm 12 若拦截安装脚本，请先按上节授权并重建
 ./node_modules/.bin/qinglong
 ```
 
@@ -62,7 +63,7 @@ npm i @whyour/qinglong
 export HOME_QL="$HOME/ql"
 export QL_DATA_DIR="/srv/qinglong/data"  # 换成原有外部数据目录
 CANDIDATE="$HOME_QL/r1"
-npm install --prefix "$CANDIDATE" @whyour/qinglong@3.0.0
+npm install --prefix "$CANDIDATE" @whyour/qinglong@3.0.0-rc.2
 NEW="$CANDIDATE/node_modules/@whyour/qinglong"
 test -x "$NEW/runtime/static/build/qinglong-runtime-shadow"
 ```
