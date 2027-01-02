@@ -10,7 +10,7 @@ use std::{
     process::Command,
 };
 
-const SHELL_DIGEST: &str = "b824f7d4ed128ed29a659a7f609d8697662f698910551c54e0b61a1ad40665a2";
+const SHELL_DIGEST: &str = "81038a25db8267c94ec03a1246b576442e4f816a819dcd7f003b07b3354fd7b6";
 const SHELL: &[&str] = &[
     "/ql/shell/task.sh",
     "/ql/shell/share.sh",
@@ -75,7 +75,7 @@ fn verified(paths: &[&str], expected: &str) -> Option<()> {
     (data_encoding::HEXLOWER.encode(hash.finish().as_ref()) == expected).then_some(())
 }
 
-// Hash once outside SQLite transactions. These are the same pnpm 8.3.1
+// Hash once outside SQLite transactions. These are the same pnpm 10.34.11
 // release inputs checked in node_path_cache.sh. Recheck metadata per run.
 pub(crate) fn bundle() -> Option<String> {
     if env::var("QL_RUST_DIRECT").as_deref() == Ok("0")
@@ -90,11 +90,11 @@ pub(crate) fn bundle() -> Option<String> {
     verified(SHELL, SHELL_DIGEST)?;
     verified(
         &[CLI],
-        "9ca301bb679237f0263ce3e965d1709d2744f10011cf1feb50db58ac5ad34e97",
+        "b276da51dc8ca5b0d3ee3371695b50fc8b3244b281b091c63a3f082a88dadeb9",
     )?;
     verified(
         &[DIST],
-        "35ea5695fc1fc5e238c2597e734455d1ef6f980965cec73e08d5f2ba01bb2424",
+        "82725b26b506c05fd95d400e21e4078775a1fedb9782a350491c0e48767ee8bf",
     )?;
     (stamp()? == initial).then_some(initial)
 }

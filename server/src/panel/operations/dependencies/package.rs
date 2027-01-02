@@ -127,8 +127,17 @@ pub(super) fn installed(kind: i64, name: &str, out: &str) -> bool {
     match kind {
         0 => {
             let (base, version) = node_version(name);
-            out.lines()
-                .any(|line| line.split_whitespace().next() == Some(base) && line.contains(version))
+            out.lines().any(|line| {
+                let line = line.trim_start_matches([' ', '│', '├', '└', '─']);
+                let Some(first) = line.split_whitespace().next() else {
+                    return false;
+                };
+                (first == base && line.contains(version))
+                    || first
+                        .strip_prefix(base)
+                        .and_then(|suffix| suffix.strip_prefix('@'))
+                        .is_some_and(|v| !v.is_empty() && v.contains(version))
+            })
         }
         1 => !out.trim().is_empty(),
         _ => {
@@ -274,4 +283,12 @@ mod tests {
         assert!(!valid(root.path(), 1, "requirements2.txt"));
         assert!(!valid(root.path(), 1, "/requirements.txt"));
     }
+}
+
+#[test]
+fn node_listing_handles_both_pnpm_formats() {
+    assert!(installed(0, "pkg", "pkg 1.2.3"));
+    assert!(installed(0, "@a/pkg@1.2.3", "└── @a/pkg@1.2.3"));
+    assert!(!installed(0, "pkg", "├── pkg-extra@1.2.3"));
+    assert!(!installed(0, "pkg@2.0.0", "├── pkg@1.2.3"));
 }

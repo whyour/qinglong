@@ -76,7 +76,7 @@ ql_read_node_path_cache() {
   return 1
 }
 
-# The release images install pnpm@8.3.1 with npm. Only that unmodified
+# The release images install pnpm@10.34.11 with npm. Only that unmodified
 # CLI and the stock container configuration have a known layout. Check the
 # shipped files on refresh, never on a warm cache hit. A package upgrade,
 # custom install or config must go through the real CLI.
@@ -109,8 +109,8 @@ ql_bundled_node_global_path() {
   fi
   # SHA-256 of the npm release entrypoint and the bundled implementation.
   sha256sum -c - >/dev/null 2>&1 <<CHECKSUMS || return 1
-9ca301bb679237f0263ce3e965d1709d2744f10011cf1feb50db58ac5ad34e97  $pkg/bin/pnpm.cjs
-35ea5695fc1fc5e238c2597e734455d1ef6f980965cec73e08d5f2ba01bb2424  $pkg/dist/pnpm.cjs
+b276da51dc8ca5b0d3ee3371695b50fc8b3244b281b091c63a3f082a88dadeb9  $pkg/bin/pnpm.cjs
+82725b26b506c05fd95d400e21e4078775a1fedb9782a350491c0e48767ee8bf  $pkg/dist/pnpm.cjs
 CHECKSUMS
   printf '%s/global/5/node_modules\n' "$PNPM_HOME"
 }

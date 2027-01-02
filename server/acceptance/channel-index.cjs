@@ -30,6 +30,7 @@ for (const target of platforms) {
     fs.linkSync(source + suffix, path.join(directory, filename + suffix));
 }
 const branches = ['develop', 'master'];
+if (/^\d+\.\d+\.\d+-rc\.(0|[1-9]\d*)$/.test(version)) branches.push('rc');
 if (process.env.GITHUB_REF === 'refs/heads/rust') branches.push('rust');
 for (const branch of branches) {
   const { index } = buildChannelIndex({

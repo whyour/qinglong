@@ -119,7 +119,11 @@ function buildChannelIndex({
   rustChannel = false,
 }) {
   const preview = branch === 'rust' && rustChannel === true;
-  if (!preview && !['master', 'develop'].includes(branch))
+  const rc =
+    branch === 'rc' &&
+    rustChannel === true &&
+    /^\d+\.\d+\.\d+-rc\.(0|[1-9]\d*)$/.test(version);
+  if (!rc && !preview && !['master', 'develop'].includes(branch))
     throw new Error('Only master or develop images publish bundles');
   if (!/^\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/.test(version || ''))
     throw new Error('Invalid bundle version');
@@ -223,10 +227,21 @@ function publishBundles({
         notes,
       );
   };
+  if (
+    branch === 'rc' &&
+    (process.env.GITHUB_EVENT_NAME !== 'workflow_dispatch' ||
+      !process.env.GITHUB_REF?.startsWith('refs/heads/codex/rust-') ||
+      process.env.GITHUB_SHA !== commit)
+  )
+    throw new Error('RC promotion requires an isolated manual run');
+  const source =
+    branch === 'rc'
+      ? process.env.GITHUB_REF.slice('refs/heads/'.length)
+      : branch;
   const currentSource = () =>
     gh(
       'api',
-      `repos/${repository}/git/ref/heads/${branch}`,
+      `repos/${repository}/git/ref/heads/${source}`,
       '--jq',
       '.object.sha',
     ).trim() === commit;
@@ -405,6 +420,8 @@ function verifiedBuildId(
   const assert = require('node:assert/strict');
   assert.ok(
     ['master', 'develop'].includes(branch) ||
+      (branch === 'rc' &&
+        env.GITHUB_REF?.startsWith('refs/heads/codex/rust-')) ||
       (branch === 'rust' && env.GITHUB_REF === 'refs/heads/rust'),
   );
   const tested = JSON.parse(

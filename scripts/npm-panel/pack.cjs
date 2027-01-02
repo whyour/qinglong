@@ -125,13 +125,18 @@ function packNative(archive, expected, output, index) {
       },
     };
     if (index) {
-      // RC archives are for offline rehearsal only. Keep npm's publish guard.
-      if (
+      // Ordinary experimental pushes always produce private test archives.
+      const stable =
         !version.includes('-') &&
-        process.env.GITHUB_REPOSITORY === 'whyour/qinglong' &&
         process.env.GITHUB_EVENT_NAME === 'push' &&
-        process.env.GITHUB_REF === 'refs/heads/master'
-      )
+        process.env.GITHUB_REF === 'refs/heads/master';
+      const rc =
+        /^\d+\.\d+\.\d+-rc\.(0|[1-9]\d*)$/.test(version) &&
+        process.env.GITHUB_EVENT_NAME === 'workflow_dispatch' &&
+        process.env.GITHUB_REF === 'refs/heads/codex/rust-' + version &&
+        process.env.QL_PUBLISH_RC === 'true' &&
+        process.env.GITHUB_SHA === sourceCommit;
+      if (process.env.GITHUB_REPOSITORY === 'whyour/qinglong' && (stable || rc))
         delete metadata.private;
       metadata.version = version;
       metadata.repository = require('../../package.json').repository;

@@ -42,7 +42,7 @@ fn protocol(url: &str) -> Result<&'static str> {
 
 pub(super) fn fetch(url: &str, file: &Path, limit: u64, job: Option<&mut Job>) -> Result<String> {
     if limit == INDEX && job.is_none() {
-        for branch in ["rust", "develop", "master"] {
+        for branch in ["rust", "develop", "master", "rc"] {
             if url == channel(branch) {
                 return preview::index(branch, file);
             }
@@ -393,22 +393,22 @@ pub(super) fn preview_check(target: &str) -> Result<Value> {
     let custom = env::var("QL_UPGRADE_INDEX_URL")
         .ok()
         .filter(|s| !s.is_empty());
-    if branch == "develop"
+    if matches!(branch, "develop" | "rc")
         && (custom.is_some() || env::var_os("QL_UPGRADE_FILE").is_some_and(|v| !v.is_empty()))
     {
-        return Err("custom upgrades cannot confirm the official develop index".into());
+        return Err("custom upgrades cannot confirm the official channel index".into());
     }
     let url = custom.unwrap_or_else(|| channel(branch));
     let sha = fetch(&url, &path, INDEX, None)?;
     let index: Value = read_json(&path, INDEX)?;
     let version = index["version"].as_str().ok_or("missing rolling version")?;
     let binding = match branch {
-        "develop" => official_candidate(&index, branch, target, version)?,
+        "develop" | "rc" => official_candidate(&index, branch, target, version)?,
         "rust" if url == channel(branch) => preview_candidate(&index, target)?,
         "rust" => candidate(&index, target, true)?,
         _ => return Err("unknown rolling channel".into()),
     };
-    let label = if branch == "rust" { "Rust" } else { "develop" };
+    let label = if branch == "rust" { "Rust" } else { branch };
     let current = option_env!("QL_RUST_SOURCE_COMMIT").ok_or("missing running commit")?;
     let commit = binding.commit;
     Ok(json!({
@@ -460,6 +460,12 @@ fn official_candidate(
     let build = index["buildId"].as_str().ok_or("missing release build")?;
     let tag = match branch {
         "master" => format!("v{version}"),
+        "rc" if semver::Version::parse(version).is_ok_and(|v| {
+            v.build.is_empty()
+                && v.pre.strip_prefix("rc.").is_some_and(|s| {
+                    !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())
+                })
+        }) => format!("v{version}"),
         "develop" => "develop".to_owned(),
         _ => return Err("unknown release channel".into()),
     };

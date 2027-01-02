@@ -41,6 +41,9 @@ flags = ["--platform", meta["platform"], "--network=none", "--add-host=github.co
 if target == "linux-armv6-musl":
     flags.extend(["-e", "QEMU_CPU=arm1176"])
 branches = ["develop", "master"]
+# Only RC-aware binaries can be exercised on the isolated RC channel.
+if meta.get("branch") == baseline.get("branch") == "rc":
+    branches.append("rc")
 if meta.get("branch") == "rust":
     branches.append("rust")
 for branch in branches:

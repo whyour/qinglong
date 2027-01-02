@@ -26,9 +26,10 @@ const upgradeEnglish = {
   '暂存升级就绪记录不匹配。': 'Invalid upgrade readiness',
   '运行依赖已变化，请重新下载更新。':
     'Installed dependencies changed; download the update again',
-  '保留备份: %s': 'Retained backup: %s',
+  '清理失败，已保留备份': 'Cleanup failed. Backup retained.',
   '后端启动检查失败。': 'Backend failed health check',
-  '保留生命周期快照: %s': 'Retained lifecycle snapshot: %s',
+  '清理失败，已保留生命周期快照':
+    'Cleanup failed. Lifecycle snapshot retained.',
 };
 
 function upgradeMessage(key, env = process.env, ...values) {
@@ -634,7 +635,7 @@ async function replaceAndReload(replacements, lifecycle, env = process.env) {
       await fs
         .rm(item.backup, { recursive: true, force: true })
         .catch(() =>
-          console.error(upgradeMessage('保留备份: %s', env, item.backup)),
+          console.error(upgradeMessage('清理失败，已保留备份', env)),
         );
 }
 
@@ -864,7 +865,7 @@ esac
     await fs
       .rm(directory, { recursive: true, force: true })
       .catch(() =>
-        console.error(upgradeMessage('保留生命周期快照: %s', env, directory)),
+        console.error(upgradeMessage('清理失败，已保留生命周期快照', env)),
       );
   }
 }
