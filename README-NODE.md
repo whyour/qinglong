@@ -17,13 +17,29 @@
 
 ## Rust 安装
 
-开发分支沿用 `3.0.0` 版本号。新版 npm 包和 RC 尚未发布。请勿使用 `npm i @whyour/qinglong@rc` 获取开发版。安装 CI 生成的私有多平台包时，须将 `QL_NPM_ARCHIVE` 指向匹配的本地归档。切换 npm 安装仍会拒绝降级和同版本不同内容的替换。
+在独立目录运行 `npm i @whyour/qinglong@rc` 可试用已发布的候选版。开发分支沿用 `3.0.0` 版本号，npm 的 `rc` 标签不会随开发分支更新。安装 CI 生成的私有多平台包时，须将 `QL_NPM_ARCHIVE` 指向匹配的本地归档。切换 npm 安装仍会拒绝降级和同版本不同内容的替换。
 
 正式版发布后，在全新前缀安装指定版本。Linux 的 CPU 和 libc 由安装脚本识别。npm 包固定对应的 GitHub Release 归档和校验值，安装时只下载本平台文件。网络受限时可以设置 `QL_NPM_ARCHIVE` 为同一构建的本地归档绝对路径，仍会核对长度和摘要。不要配置 `--ignore-scripts`。
+
+**下载中断时**，请先保留原服务和数据目录。已发布的 `3.0.0-rc.1` 使用整包下载，可通过上面的 `QL_NPM_ARCHIVE` 离线安装。支持分段下载的安装器会在可写的 npm 缓存中保留已完成的分段。使用同一用户、同一缓存和相同的包版本重新执行安装命令即可续传。若服务器不支持分段，安装器会改为整包下载。
 
 未发布的版本请使用本次 CI 的 `qinglong-npm-<commit>` 安装包和匹配的 `release-upgrades-<commit>` 归档，或直接使用 `npm-candidates-<commit>` 中对应平台的离线包。核对仓库、提交和工作流，执行 `sha256sum -c SHA256SUMS`。安装候选包时将下面的 npm 安装命令换为 `npm install --prefix "$CANDIDATE" --offline --omit=dev --no-audit --no-fund "$ARCHIVE"`，其中 ARCHIVE 指向已校验的 .tgz。
 
 使用专用普通用户和短的、可写的独立 npm 前缀。需要 Linux、Bash、Node（遵循归档的 Node 和 libc 最低版本）、npm、Python 3（含 sqlite3）、jq、curl 和常用系统命令。脚本按需准备 pnpm、ts-node、Python 依赖及 Git 等。保留现有的绝对路径 `PNPM_HOME`、`NODE_PATH`、`PYTHON_VENV_DIR`、时区和代理配置。旧安装里的相对 venv 先改成外部绝对路径。候选包不安装系统软件，不修改主机服务。
+
+### npm 12 安装脚本授权
+
+npm 12 默认可能拦截青龙的 `postinstall`。即使显示添加包成功，也要检查是否存在运行时。在安装前缀目录中执行下列命令。若使用了 `--prefix "$CANDIDATE"`，先进入 `"$CANDIDATE"`。如果脚本已执行且运行时就绪，请跳过授权和重建。
+
+```sh
+npm install-scripts ls
+# 核对包来源、版本和 postinstall 后，仅授权本次安装的青龙
+npm install-scripts approve @whyour/qinglong
+npm rebuild @whyour/qinglong --foreground-scripts
+test -x node_modules/@whyour/qinglong/runtime/static/build/qinglong-runtime-shadow
+```
+
+授权记录保存在安装前缀的 `package.json`。换版本或新建前缀时需重新核对。离线安装时，重建仍需保留前面设置的 `QL_NPM_ARCHIVE`。升级前确认运行时就绪，再停服切换。
 
 ### 新装
 

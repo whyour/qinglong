@@ -168,6 +168,7 @@ function packNative(archive, expected, output, index) {
     }
     for (const file of [
       'install.cjs',
+      'download.cjs',
       'switch.py',
       'launch.sh',
       'environment.cjs',

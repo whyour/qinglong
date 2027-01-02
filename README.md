@@ -103,6 +103,8 @@ docker run -d --pull=always --name qinglong-preview \
 
 在 Linux 空目录中执行 `npm install @whyour/qinglong` 安装稳定版。请先按[非 Docker 安装文档](README-NODE.md)准备系统依赖，并根据安装的版本选择启动方式。
 
+使用 npm 12 安装 3.x 时请按[安装脚本授权说明](README-NODE.md#npm-12-安装脚本授权)检查运行时。
+
 - **2.25.x 及更早版本**使用 Node 面板。按[旧版启动说明](README-NODE.md#legacy)配置 `QL_DIR`、`QL_DATA_DIR` 和系统服务。
 - **3.0 发布后**，新装的 Rust 面板可在安装目录运行 `./node_modules/.bin/qinglong`，数据默认保存在 `$HOME/ql/data`。升级请另建安装目录，保留旧目录用于回切。
 
